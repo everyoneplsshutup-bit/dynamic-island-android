@@ -26,7 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Animation
-import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MusicNote
@@ -83,9 +82,9 @@ import kotlinx.coroutines.launch
 enum class SettingsGroup(val title: String, val subtitle: String, val icon: ImageVector) {
     LOOK("Look", "Pill style, glass density, energy ring, privacy dots & theme", Icons.Filled.Palette),
     MOTION("Motion", "Animation speed, 4-way gestures, haptics & sound", Icons.Filled.Animation),
-    MEDIA("Music & Lyrics", "LRCLIB lyrics, timing offset & expanded marquee", Icons.Filled.MusicNote),
+    MEDIA_PET("Music & Lyrics", "LRCLIB lyrics, timing offset & marquee", Icons.Filled.MusicNote),
     PILL("Pill", "Camera calibration, idle mode, dwell time & lock screen", Icons.Filled.RadioButtonChecked),
-    FEATURES("Features", "Master toggles, Customise Island, Calendar & channels", Icons.Filled.Tune),
+    FEATURES("Features", "Master toggles, Customise Island, event groups & apps", Icons.Filled.Tune),
     PRIVACY("Privacy", "Screen reading / OCR (off by default), Shelf & clipboard", Icons.Filled.Security),
     ABOUT("About / Danger Zone", "Diagnostics, permissions status, backup & reset", Icons.Filled.Info)
 }
@@ -98,16 +97,14 @@ private data class SettingsSearchEntry(
 )
 
 private val settingsIndex = listOf(
-    SettingsSearchEntry("Pill Style", "Dark or Apple Liquid", "Look > Style", SettingsGroup.LOOK),
+    SettingsSearchEntry("Pill Style", "Dark, Apple Liquid, or Liquid Glass", "Look > Style", SettingsGroup.LOOK),
     SettingsSearchEntry("Pill Size", "Small, Medium, or Large slot width", "Look > Size", SettingsGroup.LOOK),
+    SettingsSearchEntry("Apple-width idle pill (125 dp)", "Switch between camera-hug (56dp) and 125dp idle capsule", "Look > Idle Pill", SettingsGroup.LOOK),
     SettingsSearchEntry("Energy Ring", "Arc battery indicator hugging the punch-hole camera", "Look > Energy Ring", SettingsGroup.LOOK),
     SettingsSearchEntry("Privacy Dots", "Live Camera, Microphone & Location dots beside island", "Look > Privacy Dots", SettingsGroup.LOOK),
     SettingsSearchEntry("Glass Density", "Clear to Tinted density slider", "Look > Glass", SettingsGroup.LOOK),
     SettingsSearchEntry("Reduce Glass", "Soften translucent blur & specular glow", "Look > Glass", SettingsGroup.LOOK),
     SettingsSearchEntry("Solid Fallback", "Force solid black over glass", "Look > Fallback", SettingsGroup.LOOK),
-    SettingsSearchEntry("Performance Mode", "Lower glass overhead for maximum 120 Hz smoothness", "Look > Performance", SettingsGroup.LOOK),
-    SettingsSearchEntry("Match app colour", "Tint notification glow pill with app icon accent", "Look > Accent", SettingsGroup.LOOK),
-    SettingsSearchEntry("MIUI Blur / Advanced Textures", "Check live cross-window blur status", "Look > Blur", SettingsGroup.LOOK),
     SettingsSearchEntry("Accent Colour", "Blue, Purple, Cyan, Amber, Coral, Mint, or Auto", "Look > Accent", SettingsGroup.LOOK),
     SettingsSearchEntry("Rotate Album Art", "Spin vinyl album art when music plays", "Look > Music", SettingsGroup.LOOK),
     SettingsSearchEntry("Animation Style", "Springy, Standard, Calm, or Off", "Motion > Style", SettingsGroup.MOTION),
@@ -122,22 +119,19 @@ private val settingsIndex = listOf(
     SettingsSearchEntry("Sound Effects", "Enable or mute Dynamic Island UI sound effects", "Motion > Sound", SettingsGroup.MOTION),
     SettingsSearchEntry("Extra Morph Sound", "Optional subtle swoosh on pill morphs (default OFF)", "Motion > Sound", SettingsGroup.MOTION),
     SettingsSearchEntry("Sound Volume", "Adjust UI sound effects volume", "Motion > Sound", SettingsGroup.MOTION),
-    SettingsSearchEntry("Lyrics download from LRCLIB (lrclib.net)", "Online synced lyrics fallback (disabled offline)", "Music & Lyrics > Lyrics", SettingsGroup.MEDIA),
-    SettingsSearchEntry("Lyrics Timing Offset", "Nudge synced lyrics -5s to +5s", "Music & Lyrics > Lyrics", SettingsGroup.MEDIA),
-    SettingsSearchEntry("Scroll Long Song Titles", "Opt-in marquee inside expanded music card", "Music & Lyrics > Music", SettingsGroup.MEDIA),
+    SettingsSearchEntry("Lyrics download from LRCLIB (lrclib.net)", "Online synced lyrics fallback (disabled offline)", "Music & Lyrics > Lyrics", SettingsGroup.MEDIA_PET),
+    SettingsSearchEntry("Lyrics Timing Offset", "Nudge synced lyrics -5s to +5s", "Music & Lyrics > Lyrics", SettingsGroup.MEDIA_PET),
+    SettingsSearchEntry("Scroll Long Song Titles", "Opt-in marquee inside expanded music card", "Music & Lyrics > Music", SettingsGroup.MEDIA_PET),
     SettingsSearchEntry("Camera Calibration", "Nudge X, Y, width, and height around punch-hole", "Pill > Calibration", SettingsGroup.PILL),
     SettingsSearchEntry("Companion Circle Side", "Place +1 split bubble on Left or Right", "Pill > Split", SettingsGroup.PILL),
-    SettingsSearchEntry("When Idle Mode", "Circle Ring or Hidden", "Pill > Idle", SettingsGroup.PILL),
+    SettingsSearchEntry("When Idle Mode", "Camera Only, Dual-Slot Info Pill, or Hidden", "Pill > Idle", SettingsGroup.PILL),
     SettingsSearchEntry("Alerts Dwell Timer", "Adjust compact notification dwell 1.5s to 10s", "Pill > Alerts", SettingsGroup.PILL),
     SettingsSearchEntry("Compact Pill Content", "Auto, Music, Timer, Battery, or Notifications", "Pill > Compact", SettingsGroup.PILL),
+    SettingsSearchEntry("Idle Widget", "12 left & right micro-widgets alongside camera", "Pill > Idle", SettingsGroup.PILL),
     SettingsSearchEntry("Lock-Screen Preset", "Minimal, Hide Message Text, or Hidden", "Pill > Lock Screen", SettingsGroup.PILL),
     SettingsSearchEntry("Per-Event Switches", "Group & per-event auto-expand behavior", "Features > Events", SettingsGroup.FEATURES),
     SettingsSearchEntry("Customise Island", "Pick & reorder up to 8 island features", "Features > Chooser", SettingsGroup.FEATURES),
     SettingsSearchEntry("Master Feature Toggles", "Enable/disable Music, Timer, Search, Shelf, OCR & more", "Features > Toggles", SettingsGroup.FEATURES),
-    SettingsSearchEntry("Calendar Reminders", "Show next 12h meeting & Join link in expanded island", "Features > Calendar", SettingsGroup.FEATURES),
-    SettingsSearchEntry("Landscape Quiet Mode", "Silence island notifications during full-screen landscape", "Features > Orientation", SettingsGroup.FEATURES),
-    SettingsSearchEntry("Auto-Rotate Suggestion", "Show rotate pill when rotating device with rotation locked", "Features > Orientation", SettingsGroup.FEATURES),
-    SettingsSearchEntry("Reset Muted Channels", "Unmute notification channels muted from island actions", "Features > Notifications", SettingsGroup.FEATURES),
     SettingsSearchEntry("Pinned Quick Launch Apps", "Choose shortcuts shown in Tools & Search", "Features > Shortcuts", SettingsGroup.FEATURES),
     SettingsSearchEntry("Screen Reading / OCR", "Strictly opt-in, OFF by default", "Privacy > Screen Reading", SettingsGroup.PRIVACY),
     SettingsSearchEntry("OCR Tier B (ML Kit)", "Opt-in cropped fallback when Tier A finds no text", "Privacy > OCR Tier B", SettingsGroup.PRIVACY),
@@ -221,7 +215,7 @@ fun SettingsHomeScreen(
             }
 
             LazyColumn(
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 108.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier
                     .weight(1f)
@@ -293,7 +287,7 @@ fun SettingsHomeScreen(
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("Dynamic Island", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                                    Text("v${BuildConfig.VERSION_NAME} · Free & On-Device", color = IslandColors.TextSecondary, fontSize = 12.sp)
+                                    Text("v${BuildConfig.VERSION_NAME} · On-Device + Optional LRCLIB", color = IslandColors.TextSecondary, fontSize = 12.sp)
                                 }
                                 Switch(
                                     checked = settings.islandEnabled,
@@ -308,7 +302,7 @@ fun SettingsHomeScreen(
                         }
                     }
 
-                    // Inline Look Quick-Card (Two Looks ONLY: Dark / Apple Liquid + Accent Colour Swatches + Pill Size)
+                    // Inline Look Quick-Card (Dark / Apple Liquid / Liquid Glass + Accent Colour Swatches + Pill Size)
                     item {
                         ObsidianGlassCard(accentColor = lookAccent) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -524,14 +518,9 @@ fun SettingsHomeScreen(
                                     Text("Control animations and sound effects", color = IslandColors.TextSecondary, fontSize = 12.sp)
                                 }
                             }
-                            Spacer(Modifier.height(12.dp))
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                                CrimsonSquircleIcon(icon = Icons.Filled.Bolt, size = 34.dp, iconSize = 18.dp, tint = lookAccent)
-                                Spacer(Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("Animation Speed", color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.5.sp)
-                                    Text("Adjust the response speed", color = IslandColors.TextSecondary, fontSize = 11.sp)
-                                }
+                            Spacer(Modifier.height(10.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Animation Speed", color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.sp)
                                 Text("${String.format("%.1f", settings.animationSpeed)}x", color = lookAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
                             Slider(
@@ -544,20 +533,11 @@ fun SettingsHomeScreen(
                                     inactiveTrackColor = IslandColors.ObsidianCardElevated
                                 )
                             )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("Slow", color = IslandColors.TextSecondary, fontSize = 11.sp)
-                                Text("Normal", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                Text("Fast", color = IslandColors.TextSecondary, fontSize = 11.sp)
-                            }
-                            Spacer(Modifier.height(10.dp))
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                                 CrimsonSquircleIcon(icon = Icons.Filled.VolumeUp, size = 34.dp, iconSize = 17.dp, tint = lookAccent)
                                 Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("Sound Effects", color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.5.sp)
+                                    Text("Sound Effects", color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.sp)
                                     Text("Play subtle chimes for actions", color = IslandColors.TextSecondary, fontSize = 11.sp)
                                 }
                                 Switch(
@@ -573,7 +553,7 @@ fun SettingsHomeScreen(
                         }
                     }
 
-                    // 7 Grouped Settings Sections (Look, Motion, Music & Lyrics, Pill, Features, Privacy, About)
+                    // 7 Grouped Settings Sections (Look, Motion, Music/Lyrics/Mochi, Pill, Features, Privacy, About)
                     items(SettingsGroup.entries) { group ->
                         ObsidianGlassCard(
                             highlighted = group == SettingsGroup.ABOUT,

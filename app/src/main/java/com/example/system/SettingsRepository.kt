@@ -21,7 +21,8 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
 
 enum class PillStyle(val label: String) {
     BLACK("Dark"),
-    APPLE_LIQUID("Apple Liquid")
+    APPLE_GLASS("Apple Liquid"),
+    LIQUID_GLASS("Liquid Glass")
 }
 
 enum class PillSizePreset(val label: String, val slotWidthDp: Float) {
@@ -31,7 +32,8 @@ enum class PillSizePreset(val label: String, val slotWidthDp: Float) {
 }
 
 enum class WhenIdleMode(val label: String, val subtitle: String) {
-    CAMERA_ONLY("Circle Ring", "Thin circular ring around the front camera"),
+    CAMERA_ONLY("Camera Only", "Thin ring hugging the front camera lens"),
+    INFO_PILL("Info Pill", "Show quiet offline widgets left & right of the camera"),
     HIDDEN("Hidden", "Completely invisible until an activity or alert arrives")
 }
 
@@ -169,15 +171,13 @@ data class IslandSettings(
     val islandEnabled: Boolean = true,
 
     // 1. Look
-    val pillStyle: PillStyle = PillStyle.APPLE_LIQUID,
+    val pillStyle: PillStyle = PillStyle.LIQUID_GLASS,
     val pillSizePreset: PillSizePreset = PillSizePreset.MEDIUM,
     val glassDensity: Float = 0.65f,
     val reduceGlass: Boolean = false,
     val solidFallback: Boolean = false,
     val accentTheme: AccentTheme = AccentTheme.BLUE,
     val rotateAlbumArt: Boolean = true,
-    val performanceMode: Boolean = false,
-    val matchAppColor: Boolean = true,
     val appleWidthIdlePill: Boolean = false,
     val energyRingEnabled: Boolean = true,
     val privacyDotsEnabled: Boolean = true,
@@ -254,11 +254,8 @@ data class IslandSettings(
     val memoEnabled: Boolean = true,
     val clipsEnabled: Boolean = true,
     val ocrFeatureEnabled: Boolean = true,
+    val floatingEnabled: Boolean = true,
     val alertsEnabled: Boolean = true,
-    val landscapeQuietMode: Boolean = false,
-    val autoRotateSuggestionEnabled: Boolean = true,
-    val calendarRemindersEnabled: Boolean = true,
-    val mutedNotificationChannels: Set<String> = emptySet(),
     val includedQuickToggles: List<QuickToggleType> = listOf(
         QuickToggleType.FLASHLIGHT,
         QuickToggleType.DND,
@@ -270,6 +267,7 @@ data class IslandSettings(
     ),
     val allowedMusicPackages: Set<String> = setOf("com.unshoo.pixelmusic"),
     val pinnedAppPackages: List<String> = emptyList(),
+    val floatingAppPackages: List<String> = emptyList(),
     val tapGesture: IslandGesture = IslandGesture.OPEN_APP,
     val longPressGesture: IslandGesture = IslandGesture.EXPAND,
 
@@ -283,6 +281,7 @@ data class IslandSettings(
     val wizardCompleted: Boolean = false,
     val firstRunTipsShown: Boolean = false,
     val accessibilityWasEnabled: Boolean = false,
+    val verifiedFloatingPath: String = "UNTESTED",
     val vaultScreenshotsTreeUri: String? = null,
     val perEventConfig: Map<String, EventBehaviorConfig> = defaultPerEventConfig()
 ) {
@@ -328,8 +327,6 @@ class SettingsRepository(private val context: Context) {
         val SOLID_FALLBACK = booleanPreferencesKey("solid_fallback")
         val ACCENT_THEME = stringPreferencesKey("accent_theme")
         val ROTATE_ALBUM_ART = booleanPreferencesKey("rotate_album_art")
-        val PERFORMANCE_MODE = booleanPreferencesKey("performance_mode")
-        val MATCH_APP_COLOR = booleanPreferencesKey("match_app_color")
         val APPLE_WIDTH_IDLE_PILL = booleanPreferencesKey("apple_width_idle_pill")
         val ENERGY_RING_ENABLED = booleanPreferencesKey("energy_ring_enabled")
         val PRIVACY_DOTS_ENABLED = booleanPreferencesKey("privacy_dots_enabled")
@@ -394,14 +391,12 @@ class SettingsRepository(private val context: Context) {
         val MEMO_ENABLED = booleanPreferencesKey("memo_enabled")
         val CLIPS_ENABLED = booleanPreferencesKey("clips_enabled")
         val OCR_FEATURE_ENABLED = booleanPreferencesKey("ocr_feature_enabled")
+        val FLOATING_ENABLED = booleanPreferencesKey("floating_enabled")
         val ALERTS_ENABLED = booleanPreferencesKey("alerts_enabled")
-        val LANDSCAPE_QUIET_MODE = booleanPreferencesKey("landscape_quiet_mode")
-        val AUTO_ROTATE_SUGGESTION = booleanPreferencesKey("auto_rotate_suggestion")
-        val CALENDAR_REMINDERS = booleanPreferencesKey("calendar_reminders")
-        val MUTED_CHANNELS = stringPreferencesKey("muted_channels_json")
         val QUICK_TOGGLES = stringPreferencesKey("quick_toggles_json")
         val ALLOWED_MUSIC_PACKAGES = stringPreferencesKey("allowed_music_packages_json")
         val PINNED_APPS = stringPreferencesKey("pinned_apps_json")
+        val FLOATING_APPS = stringPreferencesKey("floating_apps_json")
         val TAP_GESTURE = stringPreferencesKey("tap_gesture")
         val LONG_PRESS_GESTURE = stringPreferencesKey("long_press_gesture")
 
@@ -413,13 +408,14 @@ class SettingsRepository(private val context: Context) {
         val WIZARD_COMPLETED = booleanPreferencesKey("wizard_completed")
         val FIRST_RUN_TIPS_SHOWN = booleanPreferencesKey("first_run_tips_shown")
         val ACCESSIBILITY_WAS_ENABLED = booleanPreferencesKey("accessibility_was_enabled")
+        val VERIFIED_FLOATING_PATH = stringPreferencesKey("verified_floating_path")
         val VAULT_SCREENSHOTS_TREE_URI = stringPreferencesKey("vault_screenshots_tree_uri")
     }
 
     val settingsFlow: Flow<IslandSettings> = context.settingsDataStore.data.map { prefs ->
         val default = IslandSettings()
         val parsedPillStyle = when (val raw = prefs[Keys.PILL_STYLE]) {
-            "GLASS", "APPLE_GLASS", "LIQUID_GLASS" -> PillStyle.APPLE_LIQUID
+            "GLASS" -> PillStyle.APPLE_GLASS
             null -> default.pillStyle
             else -> runCatching { PillStyle.valueOf(raw) }.getOrNull() ?: default.pillStyle
         }
@@ -442,8 +438,6 @@ class SettingsRepository(private val context: Context) {
             solidFallback = prefs[Keys.SOLID_FALLBACK] ?: default.solidFallback,
             accentTheme = prefs[Keys.ACCENT_THEME]?.let { runCatching { AccentTheme.valueOf(it) }.getOrNull() } ?: default.accentTheme,
             rotateAlbumArt = prefs[Keys.ROTATE_ALBUM_ART] ?: default.rotateAlbumArt,
-            performanceMode = prefs[Keys.PERFORMANCE_MODE] ?: default.performanceMode,
-            matchAppColor = prefs[Keys.MATCH_APP_COLOR] ?: default.matchAppColor,
             appleWidthIdlePill = prefs[Keys.APPLE_WIDTH_IDLE_PILL] ?: default.appleWidthIdlePill,
             energyRingEnabled = prefs[Keys.ENERGY_RING_ENABLED] ?: default.energyRingEnabled,
             privacyDotsEnabled = prefs[Keys.PRIVACY_DOTS_ENABLED] ?: default.privacyDotsEnabled,
@@ -480,10 +474,7 @@ class SettingsRepository(private val context: Context) {
             calibrationConfirmed = prefs[Keys.CALIBRATION_CONFIRMED] ?: default.calibrationConfirmed,
             compactPreference = prefs[Keys.COMPACT_PREF]?.let { runCatching { CompactPreference.valueOf(it) }.getOrNull() } ?: default.compactPreference,
             companionPosition = prefs[Keys.COMPANION_POSITION]?.let { runCatching { CompanionPosition.valueOf(it) }.getOrNull() } ?: default.companionPosition,
-            whenIdleMode = when (val raw = prefs[Keys.WHEN_IDLE_MODE]) {
-                "INFO_PILL", null -> default.whenIdleMode
-                else -> runCatching { WhenIdleMode.valueOf(raw) }.getOrNull() ?: default.whenIdleMode
-            },
+            whenIdleMode = prefs[Keys.WHEN_IDLE_MODE]?.let { runCatching { WhenIdleMode.valueOf(it) }.getOrNull() } ?: default.whenIdleMode,
             idleWidget = prefs[Keys.IDLE_WIDGET]?.let { runCatching { IdleWidgetType.valueOf(it) }.getOrNull() } ?: default.idleWidget,
             idleLeftWidget = parsedLeftWidget,
             idleRightWidget = parsedRightWidget,
@@ -516,13 +507,8 @@ class SettingsRepository(private val context: Context) {
             memoEnabled = prefs[Keys.MEMO_ENABLED] ?: default.memoEnabled,
             clipsEnabled = prefs[Keys.CLIPS_ENABLED] ?: default.clipsEnabled,
             ocrFeatureEnabled = prefs[Keys.OCR_FEATURE_ENABLED] ?: default.ocrFeatureEnabled,
+            floatingEnabled = prefs[Keys.FLOATING_ENABLED] ?: default.floatingEnabled,
             alertsEnabled = prefs[Keys.ALERTS_ENABLED] ?: default.alertsEnabled,
-            landscapeQuietMode = prefs[Keys.LANDSCAPE_QUIET_MODE] ?: default.landscapeQuietMode,
-            autoRotateSuggestionEnabled = prefs[Keys.AUTO_ROTATE_SUGGESTION] ?: default.autoRotateSuggestionEnabled,
-            calendarRemindersEnabled = prefs[Keys.CALENDAR_REMINDERS] ?: default.calendarRemindersEnabled,
-            mutedNotificationChannels = prefs[Keys.MUTED_CHANNELS]?.let {
-                runCatching { json.decodeFromString<Set<String>>(it) }.getOrNull()
-            } ?: default.mutedNotificationChannels,
             includedQuickToggles = prefs[Keys.QUICK_TOGGLES]?.let {
                 runCatching { json.decodeFromString<List<QuickToggleType>>(it) }.getOrNull()
             } ?: default.includedQuickToggles,
@@ -532,6 +518,9 @@ class SettingsRepository(private val context: Context) {
             pinnedAppPackages = prefs[Keys.PINNED_APPS]?.let {
                 runCatching { json.decodeFromString<List<String>>(it) }.getOrNull()
             } ?: default.pinnedAppPackages,
+            floatingAppPackages = prefs[Keys.FLOATING_APPS]?.let {
+                runCatching { json.decodeFromString<List<String>>(it) }.getOrNull()
+            } ?: default.floatingAppPackages,
             tapGesture = prefs[Keys.TAP_GESTURE]?.let { runCatching { IslandGesture.valueOf(it) }.getOrNull() } ?: default.tapGesture,
             longPressGesture = prefs[Keys.LONG_PRESS_GESTURE]?.let { runCatching { IslandGesture.valueOf(it) }.getOrNull() } ?: default.longPressGesture,
 
@@ -544,6 +533,7 @@ class SettingsRepository(private val context: Context) {
             wizardCompleted = prefs[Keys.WIZARD_COMPLETED] ?: false,
             firstRunTipsShown = prefs[Keys.FIRST_RUN_TIPS_SHOWN] ?: false,
             accessibilityWasEnabled = prefs[Keys.ACCESSIBILITY_WAS_ENABLED] ?: false,
+            verifiedFloatingPath = prefs[Keys.VERIFIED_FLOATING_PATH] ?: default.verifiedFloatingPath,
             vaultScreenshotsTreeUri = prefs[Keys.VAULT_SCREENSHOTS_TREE_URI],
             perEventConfig = prefs[Keys.PER_EVENT_CONFIG]?.let {
                 runCatching { json.decodeFromString<Map<String, EventBehaviorConfig>>(it) }.getOrNull()
@@ -567,8 +557,6 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.SOLID_FALLBACK] = s.solidFallback
             prefs[Keys.ACCENT_THEME] = s.accentTheme.name
             prefs[Keys.ROTATE_ALBUM_ART] = s.rotateAlbumArt
-            prefs[Keys.PERFORMANCE_MODE] = s.performanceMode
-            prefs[Keys.MATCH_APP_COLOR] = s.matchAppColor
             prefs[Keys.APPLE_WIDTH_IDLE_PILL] = s.appleWidthIdlePill
             prefs[Keys.ENERGY_RING_ENABLED] = s.energyRingEnabled
             prefs[Keys.PRIVACY_DOTS_ENABLED] = s.privacyDotsEnabled
@@ -633,14 +621,12 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.MEMO_ENABLED] = s.memoEnabled
             prefs[Keys.CLIPS_ENABLED] = s.clipsEnabled
             prefs[Keys.OCR_FEATURE_ENABLED] = s.ocrFeatureEnabled
+            prefs[Keys.FLOATING_ENABLED] = s.floatingEnabled
             prefs[Keys.ALERTS_ENABLED] = s.alertsEnabled
-            prefs[Keys.LANDSCAPE_QUIET_MODE] = s.landscapeQuietMode
-            prefs[Keys.AUTO_ROTATE_SUGGESTION] = s.autoRotateSuggestionEnabled
-            prefs[Keys.CALENDAR_REMINDERS] = s.calendarRemindersEnabled
-            prefs[Keys.MUTED_CHANNELS] = json.encodeToString(s.mutedNotificationChannels)
             prefs[Keys.QUICK_TOGGLES] = json.encodeToString(s.includedQuickToggles)
             prefs[Keys.ALLOWED_MUSIC_PACKAGES] = json.encodeToString(s.allowedMusicPackages)
             prefs[Keys.PINNED_APPS] = json.encodeToString(s.pinnedAppPackages)
+            prefs[Keys.FLOATING_APPS] = json.encodeToString(s.floatingAppPackages)
             prefs[Keys.TAP_GESTURE] = s.tapGesture.name
             prefs[Keys.LONG_PRESS_GESTURE] = s.longPressGesture.name
 
@@ -652,6 +638,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.WIZARD_COMPLETED] = s.wizardCompleted
             prefs[Keys.FIRST_RUN_TIPS_SHOWN] = s.firstRunTipsShown
             prefs[Keys.ACCESSIBILITY_WAS_ENABLED] = s.accessibilityWasEnabled
+            prefs[Keys.VERIFIED_FLOATING_PATH] = s.verifiedFloatingPath
             if (s.vaultScreenshotsTreeUri != null) {
                 prefs[Keys.VAULT_SCREENSHOTS_TREE_URI] = s.vaultScreenshotsTreeUri
             } else {

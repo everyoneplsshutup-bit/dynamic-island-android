@@ -60,25 +60,21 @@ private const val LIQUID_EDGE_AGSL = """
         float2 center = iResolution * 0.5;
         float2 p = fragCoord - center;
         float dist = sdSuperellipse(p, center * 0.96);
-        float edgeNorm = clamp((dist + 24.0) / 24.0, 0.0, 1.0);
-        float edgeMask = pow(edgeNorm, 2.3);
+        float edgeMask = smoothstep(-22.0, 0.0, dist);
         float2 dir = normalize(p + float2(0.001));
-        float bendMag = clamp(-iBendScale / 112.0, 0.5, 1.8);
-        float2 disp = dir * edgeMask * iRefractStrength * bendMag;
+        float2 disp = dir * edgeMask * iRefractStrength;
+        float2 bendOffset = p * edgeMask * (iBendScale * 0.0005);
 
-        // Chromatic RGB dispersion confined to optical rim; flat center remains undistorted
-        half4 baseCol = content.eval(fragCoord - disp);
-        half4 redCol = content.eval(fragCoord - disp * 1.24);
-        half4 blueCol = content.eval(fragCoord - disp * 0.76);
+        // Subtle RGB dispersion along curved glass boundary with curved dome bend
+        half4 baseCol = content.eval(fragCoord - disp + bendOffset);
+        half4 redCol = content.eval(fragCoord - disp * 1.18 + bendOffset);
+        half4 blueCol = content.eval(fragCoord - disp * 0.82 + bendOffset);
         half3 refracted = half3(redCol.r, baseCol.g, blueCol.b);
 
-        // Dual opposed specular caustic rim oriented to primary and counter light
-        float2 lightDir1 = normalize(iLightPos - center + float2(0.001));
-        float2 lightDir2 = -lightDir1;
-        float rimDot1 = pow(clamp(dot(dir, lightDir1) * 0.5 + 0.5, 0.0, 1.0), 1.8);
-        float rimDot2 = pow(clamp(dot(dir, lightDir2) * 0.5 + 0.5, 0.0, 1.0), 2.4);
-        float rimBand = smoothstep(-14.0, -0.8, dist);
-        float fresnel = rimBand * (0.10 + 0.28 * rimDot1 + 0.14 * rimDot2);
+        // Soft specular caustic rim oriented toward light position
+        float2 lightDir = normalize(iLightPos - center + float2(0.001));
+        float rimDot = clamp(dot(dir, lightDir) * 0.5 + 0.5, 0.0, 1.0);
+        float fresnel = smoothstep(-14.0, -1.0, dist) * (0.14 + 0.24 * rimDot);
 
         return half4(clamp(refracted + half3(fresnel), 0.0, 1.0), baseCol.a);
     }
@@ -115,10 +111,11 @@ fun Modifier.metaballParentLayer(enabled: Boolean): Modifier {
 }
 
 /**
- * Optical Liquid Glass chrome modifier (§9 Two Looks ONLY: Dark vs Apple Liquid):
- * - Clear Glass on compact pills / chips / dock (`isRegularCard = false`)
- * - Regular Glass on expanded cards (`isRegularCard = true`) for crisp text legibility
- * - Cached AGSL RuntimeShader uniforms updated ONLY when size changes (zero idle invalidations)
+ * Optical Liquid Glass chrome modifier:
+ * - When a sibling [LayerBackdrop] is provided (inside ObsidianCrimsonBackground), applies real
+ *   Kyant backdrop blur + optical lens distortion over live background graphics.
+ * - On Android 13+ (API 33), chains a superellipse SDF AGSL RuntimeShader for curved edge refraction,
+ *   dispersion, and specular Fresnel highlights, with zero-crash fallbacks on older devices/Robolectric.
  */
 fun Modifier.islandGlassChrome(
     shape: Shape,
@@ -130,10 +127,7 @@ fun Modifier.islandGlassChrome(
     isHighlighted: Boolean = false,
     backdrop: LayerBackdrop? = null,
     crossWindowBlurActive: Boolean = false,
-    allowDarkBorder: Boolean = true,
-    performanceMode: Boolean = false,
-    isRegularCard: Boolean = false,
-    bendScale: Float = -112f
+    allowDarkBorder: Boolean = true
 ): Modifier {
     val effectiveStyle = if (solidFallback) PillStyle.BLACK else pillStyle
     if (effectiveStyle == PillStyle.BLACK) {
@@ -151,13 +145,12 @@ fun Modifier.islandGlassChrome(
     }
 
     val density = glassDensity.coerceIn(0f, 1f)
-    val isLiquid = effectiveStyle == PillStyle.APPLE_LIQUID
+    val isLiquid = effectiveStyle == PillStyle.LIQUID_GLASS
     val glassBrush = IslandColors.blendGlassBase(
         materialYouColor = accentColor,
         density = density,
         pillStyle = effectiveStyle,
-        reduceGlass = reduceGlass || performanceMode,
-        isRegularCard = isRegularCard
+        reduceGlass = reduceGlass
     )
     val borderBrush = IslandColors.liquidBorderBrush(
         useGlass = true,
@@ -166,47 +159,39 @@ fun Modifier.islandGlassChrome(
         isLiquidStyle = isLiquid
     )
 
-    val kyantBackdropMod = if (backdrop != null && !reduceGlass && !performanceMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    val kyantBackdropMod = if (backdrop != null && !reduceGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         Modifier.drawBackdrop(
             backdrop = backdrop,
             shape = { shape },
             effects = {
-                if (isRegularCard) {
-                    backdropBlur(radius = 20.dp.toPx())
+                backdropBlur(radius = if (isLiquid) 12.dp.toPx() else 22.dp.toPx())
+                if (isLiquid) {
+                    lens(
+                        refractionHeight = 18.dp.toPx(),
+                        refractionAmount = 32.dp.toPx(),
+                        depthEffect = true
+                    )
                 }
-                lens(
-                    refractionHeight = if (isRegularCard) 14.dp.toPx() else 18.dp.toPx(),
-                    refractionAmount = if (isRegularCard) 24.dp.toPx() else 32.dp.toPx(),
-                    depthEffect = true
-                )
             }
         )
     } else {
         Modifier
     }
 
-    val agslRefractMod = if (isLiquid && !reduceGlass && !performanceMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    val agslRefractMod = if (isLiquid && !reduceGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         val shader = runCatching { RuntimeShader(LIQUID_EDGE_AGSL) }.getOrNull()
         if (shader != null) {
-            var cachedW = -1f
-            var cachedH = -1f
-            var cachedEffect: androidx.compose.ui.graphics.RenderEffect? = null
             Modifier.graphicsLayer {
                 if (size.width >= 8f && size.height >= 8f) {
-                    if (size.width != cachedW || size.height != cachedH || cachedEffect == null) {
-                        cachedW = size.width
-                        cachedH = size.height
-                        runCatching {
-                            shader.setFloatUniform("iResolution", size.width, size.height)
-                            shader.setFloatUniform("iLightPos", size.width * 0.25f, size.height * 0.12f)
-                            shader.setFloatUniform("iRefractStrength", if (isRegularCard) 4.2f else 5.5f)
-                            shader.setFloatUniform("iBendScale", bendScale.coerceIn(-180f, -60f))
-                            cachedEffect = AndroidRenderEffect
-                                .createRuntimeShaderEffect(shader, "content")
-                                .asComposeRenderEffect()
-                        }
+                    runCatching {
+                        shader.setFloatUniform("iResolution", size.width, size.height)
+                        shader.setFloatUniform("iLightPos", size.width * 0.25f, size.height * 0.12f)
+                        shader.setFloatUniform("iRefractStrength", 5.5f)
+                        shader.setFloatUniform("iBendScale", -112f)
+                        renderEffect = AndroidRenderEffect
+                            .createRuntimeShaderEffect(shader, "content")
+                            .asComposeRenderEffect()
                     }
-                    renderEffect = cachedEffect
                 }
             }
         } else {
@@ -223,12 +208,13 @@ fun Modifier.islandGlassChrome(
         .then(agslRefractMod)
         .drawWithContent {
             drawContent()
-            if (isLiquid && !reduceGlass && !performanceMode) {
+            if (isLiquid && !reduceGlass) {
+                // Curved internal dome caustic + opposite chromatic shimmer
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(
                             Color.White.copy(alpha = if (crossWindowBlurActive) 0.18f else 0.14f),
-                            accentColor.copy(alpha = 0.14f),
+                            accentColor.copy(alpha = 0.15f),
                             Color.Transparent
                         ),
                         center = Offset(size.width * 0.22f, size.height * 0.14f),

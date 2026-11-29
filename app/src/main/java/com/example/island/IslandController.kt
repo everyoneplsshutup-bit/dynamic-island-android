@@ -587,6 +587,22 @@ class IslandController(
         _state.update { it.copy(isFlashlightCardOpen = open) }
     }
 
+    fun setFloatingSidebarOpen(@Suppress("UNUSED_PARAMETER") open: Boolean) {
+        _state.update { it.copy(isFloatingSidebarOpen = false) }
+    }
+
+    fun setFloatingMiniTab(tab: IslandTab?) {
+        _state.update {
+            it.copy(
+                activeFloatingMiniTab = null,
+                isFloatingSidebarOpen = false
+            )
+        }
+        if (tab != null) {
+            expand(tab)
+        }
+    }
+
     fun setDragOverIsland(active: Boolean) {
         _state.update { it.copy(isDragOverIsland = active) }
     }
@@ -693,20 +709,6 @@ class IslandController(
         }
     }
 
-    fun setLandscapeQuiet(quiet: Boolean) {
-        _state.update { current ->
-            if (current.isLandscapeQuiet == quiet) current
-            else current.copy(isLandscapeQuiet = quiet)
-        }
-    }
-
-    fun setAutoRotateSuggestion(targetRotation: Int?) {
-        _state.update { current ->
-            if (current.pendingAutoRotateSuggestion == targetRotation) current
-            else current.copy(pendingAutoRotateSuggestion = targetRotation)
-        }
-    }
-
     fun clearAlerts() {
         clearInboxWithUndo()
     }
@@ -726,9 +728,9 @@ class IslandController(
         a is IslandActivity.Timer && b is IslandActivity.Timer ->
             a.label == b.label && (a.remainingMs / 1000L) == (b.remainingMs / 1000L) && a.isRunning == b.isRunning
         a is IslandActivity.Charging && b is IslandActivity.Charging ->
-            a.levelPercent == b.levelPercent && a.isCharging == b.isCharging && a.isFull == b.isFull && a.pluggedLabel == b.pluggedLabel && a.chargeEtaMinutes == b.chargeEtaMinutes
+            a.levelPercent == b.levelPercent && a.isCharging == b.isCharging && a.isFull == b.isFull && a.pluggedLabel == b.pluggedLabel
         a is IslandActivity.NotificationPreview && b is IslandActivity.NotificationPreview ->
-            a.packageName == b.packageName && a.appName == b.appName && a.title == b.title && a.text == b.text && a.otpCode == b.otpCode
+            a.packageName == b.packageName && a.appName == b.appName && a.title == b.title && a.text == b.text
         a is IslandActivity.DownloadProgress && b is IslandActivity.DownloadProgress ->
             a.title == b.title && a.progress == b.progress && a.max == b.max && a.indeterminate == b.indeterminate && a.speedText == b.speedText
         a is IslandActivity.ScreenRecording && b is IslandActivity.ScreenRecording ->

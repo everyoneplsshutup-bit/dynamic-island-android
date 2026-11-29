@@ -1,25 +1,25 @@
 package com.example.island
 
-import android.app.RemoteInput
+import android.app.AlarmManager
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.TrafficStats
 import android.net.Uri
 import android.os.Build
-import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.Transition
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
@@ -36,13 +36,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -57,17 +57,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Event
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
@@ -77,8 +76,6 @@ import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
@@ -95,6 +92,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -110,15 +108,12 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -144,17 +139,15 @@ import com.example.media.MediaUiState
 import com.example.media.MusicCompactWaveform
 import com.example.media.MusicExpandedView
 import com.example.notifications.OtpExtractor
-import com.example.notifications.ReplySafetyGuard
 import com.example.ocr.OcrBitmapHolder
 import com.example.ocr.OcrSelectionOverlay
 import com.example.system.AnimationStyle
-import com.example.system.CalendarReminderReader
 import com.example.system.CompanionPosition
 import com.example.system.ExpandedSwipeAction
+import com.example.system.IdleWidgetType
 import com.example.system.IslandSettings
 import com.example.system.IslandTab
 import com.example.system.LockScreenPreset
-import com.example.system.NextAlarmReader
 import com.example.system.PillStyle
 import com.example.system.ScreenRecorderManager
 import com.example.system.TimerEngine
@@ -170,112 +163,35 @@ import com.example.ui.theme.metaballParentLayer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private fun lerpF(start: Float, stop: Float, fraction: Float): Float =
-    start + (stop - start) * fraction.coerceIn(0f, 1f)
-
 private class DeadZoneGuardState(var violated: Boolean = false)
 
-private fun buildMorphCollarPath(
-    left: Float,
-    w: Float,
-    h: Float,
-    rPx: Float,
-    holeWPx: Float,
-    neckDropPx: Float,
-    collarBlend: Float,
-    cutoutOffsetPx: Float = 0f
-): Path {
-    val path = Path()
-    val blend = collarBlend.coerceIn(0f, 1f)
-    val drop = neckDropPx * blend
-    if (blend <= 0.02f || drop < 2f || w < holeWPx + rPx * 2.2f) {
-        path.addRoundRect(
-            RoundRect(
-                left = left,
-                top = 0f,
-                right = left + w,
-                bottom = h,
-                cornerRadius = CornerRadius(rPx, rPx)
-            )
-        )
-        return path
-    }
-    val bodyTop = drop
-    val cx = (left + w / 2f + cutoutOffsetPx).coerceIn(left + rPx + 24f, left + w - rPx - 24f)
-    val collarHoleW = holeWPx.coerceIn(28f, w * 0.35f)
-    val shoulderSpan = collarHoleW * 0.85f
-    val neckLeftX = (cx - collarHoleW * 0.5f - shoulderSpan).coerceAtLeast(left + rPx + 4f)
-    val neckRightX = (cx + collarHoleW * 0.5f + shoulderSpan).coerceAtMost(left + w - rPx - 4f)
-    val collarLeftX = cx - collarHoleW * 0.44f
-    val collarRightX = cx + collarHoleW * 0.44f
-
-    path.moveTo(left, bodyTop + rPx)
-    path.quadraticTo(left, bodyTop, left + rPx, bodyTop)
-    path.lineTo(neckLeftX, bodyTop)
-    path.cubicTo(
-        neckLeftX + shoulderSpan * 0.55f, bodyTop,
-        collarLeftX - shoulderSpan * 0.25f, 0f,
-        collarLeftX, 0f
-    )
-    path.lineTo(collarRightX, 0f)
-    path.cubicTo(
-        collarRightX + shoulderSpan * 0.25f, 0f,
-        neckRightX - shoulderSpan * 0.55f, bodyTop,
-        neckRightX, bodyTop
-    )
-    path.lineTo(left + w - rPx, bodyTop)
-    path.quadraticTo(left + w, bodyTop, left + w, bodyTop + rPx)
-    path.lineTo(left + w, h - rPx)
-    path.quadraticTo(left + w, h, left + w - rPx, h)
-    path.lineTo(left + rPx, h)
-    path.quadraticTo(left, h, left, h - rPx)
-    path.close()
-    return path
-}
-
 private class MorphCapsuleShape(
-    private val holeWidthDp: Float,
-    private val holeHeightDp: Float,
-    private val widthDpProvider: () -> Float,
-    private val heightDpProvider: () -> Float,
-    private val radiusDpProvider: () -> Float,
-    private val collarBlendProvider: () -> Float
+    private val widthDpState: State<Float>,
+    private val heightDpState: State<Float>,
+    private val radiusDpState: State<Float>
 ) : Shape {
     override fun createOutline(
         size: Size,
         layoutDirection: LayoutDirection,
         density: Density
     ): Outline {
-        val w = (widthDpProvider() * density.density).coerceIn(1f, size.width.coerceAtLeast(1f))
-        val h = (heightDpProvider() * density.density).coerceIn(1f, size.height.coerceAtLeast(1f))
-        val r = (radiusDpProvider() * density.density).coerceIn(0f, minOf(w, h) / 2f)
+        val w = (widthDpState.value * density.density).coerceIn(1f, size.width.coerceAtLeast(1f))
+        val h = (heightDpState.value * density.density).coerceIn(1f, size.height.coerceAtLeast(1f))
+        val r = (radiusDpState.value * density.density).coerceIn(0f, minOf(w, h) / 2f)
         val left = ((size.width - w) / 2f).coerceAtLeast(0f)
-        val collarBlend = collarBlendProvider().coerceIn(0f, 1f)
-        if (collarBlend <= 0.02f) {
-            return Outline.Rounded(
-                RoundRect(
-                    left = left,
-                    top = 0f,
-                    right = left + w,
-                    bottom = h,
-                    cornerRadius = CornerRadius(r, r)
-                )
-            )
-        }
-        val holeWPx = (holeWidthDp + 10f) * density.density
-        val neckDropPx = (holeHeightDp * 0.56f) * density.density
-        return Outline.Generic(
-            buildMorphCollarPath(
+        return Outline.Rounded(
+            RoundRect(
                 left = left,
-                w = w,
-                h = h,
-                rPx = r,
-                holeWPx = holeWPx,
-                neckDropPx = neckDropPx,
-                collarBlend = collarBlend
+                top = 0f,
+                right = left + w,
+                bottom = h,
+                cornerRadius = CornerRadius(r, r)
             )
         )
     }
@@ -285,108 +201,99 @@ private fun DrawScope.drawMorphCapsuleChrome(
     widthDp: Float,
     heightDp: Float,
     radiusDp: Float,
-    collarBlend: Float,
-    holeWidthDp: Float,
-    holeHeightDp: Float,
     glassAlpha: Float,
     pillStyle: PillStyle,
     glassDensity: Float,
     reduceGlass: Boolean,
     solidFallback: Boolean,
     accentColor: Color,
-    isHighlighted: Boolean,
-    performanceMode: Boolean = false
+    isHighlighted: Boolean
 ) {
     val w = (widthDp * density).coerceIn(1f, size.width.coerceAtLeast(1f))
     val h = (heightDp * density).coerceIn(1f, size.height.coerceAtLeast(1f))
     val r = (radiusDp * density).coerceIn(0f, minOf(w, h) / 2f)
     val left = ((size.width - w) / 2f).coerceAtLeast(0f)
-    val holeWPx = (holeWidthDp + 10f) * density
-    val neckDropPx = (holeHeightDp * 0.56f) * density
-    val path = buildMorphCollarPath(
-        left = left,
-        w = w,
-        h = h,
-        rPx = r,
-        holeWPx = holeWPx,
-        neckDropPx = neckDropPx,
-        collarBlend = collarBlend
-    )
+    val corner = CornerRadius(r, r)
 
     val effectiveStyle = if (solidFallback) PillStyle.BLACK else pillStyle
     val g = glassAlpha.coerceIn(0f, 1f)
 
     if (effectiveStyle == PillStyle.BLACK) {
-        drawPath(path = path, color = IslandColors.PillBlack)
-        drawPath(
-            path = path,
+        drawRoundRect(
+            color = IslandColors.PillBlack,
+            topLeft = Offset(left, 0f),
+            size = Size(w, h),
+            cornerRadius = corner
+        )
+        drawRoundRect(
             color = if (isHighlighted) accentColor.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.16f),
+            topLeft = Offset(left, 0f),
+            size = Size(w, h),
+            cornerRadius = corner,
             style = Stroke(width = (if (isHighlighted) 1.4f else 1.0f).dp.toPx())
         )
         return
     }
 
-    val isLiquid = effectiveStyle == PillStyle.APPLE_LIQUID
-    val isRegularCard = collarBlend > 0.45f
+    val isLiquid = effectiveStyle == PillStyle.LIQUID_GLASS
     val d = glassDensity.coerceIn(0f, 1f)
-    val targetBaseAlpha = when {
-        isLiquid && isRegularCard -> (0.86f - d * 0.16f).coerceIn(0.68f, 0.88f)
-        isLiquid -> (0.72f - d * 0.34f).coerceIn(0.32f, 0.78f)
-        else -> (0.90f - d * 0.28f).coerceIn(0.55f, 0.92f)
-    }
+    val targetBaseAlpha = if (isLiquid) (0.58f + d * 0.24f).coerceIn(0.58f, 0.82f) else (0.68f + d * 0.20f).coerceIn(0.68f, 0.88f)
     val obsidianUnderlayAlpha = 0.96f * (1f - g) + targetBaseAlpha * g
 
-    // Continuous obsidian core smoothly liquefies into translucent glass along the camera-collar silhouette
-    drawPath(
-        path = path,
-        color = IslandColors.PillBlack.copy(alpha = obsidianUnderlayAlpha)
+    // Continuous obsidian core smoothly liquefies into translucent glass so card never vanishes mid-morph
+    drawRoundRect(
+        color = IslandColors.PillBlack.copy(alpha = obsidianUnderlayAlpha),
+        topLeft = Offset(left, 0f),
+        size = Size(w, h),
+        cornerRadius = corner
     )
 
     if (g > 0.01f) {
         val topTintAlpha = if (isLiquid) (0.16f + d * 0.08f) else 0.12f
         val botTintAlpha = if (isLiquid) (0.12f + d * 0.06f) else 0.07f
-        clipPath(path) {
-            drawRect(
-                brush = Brush.verticalGradient(
+        drawRoundRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.14f * g),
+                    accentColor.copy(alpha = topTintAlpha * g),
+                    accentColor.copy(alpha = botTintAlpha * g)
+                ),
+                startY = 0f,
+                endY = h
+            ),
+            topLeft = Offset(left, 0f),
+            size = Size(w, h),
+            cornerRadius = corner
+        )
+        if (isLiquid && !reduceGlass) {
+            drawRoundRect(
+                brush = Brush.radialGradient(
                     colors = listOf(
-                        Color.White.copy(alpha = 0.14f * g),
-                        accentColor.copy(alpha = topTintAlpha * g),
-                        accentColor.copy(alpha = botTintAlpha * g)
+                        Color.White.copy(alpha = 0.16f * g),
+                        accentColor.copy(alpha = 0.14f * g),
+                        Color.Transparent
                     ),
-                    startY = 0f,
-                    endY = h
+                    center = Offset(left + w * 0.24f, h * 0.14f),
+                    radius = (maxOf(w, h) * 0.88f).coerceAtLeast(1f)
                 ),
                 topLeft = Offset(left, 0f),
-                size = Size(w, h)
+                size = Size(w, h),
+                cornerRadius = corner
             )
-            if (isLiquid && !reduceGlass && !performanceMode) {
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = 0.16f * g),
-                            accentColor.copy(alpha = 0.14f * g),
-                            Color.Transparent
-                        ),
-                        center = Offset(left + w * 0.24f, h * 0.14f),
-                        radius = (maxOf(w, h) * 0.88f).coerceAtLeast(1f)
+            drawRoundRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color(0x2890E0FF).copy(alpha = 0.16f * g),
+                        accentColor.copy(alpha = 0.10f * g),
+                        Color.Transparent
                     ),
-                    topLeft = Offset(left, 0f),
-                    size = Size(w, h)
-                )
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color(0x2890E0FF).copy(alpha = 0.16f * g),
-                            accentColor.copy(alpha = 0.10f * g),
-                            Color.Transparent
-                        ),
-                        center = Offset(left + w * 0.80f, h * 0.84f),
-                        radius = (maxOf(w, h) * 0.70f).coerceAtLeast(1f)
-                    ),
-                    topLeft = Offset(left, 0f),
-                    size = Size(w, h)
-                )
-            }
+                    center = Offset(left + w * 0.80f, h * 0.84f),
+                    radius = (maxOf(w, h) * 0.70f).coerceAtLeast(1f)
+                ),
+                topLeft = Offset(left, 0f),
+                size = Size(w, h),
+                cornerRadius = corner
+            )
         }
     }
 
@@ -403,9 +310,11 @@ private fun DrawScope.drawMorphCapsuleChrome(
             endY = h
         )
     }
-    drawPath(
-        path = path,
+    drawRoundRect(
         brush = borderBrush,
+        topLeft = Offset(left, 0f),
+        size = Size(w, h),
+        cornerRadius = corner,
         style = Stroke(width = (if (isHighlighted) 1.5f else if (isLiquid) 1.25f else 0.9f).dp.toPx())
     )
 }
@@ -451,7 +360,6 @@ fun IslandOverlayRoot(
     app: DynamicIslandApp,
     exclusionZone: ExclusionZone = DeadZoneGeometry.measureLive(LocalContext.current, IslandSettings()),
     crossWindowBlurSupported: Boolean = false,
-    windowOriginDp: Offset = Offset.Zero,
     pullDownProgressProvider: () -> Float = { 0f },
     isPillPressedProvider: () -> Boolean = { false },
     onRequestHaptic: () -> Unit,
@@ -478,10 +386,6 @@ fun IslandOverlayRoot(
     }
     val musicAccent = remember(mediaState.artworkAccentArgb, accentColor) {
         mediaState.artworkAccentArgb?.let { Color(it) } ?: accentColor
-    }
-    val notifCardAccent = remember(state.primaryActivity, settings.matchAppColor, accentColor) {
-        val np = state.primaryActivity as? IslandActivity.NotificationPreview
-        if (settings.matchAppColor && np?.accentArgb != null) Color(np.accentArgb) else accentColor
     }
 
     if (!settings.islandEnabled && !state.isCalibrationPreview) {
@@ -518,11 +422,21 @@ fun IslandOverlayRoot(
             )
         }
     }
-    val idleMetrics = remember(holeW, holeH) {
-        DeadZoneGeometry.idleCameraPillMetrics(holeW, holeH)
+    val idleMetrics = remember(holeW, holeH, settings.appleWidthIdlePill) {
+        DeadZoneGeometry.idleCameraPillMetrics(holeW, holeH, appleWidth = settings.appleWidthIdlePill)
     }
-    val idleWidthDp = idleMetrics.widthDp
-    val idleHeightDp = idleMetrics.heightDp
+    val idleWidthDp = remember(settings.whenIdleMode, compactMetrics.totalWidthDp, idleMetrics.widthDp) {
+        when (settings.whenIdleMode) {
+            WhenIdleMode.INFO_PILL -> compactMetrics.totalWidthDp
+            WhenIdleMode.CAMERA_ONLY, WhenIdleMode.HIDDEN -> idleMetrics.widthDp
+        }
+    }
+    val idleHeightDp = remember(settings.whenIdleMode, compactMetrics.pillHeightDp, idleMetrics.heightDp) {
+        when (settings.whenIdleMode) {
+            WhenIdleMode.INFO_PILL -> compactMetrics.pillHeightDp
+            WhenIdleMode.CAMERA_ONLY, WhenIdleMode.HIDDEN -> idleMetrics.heightDp
+        }
+    }
     val mediumTargetWidthDp = remember(exclusionZone.screenWidthPx, exclusionZone.density) {
         DeadZoneGeometry.boundedCardWidthDp(
             screenWidthPx = exclusionZone.screenWidthPx,
@@ -538,108 +452,129 @@ fun IslandOverlayRoot(
         )
     }
     val cardTopClearanceDp = remember(exclusionZone) {
-        if (exclusionZone.isLandscape) DeadZoneGeometry.cardTopAnchorDp(exclusionZone) else 0f
+        DeadZoneGeometry.cardTopAnchorDp(exclusionZone)
     }
     var measuredMediumHeightDp by remember { mutableFloatStateOf(202f) }
     var measuredExpandedHeightDp by remember { mutableFloatStateOf(316f) }
     val densityPx = androidx.compose.ui.platform.LocalDensity.current.density
 
-    // Round 5 §10 single-p morph choreography: ONE normalized `p` (0f..1f) + critically-damped `heightP`
-    // drive width, height, cornerRadius, concave collar blend, posY, glassAlpha, and >=85% content handover.
     val morphTransition = updateTransition(targetState = state.mode, label = "island_morph")
-    val cardOpenPState = morphTransition.animateFloat(
-        transitionSpec = {
-            MotionTokens.round5MorphSpec(
-                expanding = targetState == IslandMode.MEDIUM || targetState == IslandMode.EXPANDED,
-                reducedMotion = reduceMotion,
-                style = effectiveStyle,
-                durationScale = durationScale
-            )
-        },
-        label = "round5_morph_p"
-    ) { mode ->
-        if (mode == IslandMode.MEDIUM || mode == IslandMode.EXPANDED) 1f else 0f
-    }
-    val heightPState = morphTransition.animateFloat(
-        transitionSpec = {
-            MotionTokens.round5HeightSpec(
-                expanding = targetState == IslandMode.MEDIUM || targetState == IslandMode.EXPANDED,
-                reducedMotion = reduceMotion,
-                style = effectiveStyle,
-                durationScale = durationScale
-            )
-        },
-        label = "round5_height_p"
-    ) { mode ->
-        if (mode == IslandMode.MEDIUM || mode == IslandMode.EXPANDED) 1f else 0f
-    }
-    val compactPState = morphTransition.animateFloat(
-        transitionSpec = {
-            MotionTokens.round5MorphSpec(
-                expanding = targetState != IslandMode.IDLE,
-                reducedMotion = reduceMotion,
-                style = effectiveStyle,
-                durationScale = durationScale
-            )
-        },
-        label = "round5_compact_p"
-    ) { mode ->
-        if (mode == IslandMode.IDLE) 0f else 1f
-    }
-    val stageExpandPState = morphTransition.animateFloat(
-        transitionSpec = {
-            MotionTokens.round5MorphSpec(
-                expanding = targetState == IslandMode.EXPANDED,
-                reducedMotion = reduceMotion,
-                style = effectiveStyle,
-                durationScale = durationScale
-            )
-        },
-        label = "round5_stage_expand_p"
-    ) { mode ->
-        if (mode == IslandMode.EXPANDED) 1f else 0f
+    val morphSpringSpec: @Composable Transition.Segment<IslandMode>.() -> FiniteAnimationSpec<Float> = {
+        when {
+            effectiveStyle == AnimationStyle.NONE -> snap()
+            targetState == IslandMode.IDLE || targetState == IslandMode.COMPACT || targetState == IslandMode.SPLIT -> {
+                if (initialState == IslandMode.EXPANDED || initialState == IslandMode.MEDIUM) {
+                    MotionTokens.collapseSpec(effectiveStyle, durationScale)
+                } else {
+                    MotionTokens.pillMorphSpec(effectiveStyle, durationScale)
+                }
+            }
+            targetState == IslandMode.MEDIUM -> {
+                if (initialState == IslandMode.EXPANDED) {
+                    MotionTokens.collapseSpec(effectiveStyle, durationScale)
+                } else {
+                    MotionTokens.idleToMediumSpec(effectiveStyle, elasticity, durationScale)
+                }
+            }
+            targetState == IslandMode.EXPANDED -> {
+                MotionTokens.openingEffectSpec(settings.openingEffect, effectiveStyle, elasticity, durationScale)
+            }
+            else -> MotionTokens.spatialDefault(effectiveStyle, elasticity, durationScale)
+        }
     }
 
-    val baseWidthDpProvider = {
-        val targetCompactW = if (state.mode == IslandMode.SPLIT) {
-            compactMetrics.totalWidthDp + 44f
-        } else {
-            compactMetrics.totalWidthDp
+    val morphWidthDpState = morphTransition.animateFloat(
+        transitionSpec = morphSpringSpec,
+        label = "morph_width"
+    ) { mode ->
+        when (mode) {
+            IslandMode.IDLE -> idleWidthDp
+            IslandMode.COMPACT -> compactMetrics.totalWidthDp
+            IslandMode.SPLIT -> compactMetrics.totalWidthDp + 44f
+            IslandMode.MEDIUM -> mediumTargetWidthDp
+            IslandMode.EXPANDED -> fullTargetWidthDp
         }
-        lerpF(idleWidthDp, targetCompactW, compactPState.value)
     }
-    val baseHeightDpProvider = {
-        lerpF(idleHeightDp, compactMetrics.pillHeightDp, compactPState.value)
-    }
-    val currentWidthDpProvider = {
-        val openW = lerpF(mediumTargetWidthDp, fullTargetWidthDp, stageExpandPState.value)
-        lerpF(baseWidthDpProvider(), openW, cardOpenPState.value)
-    }
-    val currentHeightDpProvider = {
-        val targetMedH = measuredMediumHeightDp.coerceIn(DeadZoneGeometry.MEDIUM_MIN_HEIGHT_DP, DeadZoneGeometry.MEDIUM_MAX_HEIGHT_DP)
-        val targetFullH = measuredExpandedHeightDp.coerceIn(220f, DeadZoneGeometry.FULL_MAX_HEIGHT_DP)
-        val openH = lerpF(targetMedH, targetFullH, stageExpandPState.value)
-        // Height lags slightly behind initial horizontal wing stretch (critically damped, zero height bounce)
-        val hp = ((heightPState.value - 0.08f) / 0.92f).coerceIn(0f, 1f)
-        lerpF(baseHeightDpProvider(), openH, if (effectiveStyle == AnimationStyle.NONE) cardOpenPState.value else hp)
-    }
-    val currentRadiusDpProvider = {
-        val openR = lerpF(IslandColors.MediumOuterRadius.value, IslandColors.ExpandedOuterRadius.value, stageExpandPState.value)
-        lerpF(baseHeightDpProvider() * 0.5f, openR, cardOpenPState.value)
-    }
-    val currentCollarBlendProvider = {
-        if (exclusionZone.isLandscape) 0f else cardOpenPState.value.coerceIn(0f, 1f)
-    }
-    val currentPosYDpProvider = {
-        lerpF(0f, cardTopClearanceDp, cardOpenPState.value)
-    }
-    val handoverGateProvider = {
-        if (effectiveStyle == AnimationStyle.NONE) {
-            if (state.mode == IslandMode.MEDIUM || state.mode == IslandMode.EXPANDED) 1f else 0f
-        } else {
-            ((cardOpenPState.value - MotionTokens.ROUND5_HANDOVER_THRESHOLD) /
-                (1f - MotionTokens.ROUND5_HANDOVER_THRESHOLD)).coerceIn(0f, 1f)
+    val morphHeightDpState = morphTransition.animateFloat(
+        transitionSpec = morphSpringSpec,
+        label = "morph_height"
+    ) { mode ->
+        when (mode) {
+            IslandMode.IDLE -> idleHeightDp
+            IslandMode.COMPACT, IslandMode.SPLIT -> compactMetrics.pillHeightDp
+            IslandMode.MEDIUM -> measuredMediumHeightDp.coerceIn(DeadZoneGeometry.MEDIUM_MIN_HEIGHT_DP, DeadZoneGeometry.MEDIUM_MAX_HEIGHT_DP)
+            IslandMode.EXPANDED -> measuredExpandedHeightDp.coerceIn(220f, DeadZoneGeometry.FULL_MAX_HEIGHT_DP)
         }
+    }
+    val morphRadiusDpState = morphTransition.animateFloat(
+        transitionSpec = morphSpringSpec,
+        label = "morph_radius"
+    ) { mode ->
+        when (mode) {
+            IslandMode.IDLE -> idleHeightDp * 0.5f
+            IslandMode.COMPACT, IslandMode.SPLIT -> compactMetrics.pillHeightDp * 0.5f
+            IslandMode.MEDIUM -> IslandColors.MediumOuterRadius.value
+            IslandMode.EXPANDED -> IslandColors.ExpandedOuterRadius.value
+        }
+    }
+    val morphPosYDpState = morphTransition.animateFloat(
+        transitionSpec = morphSpringSpec,
+        label = "morph_pos_y"
+    ) { mode ->
+        when (mode) {
+            IslandMode.IDLE, IslandMode.COMPACT, IslandMode.SPLIT -> 0f
+            IslandMode.MEDIUM, IslandMode.EXPANDED -> if (exclusionZone.isLandscape) cardTopClearanceDp else 0f
+        }
+    }
+    val glassAlphaState = morphTransition.animateFloat(
+        transitionSpec = {
+            if (effectiveStyle == AnimationStyle.NONE) snap()
+            else MotionTokens.effectsDefault(durationScale)
+        },
+        label = "glass_alpha"
+    ) { mode ->
+        if (mode == IslandMode.MEDIUM || mode == IslandMode.EXPANDED) 1f else 0f
+    }
+
+    // Staggered Apple choreography: Header -> Body -> Bottom Chooser (fast clear on collapse)
+    val headerRevealState = morphTransition.animateFloat(
+        transitionSpec = {
+            when {
+                effectiveStyle == AnimationStyle.NONE -> snap()
+                targetState == IslandMode.EXPANDED || targetState == IslandMode.MEDIUM ->
+                    tween(durationMillis = (200 / durationScale).toInt().coerceIn(80, 320), delayMillis = 70, easing = FastOutSlowInEasing)
+                else -> tween(durationMillis = (95 / durationScale).toInt().coerceIn(40, 140), easing = FastOutLinearInEasing)
+            }
+        },
+        label = "header_reveal"
+    ) { mode ->
+        if (mode == IslandMode.MEDIUM || mode == IslandMode.EXPANDED) 1f else 0f
+    }
+    val bodyRevealState = morphTransition.animateFloat(
+        transitionSpec = {
+            when {
+                effectiveStyle == AnimationStyle.NONE -> snap()
+                targetState == IslandMode.EXPANDED || targetState == IslandMode.MEDIUM ->
+                    tween(durationMillis = (260 / durationScale).toInt().coerceIn(100, 380), delayMillis = 140, easing = MotionTokens.ContentCrossfadeEasing)
+                else -> tween(durationMillis = (85 / durationScale).toInt().coerceIn(40, 130), easing = FastOutLinearInEasing)
+            }
+        },
+        label = "body_reveal"
+    ) { mode ->
+        if (mode == IslandMode.MEDIUM || mode == IslandMode.EXPANDED) 1f else 0f
+    }
+    val chooserRevealState = morphTransition.animateFloat(
+        transitionSpec = {
+            when {
+                effectiveStyle == AnimationStyle.NONE -> snap()
+                targetState == IslandMode.EXPANDED ->
+                    tween(durationMillis = (240 / durationScale).toInt().coerceIn(90, 360), delayMillis = 200, easing = MotionTokens.ContentCrossfadeEasing)
+                else -> tween(durationMillis = (75 / durationScale).toInt().coerceIn(35, 110), easing = FastOutLinearInEasing)
+            }
+        },
+        label = "chooser_reveal"
+    ) { mode ->
+        if (mode == IslandMode.EXPANDED) 1f else 0f
     }
 
     val isPressedNow = isPillPressedProvider()
@@ -649,14 +584,11 @@ fun IslandOverlayRoot(
         label = "press_squish"
     )
 
-    val morphCapsuleShape = remember(holeW, holeH, exclusionZone.isLandscape, compactMetrics, idleWidthDp, mediumTargetWidthDp, fullTargetWidthDp) {
+    val morphCapsuleShape = remember(morphWidthDpState, morphHeightDpState, morphRadiusDpState) {
         MorphCapsuleShape(
-            holeWidthDp = holeW,
-            holeHeightDp = holeH,
-            widthDpProvider = currentWidthDpProvider,
-            heightDpProvider = currentHeightDpProvider,
-            radiusDpProvider = currentRadiusDpProvider,
-            collarBlendProvider = currentCollarBlendProvider
+            widthDpState = morphWidthDpState,
+            heightDpState = morphHeightDpState,
+            radiusDpState = morphRadiusDpState
         )
     }
 
@@ -677,8 +609,7 @@ fun IslandOverlayRoot(
             (effectiveStyle != AnimationStyle.NONE && morphTransition.currentState == IslandMode.MEDIUM)
         )
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val containerWidthDp = maxWidth.value
+    Box(modifier = Modifier.fillMaxSize()) {
         if (state.isSelectModeActive) {
             Box(
                 modifier = Modifier
@@ -717,20 +648,20 @@ fun IslandOverlayRoot(
             )
         }
 
-        // Anchor island relative to live DisplayCutout in Portrait or Landscape (accounting for shrunk windowOriginDp)
+        // Anchor island relative to live DisplayCutout in Portrait or Landscape
         val anchorAlign = when {
             exclusionZone.isLandscape && exclusionZone.isRightEdgeInLandscape -> Alignment.CenterEnd
             exclusionZone.isLandscape -> Alignment.CenterStart
             else -> Alignment.TopCenter
         }
-        val windowCenterDp = windowOriginDp.x + (containerWidthDp / 2f)
         val anchorOffsetX = if (!exclusionZone.isLandscape) {
-            (exclusionZone.cutoutRectDp.centerX - windowCenterDp).dp
+            val screenCenterDp = (exclusionZone.screenWidthPx / exclusionZone.density) / 2f
+            (exclusionZone.cutoutRectDp.centerX - screenCenterDp).dp
         } else {
             4.dp
         }
         val anchorOffsetY = if (!exclusionZone.isLandscape) {
-            ((exclusionZone.cutoutRectDp.top - 2f).coerceAtLeast(0f) - windowOriginDp.y).dp
+            (exclusionZone.cutoutRectDp.top - 2f).coerceAtLeast(0f).dp
         } else {
             0.dp
         }
@@ -786,7 +717,7 @@ fun IslandOverlayRoot(
                 showExpandedCard -> {
                     Box(
                         modifier = Modifier
-                            .offset { IntOffset(0, (currentPosYDpProvider() * densityPx).roundToInt()) }
+                            .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                             .graphicsLayer {
                                 val pull = pullDownProgressProvider()
                                 val press = pressScaleState.value
@@ -800,20 +731,16 @@ fun IslandOverlayRoot(
                             }
                             .drawBehind {
                                 drawMorphCapsuleChrome(
-                                    widthDp = currentWidthDpProvider(),
-                                    heightDp = currentHeightDpProvider(),
-                                    radiusDp = currentRadiusDpProvider(),
-                                    collarBlend = currentCollarBlendProvider(),
-                                    holeWidthDp = holeW,
-                                    holeHeightDp = holeH,
-                                    glassAlpha = cardOpenPState.value,
+                                    widthDp = morphWidthDpState.value,
+                                    heightDp = morphHeightDpState.value,
+                                    radiusDp = morphRadiusDpState.value,
+                                    glassAlpha = glassAlphaState.value,
                                     pillStyle = effectivePillStyle,
                                     glassDensity = settings.glassDensity,
                                     reduceGlass = settings.reduceGlass,
                                     solidFallback = settings.solidFallback,
-                                    accentColor = notifCardAccent,
-                                    isHighlighted = state.isDragOverIsland,
-                                    performanceMode = settings.performanceMode
+                                    accentColor = accentColor,
+                                    isHighlighted = state.isDragOverIsland
                                 )
                             }
                             .onSizeChanged { sz ->
@@ -836,10 +763,10 @@ fun IslandOverlayRoot(
                             elasticity = elasticity,
                             durationScale = durationScale,
                             drawOwnChrome = false,
-                            headerAlphaProvider = handoverGateProvider,
-                            contentAlphaProvider = handoverGateProvider,
-                            contentOffsetYDProvider = { (1f - handoverGateProvider()) * 10f },
-                            chooserAlphaProvider = handoverGateProvider,
+                            headerAlphaProvider = { headerRevealState.value.coerceIn(0f, 1f) },
+                            contentAlphaProvider = { bodyRevealState.value.coerceIn(0f, 1f) },
+                            contentOffsetYDProvider = { (1f - bodyRevealState.value.coerceIn(0f, 1f)) * 10f },
+                            chooserAlphaProvider = { chooserRevealState.value.coerceIn(0f, 1f) },
                             onRequestHaptic = onRequestHaptic,
                             onOpenAppSettings = onOpenAppSettings
                         )
@@ -849,7 +776,7 @@ fun IslandOverlayRoot(
                 showMediumStage -> {
                     Box(
                         modifier = Modifier
-                            .offset { IntOffset(0, (currentPosYDpProvider() * densityPx).roundToInt()) }
+                            .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                             .graphicsLayer {
                                 val pull = pullDownProgressProvider()
                                 val press = pressScaleState.value
@@ -863,20 +790,16 @@ fun IslandOverlayRoot(
                             }
                             .drawBehind {
                                 drawMorphCapsuleChrome(
-                                    widthDp = currentWidthDpProvider(),
-                                    heightDp = currentHeightDpProvider(),
-                                    radiusDp = currentRadiusDpProvider(),
-                                    collarBlend = currentCollarBlendProvider(),
-                                    holeWidthDp = holeW,
-                                    holeHeightDp = holeH,
-                                    glassAlpha = cardOpenPState.value,
+                                    widthDp = morphWidthDpState.value,
+                                    heightDp = morphHeightDpState.value,
+                                    radiusDp = morphRadiusDpState.value,
+                                    glassAlpha = glassAlphaState.value,
                                     pillStyle = effectivePillStyle,
                                     glassDensity = settings.glassDensity,
                                     reduceGlass = settings.reduceGlass,
                                     solidFallback = settings.solidFallback,
-                                    accentColor = notifCardAccent,
-                                    isHighlighted = state.isDragOverIsland,
-                                    performanceMode = settings.performanceMode
+                                    accentColor = accentColor,
+                                    isHighlighted = state.isDragOverIsland
                                 )
                             }
                             .onSizeChanged { sz ->
@@ -898,8 +821,8 @@ fun IslandOverlayRoot(
                             mediaState = mediaState,
                             timerState = timerState,
                             drawOwnChrome = false,
-                            headerAlphaProvider = handoverGateProvider,
-                            bodyAlphaProvider = handoverGateProvider,
+                            headerAlphaProvider = { headerRevealState.value.coerceIn(0f, 1f) },
+                            bodyAlphaProvider = { bodyRevealState.value.coerceIn(0f, 1f) },
                             onRequestHaptic = onRequestHaptic
                         )
                     }
@@ -908,12 +831,12 @@ fun IslandOverlayRoot(
                 state.mode == IslandMode.IDLE -> {
                     Box(
                         modifier = Modifier
-                            .offset { IntOffset(0, (currentPosYDpProvider() * densityPx).roundToInt()) }
+                            .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                             .graphicsLayer {
                                 val pull = pullDownProgressProvider()
                                 val press = pressScaleState.value
                                 val boost = press * (1f + pull * 0.14f)
-                                val ratioX = (currentWidthDpProvider() / idleWidthDp.coerceAtLeast(1f)).coerceIn(0.85f, 1.25f)
+                                val ratioX = (morphWidthDpState.value / idleWidthDp.coerceAtLeast(1f)).coerceIn(0.85f, 1.25f)
                                 transformOrigin = TransformOrigin(0.5f, 0f)
                                 scaleX = ratioX * boost
                                 scaleY = boost
@@ -978,12 +901,12 @@ fun IslandOverlayRoot(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
-                            .offset { IntOffset(0, (currentPosYDpProvider() * densityPx).roundToInt()) }
+                            .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                             .metaballParentLayer(settings.metaballRenderEffect && showCompanion && !reduceMotion)
                             .graphicsLayer {
                                 val pull = pullDownProgressProvider()
                                 val boost = pressScaleState.value * (1f + pull * 0.14f)
-                                val pillRatioX = (currentWidthDpProvider() / compactMetrics.totalWidthDp.coerceAtLeast(1f)).coerceIn(0.84f, 1.24f)
+                                val pillRatioX = (morphWidthDpState.value / compactMetrics.totalWidthDp.coerceAtLeast(1f)).coerceIn(0.84f, 1.24f)
                                 transformOrigin = TransformOrigin(0.5f, 0f)
                                 scaleX = (if (showCompanion) 1f else pillRatioX) * boost
                                 scaleY = boost
@@ -997,18 +920,12 @@ fun IslandOverlayRoot(
                             state = state,
                             settings = settings,
                             exclusionZone = exclusionZone,
-                            accentColor = notifCardAccent,
+                            accentColor = accentColor,
                             musicAccent = musicAccent,
                             isPlaying = mediaState.isPlaying,
                             albumArt = mediaState.albumArt,
                             effectivePillStyle = effectivePillStyle,
-                            crossWindowBlurSupported = crossWindowBlurSupported,
-                            onCopyOtp = { otp ->
-                                onRequestHaptic()
-                                app.soundManager.playCopy()
-                                app.clipboardMonitor.copyToClipboard(otp)
-                                app.islandController.showTransientBanner("Copied $otp")
-                            }
+                            crossWindowBlurSupported = crossWindowBlurSupported
                         )
                         if (settings.companionPosition == CompanionPosition.RIGHT) {
                             companionView()
@@ -1018,55 +935,7 @@ fun IslandOverlayRoot(
             }
         }
 
-        // §0 Concentric Energy Ring hugging the front camera punch-hole ONLY while charging (never on pill/card perimeters)
-        val isChargingNow = state.isBatteryCharging || primaryActivity is IslandActivity.Charging
-        if (settings.energyRingEnabled &&
-            isChargingNow &&
-            !state.isCalibrationPreview &&
-            !state.isDragOverIsland &&
-            !exclusionZone.isLandscape &&
-            (state.mode == IslandMode.IDLE || state.mode == IslandMode.COMPACT || state.mode == IslandMode.SPLIT)
-        ) {
-            val ringColor = when {
-                state.batteryLevelPercent <= 15 -> IslandColors.AccentRed
-                state.batteryLevelPercent <= 30 -> IslandColors.AccentAmber
-                else -> IslandColors.AccentGreen
-            }
-            val pctFrac = (state.batteryLevelPercent / 100f).coerceIn(0.05f, 1f)
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("camera_charging_energy_ring")
-            ) {
-                val gapPx = 2.5.dp.toPx()
-                val strokePx = 2.0.dp.toPx()
-                val cutL = (exclusionZone.cutoutRectDp.left - windowOriginDp.x).dp.toPx() - gapPx
-                val cutT = (exclusionZone.cutoutRectDp.top - windowOriginDp.y).dp.toPx() - gapPx
-                val cutW = exclusionZone.cutoutRectDp.width.dp.toPx() + gapPx * 2f
-                val cutH = exclusionZone.cutoutRectDp.height.dp.toPx() + gapPx * 2f
-                drawArc(
-                    color = ringColor.copy(alpha = 0.22f),
-                    startAngle = -90f,
-                    sweepAngle = 360f,
-                    useCenter = false,
-                    topLeft = Offset(cutL, cutT),
-                    size = Size(cutW.coerceAtLeast(1f), cutH.coerceAtLeast(1f)),
-                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                )
-                drawArc(
-                    color = ringColor,
-                    startAngle = -90f,
-                    sweepAngle = 360f * pctFrac,
-                    useCenter = false,
-                    topLeft = Offset(cutL, cutT),
-                    size = Size(cutW.coerceAtLeast(1f), cutH.coerceAtLeast(1f)),
-                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                )
-            }
-        }
-
-        // §4.8 Clickable Privacy Dots indicator beside collapsed pill with popup tooltip showing active app names
-        var showPrivacyTooltip by remember { mutableStateOf(false) }
+        // Privacy Dots indicator (Camera green / Mic orange / Location blue) beside collapsed pill
         if (settings.privacyDotsEnabled &&
             state.privacyIndicator.anyActive &&
             (state.mode == IslandMode.IDLE || state.mode == IslandMode.COMPACT || state.mode == IslandMode.SPLIT) &&
@@ -1083,12 +952,6 @@ fun IslandOverlayRoot(
                 modifier = Modifier
                     .align(anchorAlign)
                     .offset(x = anchorOffsetX - (activeHalfW + 18f).dp, y = (anchorOffsetY + 11.dp))
-                    .clip(CircleShape)
-                    .clickable {
-                        onRequestHaptic()
-                        showPrivacyTooltip = !showPrivacyTooltip
-                    }
-                    .padding(horizontal = 4.dp, vertical = 4.dp)
                     .testTag("privacy_dots_row")
             ) {
                 if (state.privacyIndicator.cameraActive) {
@@ -1100,78 +963,6 @@ fun IslandOverlayRoot(
                 if (state.privacyIndicator.locationActive) {
                     Box(Modifier.size(6.dp).clip(CircleShape).background(IslandColors.PrivacyLocBlue))
                 }
-            }
-            if (showPrivacyTooltip) {
-                val activeList = state.privacyIndicator.activeApps.ifEmpty {
-                    buildList {
-                        if (state.privacyIndicator.cameraActive) add("Camera")
-                        if (state.privacyIndicator.micActive) add("Mic")
-                        if (state.privacyIndicator.locationActive) add("Location")
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .align(anchorAlign)
-                        .offset(x = anchorOffsetX, y = (anchorOffsetY + 42.dp))
-                        .clip(CircleShape)
-                        .background(IslandColors.ObsidianCard.copy(alpha = 0.94f))
-                        .border(0.8.dp, Color.White.copy(alpha = 0.24f), CircleShape)
-                        .clickable { showPrivacyTooltip = false }
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                        .testTag("privacy_dots_tooltip")
-                ) {
-                    Text(
-                        text = activeList.joinToString(" · "),
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1
-                    )
-                }
-            }
-        }
-
-        // §4.16 Auto-Rotate Suggestion floating pill when auto-rotate is OFF and phone is held in landscape
-        val pendingRotateTarget = state.pendingAutoRotateSuggestion
-        if (pendingRotateTarget != null &&
-            settings.autoRotateSuggestionEnabled &&
-            (state.mode == IslandMode.IDLE || state.mode == IslandMode.COMPACT || state.mode == IslandMode.SPLIT)
-        ) {
-            val activeHalfW = when (state.mode) {
-                IslandMode.IDLE -> idleWidthDp / 2f
-                IslandMode.SPLIT -> (compactMetrics.totalWidthDp + 44f) / 2f
-                else -> compactMetrics.totalWidthDp / 2f
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier
-                    .align(anchorAlign)
-                    .offset(x = anchorOffsetX + (activeHalfW + 34f).dp, y = (anchorOffsetY + 4.dp))
-                    .height(30.dp)
-                    .clip(CircleShape)
-                    .background(IslandColors.ObsidianCard.copy(alpha = 0.92f))
-                    .border(0.9.dp, accentColor.copy(alpha = 0.72f), CircleShape)
-                    .clickable {
-                        onRequestHaptic()
-                        if (Settings.System.canWrite(context)) {
-                            runCatching {
-                                Settings.System.putInt(context.contentResolver, Settings.System.USER_ROTATION, pendingRotateTarget)
-                            }
-                        } else {
-                            val intent = Intent(
-                                Settings.ACTION_MANAGE_WRITE_SETTINGS,
-                                Uri.parse("package:${context.packageName}")
-                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            runCatching { context.startActivity(intent) }
-                        }
-                        app.islandController.setAutoRotateSuggestion(null)
-                    }
-                    .padding(horizontal = 10.dp)
-                    .testTag("auto_rotate_suggestion_chip")
-            ) {
-                Icon(Icons.Filled.ScreenRotation, contentDescription = "Rotate screen", tint = accentColor, modifier = Modifier.size(14.dp))
-                Text("Rotate", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
@@ -1242,8 +1033,7 @@ fun IslandOverlayRoot(
                             accentColor = accentColor,
                             isHighlighted = true,
                             backdrop = LocalAppBackdrop.current,
-                            crossWindowBlurActive = crossWindowBlurSupported,
-                            performanceMode = settings.performanceMode
+                            crossWindowBlurActive = crossWindowBlurSupported
                         )
                         .padding(16.dp)
                         .testTag("floating_approval_prompt")
@@ -1338,7 +1128,7 @@ private fun activityAccent(
 }
 
 /**
- * WhenIdleMode: CAMERA_ONLY (thin circle hugging the camera punch-hole ONLY) / HIDDEN.
+ * WhenIdleMode: CAMERA_ONLY / INFO_PILL (dual symmetric 88dp slots supporting all 12 widgets) / HIDDEN.
  */
 @Composable
 fun IdlePillView(
@@ -1356,8 +1146,81 @@ fun IdlePillView(
 
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
-    val idleMetrics = remember(holeW, holeH) {
-        DeadZoneGeometry.idleCameraPillMetrics(holeW, holeH)
+    val ringBorderColor = when {
+        isCalibrationPreview -> IslandColors.AccentRed
+        isDragOverIsland -> accentColor
+        isLowBatteryWarning -> IslandColors.AccentRed.copy(alpha = 0.78f)
+        else -> Color.White.copy(alpha = 0.24f)
+    }
+    val strokeWidth = if (isDragOverIsland || isCalibrationPreview || isLowBatteryWarning) 2.dp else 1.dp
+
+    if (settings.whenIdleMode == WhenIdleMode.INFO_PILL && !isCalibrationPreview) {
+        val metrics = DeadZoneGeometry.compactSlotMetrics(
+            holeWidthDp = holeW,
+            holeHeightDp = holeH,
+            isLandscape = exclusionZone.isLandscape,
+            slotWidthDp = settings.pillSizePreset.slotWidthDp
+        )
+        var minuteTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+        LaunchedEffect(Unit) {
+            while (isActive) {
+                minuteTick = System.currentTimeMillis()
+                delay(20_000L)
+            }
+        }
+        val effectivePillStyle = if (settings.solidFallback) PillStyle.BLACK else settings.pillStyle
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .height(metrics.pillHeightDp.dp)
+                .islandGlassChrome(
+                    shape = CircleShape,
+                    pillStyle = effectivePillStyle,
+                    glassDensity = settings.glassDensity,
+                    reduceGlass = settings.reduceGlass,
+                    solidFallback = settings.solidFallback,
+                    accentColor = accentColor,
+                    isHighlighted = isDragOverIsland || isLowBatteryWarning,
+                    backdrop = LocalAppBackdrop.current
+                )
+                .padding(horizontal = metrics.outerPadDp.dp)
+                .testTag("idle_info_pill")
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(metrics.leftSlotDp.dp)
+                    .debugCameraDeadZoneGuard(exclusionZone, "idle_left"),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                IdleWidgetSlot(
+                    type = settings.idleLeftWidget,
+                    state = state,
+                    nowMs = minuteTick,
+                    accentColor = accentColor,
+                    isLowBattery = isLowBatteryWarning
+                )
+            }
+            Spacer(Modifier.width(metrics.centerSpacerDp.dp))
+            Box(
+                modifier = Modifier
+                    .width(metrics.rightSlotDp.dp)
+                    .debugCameraDeadZoneGuard(exclusionZone, "idle_right"),
+                contentAlignment = Alignment.CenterEnd
+            ) {
+                IdleWidgetSlot(
+                    type = settings.idleRightWidget,
+                    state = state,
+                    nowMs = minuteTick,
+                    accentColor = accentColor,
+                    isLowBattery = isLowBatteryWarning
+                )
+            }
+        }
+        return
+    }
+
+    val idleMetrics = remember(holeW, holeH, settings.appleWidthIdlePill) {
+        DeadZoneGeometry.idleCameraPillMetrics(holeW, holeH, appleWidth = settings.appleWidthIdlePill)
     }
     val hasExplicitBorder = isCalibrationPreview || isDragOverIsland || isLowBatteryWarning
     val idleBorder = when {
@@ -1365,23 +1228,143 @@ fun IdlePillView(
         isDragOverIsland -> accentColor
         else -> Color.Transparent
     }
+    val energyRingColor = when {
+        state.batteryLevelPercent <= 15 -> IslandColors.AccentRed
+        state.batteryLevelPercent <= 30 -> IslandColors.AccentAmber
+        else -> IslandColors.AccentGreen
+    }
 
-    // §0 Idle state: thin #000000 circle hugging ONLY the camera punch-hole (32-44 dp diameter),
-    // ZERO wide bar, ZERO sideways extension, ZERO idle ring when not charging.
+    // Idle CAMERA_ONLY state: thin tight circle hugging only the camera lens (~33-36 dp)
+    // with a continuous full 360° Energy Ring around the cutout (or 125 dp optional Apple-width).
+    val idleShape = RoundedCornerShape(idleMetrics.cornerRadiusDp.dp)
     Box(
         modifier = Modifier
-            .size(idleMetrics.widthDp.dp)
-            .clip(CircleShape)
+            .width(idleMetrics.widthDp.dp)
+            .height(idleMetrics.heightDp.dp)
+            .clip(idleShape)
             .background(IslandColors.PillBlack)
             .then(
                 if (hasExplicitBorder) {
-                    Modifier.border(width = 1.4.dp, color = idleBorder, shape = CircleShape)
+                    Modifier.border(width = 1.4.dp, color = idleBorder, shape = idleShape)
                 } else {
                     Modifier
                 }
             )
+            .drawBehind {
+                if (settings.energyRingEnabled && !isCalibrationPreview && !isDragOverIsland) {
+                    val strokeW = 2.dp.toPx()
+                    val inset = strokeW * 0.65f
+                    drawOval(
+                        color = energyRingColor.copy(alpha = 0.92f),
+                        topLeft = Offset(inset, inset),
+                        size = Size((size.width - inset * 2f).coerceAtLeast(1f), (size.height - inset * 2f).coerceAtLeast(1f)),
+                        style = Stroke(width = strokeW)
+                    )
+                }
+            }
             .testTag("idle_camera_ring")
     )
+}
+
+@Composable
+private fun IdleWidgetSlot(
+    type: IdleWidgetType,
+    state: IslandState,
+    nowMs: Long,
+    accentColor: Color,
+    isLowBattery: Boolean
+) {
+    val context = LocalContext.current
+    val timeText = remember(nowMs) { SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(nowMs)) }
+    val dateText = remember(nowMs) { SimpleDateFormat("EEE d", Locale.getDefault()).format(Date(nowMs)) }
+
+    when (type) {
+        IdleWidgetType.NONE -> Spacer(Modifier.width(8.dp))
+        IdleWidgetType.TIME, IdleWidgetType.CLOCK -> Text(
+            text = timeText,
+            style = TextStyle(color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum"),
+            maxLines = 1
+        )
+        IdleWidgetType.DATE -> Text(
+            text = dateText,
+            color = IslandColors.TextSecondary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
+        IdleWidgetType.BATTERY -> Text(
+            text = "${state.batteryLevelPercent}%",
+            color = if (isLowBattery) IslandColors.AccentRed else IslandColors.AccentGreen,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+        IdleWidgetType.BATTERY_RING -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            val frac = (state.batteryLevelPercent / 100f).coerceIn(0.05f, 1f)
+            val color = if (isLowBattery) IslandColors.AccentRed else IslandColors.AccentGreen
+            Canvas(modifier = Modifier.size(12.dp)) {
+                drawArc(color = Color.White.copy(alpha = 0.2f), startAngle = -90f, sweepAngle = 360f, useCenter = false, style = Stroke(2.dp.toPx()))
+                drawArc(color = color, startAngle = -90f, sweepAngle = 360f * frac, useCenter = false, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round))
+            }
+            Text("${state.batteryLevelPercent}%", color = color, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        }
+        IdleWidgetType.NEXT_ALARM -> {
+            val nextAlarm = remember(nowMs) {
+                val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                val trigger = runCatching { am?.nextAlarmClock?.triggerTime }.getOrNull()
+                if (trigger != null && trigger > 0L) SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(trigger)) else "--:--"
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                Icon(Icons.Filled.Alarm, contentDescription = "Next alarm", tint = accentColor, modifier = Modifier.size(12.dp))
+                Text(nextAlarm, color = Color.White, fontSize = 11.sp, maxLines = 1)
+            }
+        }
+        IdleWidgetType.UNREAD_COUNT -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            Icon(Icons.Filled.Notifications, contentDescription = "Unread", tint = accentColor, modifier = Modifier.size(12.dp))
+            Text("${state.notificationsHistory.size}", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        }
+        IdleWidgetType.DND_STATUS -> {
+            val isDndOn = remember(nowMs) {
+                runCatching {
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    val filter = nm?.currentInterruptionFilter
+                    filter != null && filter != NotificationManager.INTERRUPTION_FILTER_ALL
+                }.getOrDefault(false)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                Icon(
+                    Icons.Filled.DoNotDisturbOn,
+                    contentDescription = "Do Not Disturb",
+                    tint = if (isDndOn) IslandColors.AccentAmber else IslandColors.TextSecondary,
+                    modifier = Modifier.size(12.dp)
+                )
+                Text(
+                    text = if (isDndOn) "DND" else "Ring",
+                    color = if (isDndOn) IslandColors.AccentAmber else Color.White,
+                    fontSize = 11.sp,
+                    maxLines = 1
+                )
+            }
+        }
+        IdleWidgetType.NET_SPEED -> {
+            var prevBytes by remember { mutableLongStateOf(TrafficStats.getTotalRxBytes().coerceAtLeast(0L)) }
+            val speedLabel = remember(nowMs) {
+                val cur = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
+                val kbps = ((cur - prevBytes).coerceAtLeast(0L) / 20_480L).toInt()
+                prevBytes = cur
+                "${kbps}K/s"
+            }
+            Text(speedLabel, color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        }
+        IdleWidgetType.SEARCH_SHORTCUT -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            Icon(Icons.Filled.Search, contentDescription = "Search", tint = accentColor, modifier = Modifier.size(12.dp))
+            Text("Search", color = IslandColors.TextSecondary, fontSize = 11.sp, maxLines = 1)
+        }
+        IdleWidgetType.QUICK_NOTE -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            Icon(Icons.Filled.Edit, contentDescription = "Quick note", tint = IslandColors.AccentLime, modifier = Modifier.size(12.dp))
+            Text("Note", color = IslandColors.TextSecondary, fontSize = 11.sp, maxLines = 1)
+        }
+    }
 }
 
 @Composable
@@ -1394,8 +1377,7 @@ fun CompactPillView(
     isPlaying: Boolean = false,
     albumArt: Bitmap? = null,
     effectivePillStyle: PillStyle = if (settings.solidFallback) PillStyle.BLACK else settings.pillStyle,
-    crossWindowBlurSupported: Boolean = false,
-    onCopyOtp: (String) -> Unit = {}
+    crossWindowBlurSupported: Boolean = false
 ) {
     val activity = state.primaryActivity
     val hideTextOnLock = state.isDeviceLocked && settings.lockScreenPreset == LockScreenPreset.PRIVACY_HIDE_TEXT
@@ -1476,8 +1458,7 @@ fun CompactPillView(
             accentColor = if (isLowBattery) IslandColors.AccentRed else accentColor,
             isHighlighted = state.isDragOverIsland || state.isCalibrationPreview || isLowBattery,
             backdrop = LocalAppBackdrop.current,
-            crossWindowBlurActive = crossWindowBlurSupported,
-            performanceMode = settings.performanceMode
+            crossWindowBlurActive = crossWindowBlurSupported
         )
 
     if (metrics.isVerticalLandscape) {
@@ -1626,41 +1607,18 @@ fun CompactPillView(
                         )
                     }
                     is IslandActivity.NotificationPreview -> {
-                        val compactOtp = if (hideTextOnLock) null else activity.otpCode
-                        if (compactOtp != null) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(accentColor.copy(alpha = 0.88f))
-                                    .clickable { onCopyOtp(compactOtp) }
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                                    .debugCameraDeadZoneGuard(exclusionZone, "compact_otp_chip")
-                                    .testTag("compact_otp_chip")
-                            ) {
-                                Text(
-                                    text = "Copy $compactOtp",
-                                    color = Color.White,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        } else {
-                            // Notification compact pill: app name ONLY (never title/body)
-                            Text(
-                                text = activity.appName.ifBlank { "Alert" },
-                                color = IslandColors.TextPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .widthIn(max = metrics.notificationAppNameMaxDp.dp)
-                                    .debugCameraDeadZoneGuard(exclusionZone, "notif_app_name")
-                            )
-                        }
+                        // Notification compact pill: app name ONLY (never title/body)
+                        Text(
+                            text = activity.appName.ifBlank { "Alert" },
+                            color = IslandColors.TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .widthIn(max = metrics.notificationAppNameMaxDp.dp)
+                                .debugCameraDeadZoneGuard(exclusionZone, "notif_app_name")
+                        )
                     }
                     is IslandActivity.DownloadProgress -> {
                         val pct = if (activity.max > 0) ((activity.progress * 100) / activity.max).coerceIn(0, 100) else 0
@@ -1905,18 +1863,7 @@ fun MediumPillView(
     val primary = state.primaryActivity
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
-    val shape = remember(holeW, holeH, exclusionZone.isLandscape) {
-        if (exclusionZone.isLandscape) {
-            RoundedCornerShape(IslandColors.MediumOuterRadius)
-        } else {
-            DeadZoneGeometry.CameraCollarCardShape(
-                holeWidthDp = holeW,
-                holeHeightDp = holeH,
-                cornerRadiusDp = IslandColors.MediumOuterRadius.value,
-                collarBlend = 1f
-            )
-        }
-    }
+    val shape = RoundedCornerShape(IslandColors.MediumOuterRadius)
     val boundedMaxW = remember(exclusionZone.screenWidthPx, exclusionZone.density) {
         DeadZoneGeometry.boundedCardWidthDp(
             screenWidthPx = exclusionZone.screenWidthPx,
@@ -1925,11 +1872,6 @@ fun MediumPillView(
         )
     }
 
-    val resolvedNotifAccent = if (primary is IslandActivity.NotificationPreview && settings.matchAppColor && primary.accentArgb != null) {
-        Color(primary.accentArgb)
-    } else {
-        accentColor
-    }
     val chromeMod = if (drawOwnChrome) {
         Modifier.islandGlassChrome(
             shape = shape,
@@ -1937,32 +1879,29 @@ fun MediumPillView(
             glassDensity = settings.glassDensity,
             reduceGlass = settings.reduceGlass,
             solidFallback = settings.solidFallback,
-            accentColor = resolvedNotifAccent,
+            accentColor = accentColor,
             isHighlighted = state.isDragOverIsland,
             backdrop = LocalAppBackdrop.current,
-            crossWindowBlurActive = crossWindowBlurSupported,
-            performanceMode = settings.performanceMode,
-            isRegularCard = true
+            crossWindowBlurActive = crossWindowBlurSupported
         )
     } else {
         Modifier
     }
 
-    val shoulderTopPad = if (exclusionZone.isLandscape) 10.dp else (holeH * 0.34f).coerceAtLeast(10f).dp
     Column(
         modifier = Modifier
+            .fillMaxWidth()
             .padding(horizontal = if (drawOwnChrome) 12.dp else 0.dp)
             .widthIn(min = DeadZoneGeometry.MEDIUM_MIN_WIDTH_DP.coerceAtMost(boundedMaxW).dp, max = boundedMaxW.dp)
-            .fillMaxWidth()
             .heightIn(min = DeadZoneGeometry.MEDIUM_MIN_HEIGHT_DP.dp, max = DeadZoneGeometry.MEDIUM_MAX_HEIGHT_DP.dp)
             .then(chromeMod)
             .clickable {
                 onRequestHaptic()
                 app.islandController.expand()
             }
-            .padding(start = 16.dp, end = 16.dp, top = shoulderTopPad, bottom = 12.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
             .testTag("medium_stage1_pill"),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // Top header strictly clears punch-hole camera exclusion zone even in standalone tests
         Row(
@@ -2142,7 +2081,6 @@ fun MediumPillView(
 
             is IslandActivity.NotificationPreview -> {
                 val hideTextOnLock = state.isDeviceLocked && settings.lockScreenPreset == LockScreenPreset.PRIVACY_HIDE_TEXT
-                val coroutineScope = rememberCoroutineScope()
                 val appIconBmp = remember(primary.packageName) {
                     runCatching { context.packageManager.getApplicationIcon(primary.packageName).toBitmap(64, 64) }.getOrNull()
                 }
@@ -2150,16 +2088,12 @@ fun MediumPillView(
                     if (primary.hasPicture) NotificationMediaCache.getPicture(primary.id)?.takeIf { !it.isRecycled } else null
                 }
                 val otpMatch = remember(primary.title, primary.text, hideTextOnLock) {
-                    if (hideTextOnLock) null else primary.otpCode ?: OtpExtractor.extract(primary.title, primary.text)
+                    if (hideTextOnLock) null else OtpExtractor.extract(primary.title, primary.text)
                 }
-                val replyPair = remember(primary.id) { NotificationMediaCache.getReplyAction(primary.id) }
-                var showInlineReply by remember(primary.id) { mutableStateOf(false) }
-                var replyDraft by remember(primary.id) { mutableStateOf("") }
-                var awaitingSafetyConfirm by remember(primary.id) { mutableStateOf(false) }
 
                 Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2173,17 +2107,17 @@ fun MediumPillView(
                                 modifier = Modifier
                                     .size(44.dp)
                                     .clip(RoundedCornerShape(12.dp))
-                                    .border(0.75.dp, resolvedNotifAccent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                                    .border(0.75.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
                             )
                         } else {
                             Box(
                                 modifier = Modifier
                                     .size(44.dp)
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(resolvedNotifAccent.copy(alpha = 0.22f)),
+                                    .background(accentColor.copy(alpha = 0.22f)),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Filled.Notifications, contentDescription = null, tint = resolvedNotifAccent, modifier = Modifier.size(22.dp))
+                                Icon(Icons.Filled.Notifications, contentDescription = null, tint = accentColor, modifier = Modifier.size(22.dp))
                             }
                         }
 
@@ -2201,7 +2135,7 @@ fun MediumPillView(
                                 color = Color.White.copy(alpha = 0.78f),
                                 fontSize = 13.sp,
                                 lineHeight = 17.sp,
-                                maxLines = if (showInlineReply) 1 else 3,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
@@ -2219,78 +2153,9 @@ fun MediumPillView(
                         }
                     }
 
-                    if (showInlineReply && replyPair != null && !hideTextOnLock) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(36.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.12f))
-                                .border(0.8.dp, resolvedNotifAccent.copy(alpha = 0.5f), CircleShape)
-                                .padding(horizontal = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            BasicTextField(
-                                value = replyDraft,
-                                onValueChange = {
-                                    replyDraft = it
-                                    awaitingSafetyConfirm = false
-                                },
-                                singleLine = true,
-                                cursorBrush = SolidColor(resolvedNotifAccent),
-                                textStyle = TextStyle(color = Color.White, fontSize = 12.sp),
-                                modifier = Modifier.weight(1f),
-                                decorationBox = { inner ->
-                                    if (replyDraft.isEmpty()) {
-                                        Text("Reply...", color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp)
-                                    }
-                                    inner()
-                                }
-                            )
-                            val needsGuard = ReplySafetyGuard.requiresDoubleConfirm(primary.title, primary.text, replyDraft)
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .height(26.dp)
-                                    .clip(CircleShape)
-                                    .background(if (awaitingSafetyConfirm) IslandColors.AccentAmber else resolvedNotifAccent)
-                                    .clickable {
-                                        if (replyDraft.isBlank()) return@clickable
-                                        onRequestHaptic()
-                                        if (needsGuard && !awaitingSafetyConfirm) {
-                                            awaitingSafetyConfirm = true
-                                            return@clickable
-                                        }
-                                        val fillIn = Intent()
-                                        val bundle = Bundle().apply {
-                                            putCharSequence(replyPair.first.resultKey, replyDraft)
-                                        }
-                                        RemoteInput.addResultsToIntent(arrayOf(replyPair.first), fillIn, bundle)
-                                        runCatching { replyPair.second.send(context, 0, fillIn) }
-                                        app.islandController.setKeyboardFocusNeeded(false)
-                                        showInlineReply = false
-                                        replyDraft = ""
-                                        awaitingSafetyConfirm = false
-                                        app.islandController.showTransientBanner("Reply sent")
-                                        app.islandController.collapse()
-                                    }
-                                    .padding(horizontal = 10.dp)
-                                    .testTag("notif_inline_send_btn")
-                            ) {
-                                Text(
-                                    text = if (awaitingSafetyConfirm) "Confirm?" else "Send",
-                                    color = Color.White,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (otpMatch != null) {
@@ -2299,37 +2164,19 @@ fun MediumPillView(
                                 modifier = Modifier
                                     .height(34.dp)
                                     .clip(CircleShape)
-                                    .background(resolvedNotifAccent)
+                                    .background(accentColor)
                                     .clickable {
                                         onRequestHaptic()
                                         app.clipboardMonitor.copyToClipboard(otpMatch)
                                         app.islandController.showTransientBanner("Copied $otpMatch")
                                     }
-                                    .padding(horizontal = 10.dp)
+                                    .padding(horizontal = 12.dp)
                             ) {
-                                Text("Copy $otpMatch", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Copy $otpMatch", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
-                        if (!hideTextOnLock && primary.hasReplyAction && replyPair != null) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .height(34.dp)
-                                    .clip(CircleShape)
-                                    .background(if (showInlineReply) resolvedNotifAccent.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.14f))
-                                    .clickable {
-                                        onRequestHaptic()
-                                        showInlineReply = !showInlineReply
-                                        app.islandController.setKeyboardFocusNeeded(showInlineReply)
-                                    }
-                                    .padding(horizontal = 10.dp)
-                                    .testTag("notif_reply_toggle_btn")
-                            ) {
-                                Text("Reply", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                            }
-                        }
-                        if (!hideTextOnLock && otpMatch == null) {
-                            primary.actions.take(if (showInlineReply) 1 else 2).forEach { act ->
+                        if (!hideTextOnLock) {
+                            primary.actions.take(2).forEach { act ->
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
@@ -2341,34 +2188,10 @@ fun MediumPillView(
                                             runCatching { act.pendingIntent?.send() }
                                             app.islandController.collapse()
                                         }
-                                        .padding(horizontal = 10.dp)
+                                        .padding(horizontal = 12.dp)
                                 ) {
-                                    Text(act.title, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                                    Text(act.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                                 }
-                            }
-                        }
-                        if (!primary.channelId.isNullOrBlank()) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .height(34.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.10f))
-                                    .clickable {
-                                        onRequestHaptic()
-                                        val key = "${primary.packageName}|${primary.channelId}"
-                                        coroutineScope.launch {
-                                            app.settingsRepository.update { s ->
-                                                s.copy(mutedNotificationChannels = s.mutedNotificationChannels + key)
-                                            }
-                                        }
-                                        app.islandController.dismissNotificationById(primary.id)
-                                        app.islandController.showTransientBanner("Muted channel")
-                                    }
-                                    .padding(horizontal = 10.dp)
-                                    .testTag("notif_mute_channel_btn")
-                            ) {
-                                Text("Mute", color = Color.White.copy(alpha = 0.85f), fontSize = 11.sp)
                             }
                         }
                         Spacer(Modifier.weight(1f))
@@ -2382,17 +2205,17 @@ fun MediumPillView(
                                     onRequestHaptic()
                                     app.islandController.dismissNotificationById(primary.id)
                                 }
-                                .padding(horizontal = 10.dp)
+                                .padding(horizontal = 12.dp)
                         ) {
-                            Text("Clear", color = Color.White.copy(alpha = 0.90f), fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                            Text("Clear", color = Color.White.copy(alpha = 0.90f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         }
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .height(34.dp)
                                 .clip(CircleShape)
-                                .background(resolvedNotifAccent.copy(alpha = 0.28f))
-                                .border(0.75.dp, resolvedNotifAccent.copy(alpha = 0.6f), CircleShape)
+                                .background(accentColor.copy(alpha = 0.28f))
+                                .border(0.75.dp, accentColor.copy(alpha = 0.6f), CircleShape)
                                 .clickable {
                                     onRequestHaptic()
                                     val pi = NotificationMediaCache.getContentIntent(primary.id)
@@ -2408,9 +2231,9 @@ fun MediumPillView(
                                     }
                                     app.islandController.collapse()
                                 }
-                                .padding(horizontal = 12.dp)
+                                .padding(horizontal = 14.dp)
                         ) {
-                            Text("Open", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Open", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -2508,8 +2331,7 @@ fun MediumPillView(
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = primary.chargeEtaMinutes?.let { "~${it}m to full" }
-                                        ?: if (primary.isFull) "Battery full" else "Power connected",
+                                    text = if (primary.isFull) "Battery full" else "Power connected",
                                     color = Color.White.copy(alpha = 0.72f),
                                     fontSize = 13.sp
                                 )
@@ -2542,153 +2364,50 @@ fun MediumPillView(
                 val frac = if (primary.max > 0) (primary.progress.toFloat() / primary.max.toFloat()).coerceIn(0.04f, 1f) else 0.5f
                 Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(11.dp))
-                                .background(IslandColors.AccentCyan.copy(alpha = 0.22f))
-                                .border(0.8.dp, IslandColors.AccentCyan.copy(alpha = 0.55f), RoundedCornerShape(11.dp)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Filled.Download, contentDescription = null, tint = IslandColors.AccentCyan, modifier = Modifier.size(20.dp))
-                        }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = primary.title.ifBlank { primary.appName },
                                 color = Color.White,
-                                fontSize = 15.sp,
+                                fontSize = 16.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = listOf(primary.appName, if (primary.indeterminate) "Downloading" else "$pct%").filter { it.isNotBlank() }.joinToString(" · "),
+                                text = listOf(primary.appName, primary.speedText, primary.etaText).filter { it.isNotBlank() }.joinToString(" · "),
                                 color = IslandColors.TextSecondary,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                fontSize = 13.sp,
+                                maxLines = 1
                             )
                         }
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(50.dp)) {
-                            Canvas(modifier = Modifier.matchParentSize()) {
-                                val sw = 4.2.dp.toPx()
-                                drawArc(
-                                    color = Color.White.copy(alpha = 0.14f),
-                                    startAngle = -90f,
-                                    sweepAngle = 360f,
-                                    useCenter = false,
-                                    style = Stroke(sw)
-                                )
-                                drawArc(
-                                    color = IslandColors.AccentCyan,
-                                    startAngle = -90f,
-                                    sweepAngle = 360f * frac,
-                                    useCenter = false,
-                                    style = Stroke(sw, cap = StrokeCap.Round)
-                                )
-                            }
-                            Text(
-                                text = if (primary.indeterminate) "…" else "$pct%",
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                        Text(
+                            text = if (primary.indeterminate) "..." else "$pct%",
+                            color = IslandColors.AccentCyan,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
-
-                    Row(
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color.White.copy(alpha = 0.08f))
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .height(6.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f))
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Icon(Icons.Filled.Download, contentDescription = null, tint = IslandColors.AccentCyan, modifier = Modifier.size(14.dp))
-                            Text(
-                                text = primary.speedText.ifBlank { primary.appName },
-                                color = IslandColors.TextPrimary,
-                                fontSize = 12.sp,
-                                maxLines = 1
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Icon(Icons.Filled.Schedule, contentDescription = null, tint = IslandColors.TextSecondary, modifier = Modifier.size(14.dp))
-                            Text(
-                                text = primary.etaText.ifBlank { if (primary.indeterminate) "In progress" else "$pct% complete" },
-                                color = IslandColors.TextSecondary,
-                                fontSize = 12.sp,
-                                maxLines = 1
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
+                        Box(
                             modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp)
+                                .fillMaxWidth(frac)
+                                .height(6.dp)
                                 .clip(CircleShape)
-                                .background(IslandColors.AccentCyan.copy(alpha = 0.24f))
-                                .border(0.8.dp, IslandColors.AccentCyan.copy(alpha = 0.65f), CircleShape)
-                                .clickable {
-                                    onRequestHaptic()
-                                    app.soundManager.playTap()
-                                    val pi = NotificationMediaCache.getContentIntent(primary.id)
-                                    val launched = runCatching {
-                                        if (pi != null) {
-                                            pi.send()
-                                            true
-                                        } else {
-                                            val launch = context.packageManager.getLaunchIntentForPackage(primary.packageName)
-                                                ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            if (launch != null) {
-                                                context.startActivity(launch)
-                                                true
-                                            } else false
-                                        }
-                                    }.getOrDefault(false)
-                                    if (launched) app.islandController.collapse()
-                                }
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open", tint = Color.White, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("Open", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.12f))
-                                .border(0.8.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                                .clickable {
-                                    onRequestHaptic()
-                                    app.soundManager.playTap()
-                                    app.islandController.dismissNotificationById(primary.id)
-                                    app.islandController.collapse()
-                                }
-                        ) {
-                            Icon(Icons.Filled.Close, contentDescription = "Dismiss", tint = Color.White, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("Dismiss", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
+                                .background(IslandColors.AccentCyan)
+                        )
                     }
                 }
             }
@@ -2784,7 +2503,7 @@ fun MediumPillView(
 }
 
 private fun maxPanelHeightForTab(tab: IslandTab) =
-    if (tab == IslandTab.TOOLS) 236.dp else 228.dp
+    if (tab == IslandTab.TOOLS) 240.dp else 234.dp
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -2813,18 +2532,7 @@ fun ExpandedIslandCard(
 
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
-    val outerShape = remember(holeW, holeH, exclusionZone.isLandscape) {
-        if (exclusionZone.isLandscape) {
-            RoundedCornerShape(IslandColors.ExpandedOuterRadius)
-        } else {
-            DeadZoneGeometry.CameraCollarCardShape(
-                holeWidthDp = holeW,
-                holeHeightDp = holeH,
-                cornerRadiusDp = IslandColors.ExpandedOuterRadius.value,
-                collarBlend = 1f
-            )
-        }
-    }
+    val outerShape = RoundedCornerShape(IslandColors.ExpandedOuterRadius)
     val useGlass = effectivePillStyle != PillStyle.BLACK
     val boundedMaxW = remember(exclusionZone.screenWidthPx, exclusionZone.density) {
         DeadZoneGeometry.boundedCardWidthDp(
@@ -2834,10 +2542,6 @@ fun ExpandedIslandCard(
         )
     }
 
-    val expandedNotifAccent = remember(state.primaryActivity, settings.matchAppColor, accentColor) {
-        val np = state.primaryActivity as? IslandActivity.NotificationPreview
-        if (settings.matchAppColor && np?.accentArgb != null) Color(np.accentArgb) else accentColor
-    }
     val chromeMod = if (drawOwnChrome) {
         Modifier.islandGlassChrome(
             shape = outerShape,
@@ -2845,23 +2549,20 @@ fun ExpandedIslandCard(
             glassDensity = settings.glassDensity,
             reduceGlass = settings.reduceGlass,
             solidFallback = settings.solidFallback,
-            accentColor = expandedNotifAccent,
+            accentColor = accentColor,
             isHighlighted = state.isDragOverIsland,
             backdrop = LocalAppBackdrop.current,
-            crossWindowBlurActive = crossWindowBlurSupported,
-            performanceMode = settings.performanceMode,
-            isRegularCard = true
+            crossWindowBlurActive = crossWindowBlurSupported
         )
     } else {
         Modifier
     }
 
-    val collarTopPad = if (exclusionZone.isLandscape) 2.dp else (holeH * 0.30f).coerceAtLeast(8f).dp
     Column(
         modifier = Modifier
+            .fillMaxWidth()
             .padding(horizontal = if (drawOwnChrome) 12.dp else 0.dp)
             .widthIn(max = boundedMaxW.dp)
-            .fillMaxWidth()
             .heightIn(max = DeadZoneGeometry.FULL_MAX_HEIGHT_DP.dp)
             .then(chromeMod)
             .combinedClickable(
@@ -2878,7 +2579,7 @@ fun ExpandedIslandCard(
                     }
                 }
             )
-            .padding(top = collarTopPad, bottom = 4.dp)
+            .padding(bottom = 3.dp)
             .testTag("expanded_island_card")
     ) {
         // Camera-aware Top Header Row (43dp at 33dp cutout height, strictly clears exclusionRectDp.bottom = 41dp)
@@ -2898,7 +2599,7 @@ fun ExpandedIslandCard(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
-                    .widthIn(max = 112.dp)
+                    .widthIn(max = 104.dp)
                     .debugCameraDeadZoneGuard(exclusionZone, "expanded_header_left")
             ) {
                 IconButton(
@@ -2926,7 +2627,7 @@ fun ExpandedIslandCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.End,
                 modifier = Modifier
-                    .widthIn(max = 122.dp)
+                    .widthIn(max = 148.dp)
                     .debugCameraDeadZoneGuard(exclusionZone, "expanded_header_right")
             ) {
                 val primaryLive = state.primaryActivity
@@ -2942,7 +2643,7 @@ fun ExpandedIslandCard(
                     val liveText = when (primaryLive) {
                         is IslandActivity.Music -> if (mediaState.isPlaying) "Playing" else "Paused"
                         is IslandActivity.Timer -> TimerEngine.formatDuration(primaryLive.remainingMs)
-                        is IslandActivity.Charging -> primaryLive.chargeEtaMinutes?.let { "${primaryLive.levelPercent}% · ~${it}m" } ?: "${primaryLive.levelPercent}%"
+                        is IslandActivity.Charging -> "${primaryLive.levelPercent}%"
                         is IslandActivity.NotificationPreview -> primaryLive.appName.ifBlank { primaryLive.title }
                         is IslandActivity.Alert -> primaryLive.title
                         is IslandActivity.VoiceRecording -> TimerEngine.formatDuration(primaryLive.elapsedMs)
@@ -2953,16 +2654,16 @@ fun ExpandedIslandCard(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
-                            .widthIn(max = 76.dp)
+                            .widthIn(max = 114.dp)
                             .clip(CircleShape)
-                            .background(liveColor.copy(alpha = 0.20f))
+                            .background(liveColor.copy(alpha = 0.22f))
                             .clickable {
                                 onRequestHaptic()
                                 app.islandController.selectTab(liveTab)
                             }
-                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
                     ) {
-                        Box(Modifier.size(6.dp).clip(CircleShape).background(liveColor))
+                        Box(Modifier.size(5.dp).clip(CircleShape).background(liveColor))
                         Spacer(Modifier.width(4.dp))
                         Text(
                             text = liveText,
@@ -2970,6 +2671,7 @@ fun ExpandedIslandCard(
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
+                            softWrap = false,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -2982,74 +2684,9 @@ fun ExpandedIslandCard(
                         app.islandController.collapse()
                         onOpenAppSettings()
                     },
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(32.dp)
                 ) {
                     Icon(Icons.Filled.Settings, contentDescription = "Open Settings", tint = IslandColors.TextSecondary, modifier = Modifier.size(16.dp))
-                }
-            }
-        }
-
-        val expandedCtx = LocalContext.current
-        val nextAlarm = remember(state.activeTab) { NextAlarmReader.getNextAlarm(expandedCtx) }
-        val nextCalendar = remember(state.activeTab, settings.calendarRemindersEnabled) {
-            if (settings.calendarRemindersEnabled && CalendarReminderReader.hasCalendarPermission(expandedCtx)) {
-                CalendarReminderReader.getNextUpcomingEvent(expandedCtx)
-            } else null
-        }
-        if ((nextAlarm != null || nextCalendar != null) && state.activeTab != IslandTab.MUSIC) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (nextAlarm != null) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.09f))
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    ) {
-                        Icon(Icons.Filled.Alarm, contentDescription = null, tint = accentColor, modifier = Modifier.size(12.dp))
-                        Text(nextAlarm.formattedText, color = Color.White, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-                if (nextCalendar != null) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier
-                            .weight(1f, fill = false)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.09f))
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    ) {
-                        Icon(Icons.Filled.Event, contentDescription = null, tint = IslandColors.AccentCyan, modifier = Modifier.size(12.dp))
-                        Text(
-                            text = "${nextCalendar.formattedStart} ${nextCalendar.title}",
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        if (nextCalendar.joinUrl != null) {
-                            Text(
-                                text = "Join",
-                                color = IslandColors.AccentCyan,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.clickable {
-                                    onRequestHaptic()
-                                    val i = Intent(Intent.ACTION_VIEW, Uri.parse(nextCalendar.joinUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    runCatching { expandedCtx.startActivity(i) }
-                                }
-                            )
-                        }
-                    }
                 }
             }
         }
@@ -3270,32 +2907,32 @@ fun BottomChooserBar(
     val mainTabs = orderedActive.take(5)
     val moreTabs = orderedActive.drop(5)
 
-    // Floating Glass Pill Dock (`bar-v2-01`) with crisp specular top edge
-    val chooserBrush = if (!useLightGlass) {
-        Brush.verticalGradient(listOf(Color(0x28FFFFFF), Color(0x16FFFFFF)))
+    // Translucent frosted glass chooser capsule matching bar-v2-01 + sb-02 dock styling
+    val chooserBg = if (!useLightGlass) {
+        Brush.verticalGradient(colors = listOf(Color(0xFF1A1B20), Color(0xFF121317)))
     } else {
-        Brush.verticalGradient(listOf(Color(0x46141C30), Color(0x2E0B101E)))
+        Brush.verticalGradient(colors = listOf(Color(0xD8202430), Color(0xEC13161E)))
     }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 42.dp, max = 48.dp)
+            .heightIn(min = 44.dp, max = 50.dp)
             .padding(horizontal = 12.dp)
             .clip(RoundedCornerShape(IslandColors.ExpandedInnerSheetRadius))
-            .background(chooserBrush)
+            .background(chooserBg)
             .border(
-                width = 0.9.dp,
-                brush = Brush.verticalGradient(
+                width = 1.dp,
+                brush = Brush.linearGradient(
                     colors = listOf(
-                        Color.White.copy(alpha = 0.42f),
-                        accentColor.copy(alpha = 0.34f),
-                        Color.White.copy(alpha = 0.14f)
+                        Color.White.copy(alpha = 0.36f),
+                        accentColor.copy(alpha = 0.55f),
+                        Color.White.copy(alpha = 0.16f)
                     )
                 ),
                 shape = RoundedCornerShape(IslandColors.ExpandedInnerSheetRadius)
             )
-            .padding(horizontal = 5.dp, vertical = 3.dp)
+            .padding(horizontal = 4.dp, vertical = 3.dp)
     ) {
         val showMore = isMoreOpen && moreTabs.isNotEmpty()
         AnimatedContent(
@@ -3327,8 +2964,8 @@ fun BottomChooserBar(
                         modifier = Modifier
                             .widthIn(min = 44.dp)
                             .heightIn(min = 36.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (morePage) accentColor.copy(alpha = 0.24f) else Color.Transparent)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (morePage) accentColor.copy(alpha = 0.22f) else Color.Transparent)
                             .clickable(onClick = onToggleMore)
                             .padding(horizontal = 6.dp, vertical = 2.dp)
                             .testTag("chooser_more_button")
@@ -3336,14 +2973,14 @@ fun BottomChooserBar(
                         Icon(
                             imageVector = Icons.Filled.MoreHoriz,
                             contentDescription = if (morePage) "Main tabs" else "More tabs",
-                            tint = if (morePage) accentColor else IslandColors.TextSecondary.copy(alpha = MotionTokens.DOCK_INACTIVE_ALPHA),
+                            tint = if (morePage) accentColor else IslandColors.TextSecondary,
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
                             text = if (morePage) "Back" else "More",
                             fontSize = 11.sp,
                             lineHeight = 12.sp,
-                            color = if (morePage) accentColor else IslandColors.TextSecondary.copy(alpha = MotionTokens.DOCK_INACTIVE_ALPHA)
+                            color = if (morePage) accentColor else IslandColors.TextSecondary
                         )
                     }
                 }
@@ -3364,10 +3001,10 @@ private fun ChooserChip(
     val scaleState = animateFloatAsState(
         targetValue = when {
             pressed -> MotionTokens.TAP_SQUISH_SCALE
-            selected -> MotionTokens.DOCK_ACTIVE_ICON_SCALE
+            selected -> 1.03f
             else -> 1.0f
         },
-        animationSpec = MotionTokens.dockIconScaleSpring(),
+        animationSpec = MotionTokens.spatialFast(),
         label = "chip_scale"
     )
     Column(
@@ -3381,26 +3018,8 @@ private fun ChooserChip(
                 scaleX = s
                 scaleY = s
             }
-            .clip(RoundedCornerShape(14.dp))
-            .background(
-                if (selected) {
-                    Brush.verticalGradient(
-                        listOf(
-                            Color.White.copy(alpha = 0.20f),
-                            accentColor.copy(alpha = 0.26f)
-                        )
-                    )
-                } else {
-                    SolidColor(Color.Transparent)
-                }
-            )
-            .then(
-                if (selected) {
-                    Modifier.border(0.75.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
-                } else {
-                    Modifier
-                }
-            )
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) accentColor.copy(alpha = 0.26f) else Color.Transparent)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -3412,7 +3031,7 @@ private fun ChooserChip(
         Icon(
             imageVector = tabIcon(tab),
             contentDescription = tab.title,
-            tint = if (selected) accentColor else IslandColors.TextSecondary.copy(alpha = MotionTokens.DOCK_INACTIVE_ALPHA),
+            tint = if (selected) accentColor else IslandColors.TextSecondary,
             modifier = Modifier.size(16.dp)
         )
         Text(
@@ -3420,19 +3039,17 @@ private fun ChooserChip(
             fontSize = 11.sp,
             lineHeight = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) Color.White else IslandColors.TextSecondary.copy(alpha = MotionTokens.DOCK_INACTIVE_ALPHA),
+            color = if (selected) accentColor else IslandColors.TextSecondary,
             maxLines = 1
         )
-        if (selected) {
-            Spacer(Modifier.height(1.dp))
-            Box(
-                modifier = Modifier
-                    .width(14.dp)
-                    .height(2.dp)
-                    .clip(CircleShape)
-                    .background(accentColor)
-            )
-        }
+        Box(
+            modifier = Modifier
+                .padding(top = 1.dp)
+                .width(if (selected) 16.dp else 0.dp)
+                .height(2.dp)
+                .clip(CircleShape)
+                .background(if (selected) accentColor else Color.Transparent)
+        )
     }
 }
 

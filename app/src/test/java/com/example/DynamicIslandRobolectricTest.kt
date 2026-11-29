@@ -23,6 +23,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import com.example.floating.FloatingWindowManager
 import com.example.island.Build4Checklist
 import com.example.island.IslandActivity
 import com.example.island.IslandController
@@ -106,10 +107,11 @@ class DynamicIslandRobolectricTest {
         assertEquals(IslandMode.SPLIT, controller.state.value.mode)
         assertFalse(controller.state.value.needsKeyboardFocus)
 
-        // Timer attaches directly inside the expanded Dynamic Island card
-        controller.expand(IslandTab.TIMER)
+        // Timer always attaches directly to the Dynamic Island pill rather than a floating mini window
+        controller.setFloatingMiniTab(IslandTab.TIMER)
         assertEquals(IslandMode.EXPANDED, controller.state.value.mode)
         assertEquals(IslandTab.TIMER, controller.state.value.activeTab)
+        assertNull(controller.state.value.activeFloatingMiniTab)
 
         assertEquals(
             listOf(
@@ -457,7 +459,7 @@ class DynamicIslandRobolectricTest {
         val collapse = MotionTokens.collapseSpec<Float>(AnimationStyle.SPRING, 1.0f) as SpringSpec<Float>
         assertEquals(1.0f, collapse.dampingRatio, 0.0001f)
 
-        assertEquals(1.08f, MotionTokens.TAP_SQUISH_SCALE, 0.0001f)
+        assertEquals(0.97f, MotionTokens.TAP_SQUISH_SCALE, 0.0001f)
         assertEquals(180, MotionTokens.GLASS_FADE_MS)
         assertEquals(300, MotionTokens.CONTENT_ENTER_MS)
         assertEquals(300, MotionTokens.CONTENT_ENTER_DELAY_MS)
@@ -471,32 +473,22 @@ class DynamicIslandRobolectricTest {
         )
         val srcRoot = candidateRoots.firstOrNull { it.exists() && it.isDirectory }
         assertNotNull("Could not locate main Kotlin source directory for animation audit", srcRoot)
-        val alwaysBanned = listOf(
+        val bannedPatterns = listOf(
+            "rememberInfiniteTransition",
+            "infiniteRepeatable",
             "animateDpAsState",
             "SizeTransform",
             ".blur("
-        )
-        val musicOnlyPatterns = listOf(
-            "rememberInfiniteTransition",
-            "infiniteRepeatable"
         )
         srcRoot!!.walkTopDown()
             .filter { it.isFile && it.extension == "kt" }
             .forEach { file ->
                 val text = file.readText()
-                alwaysBanned.forEach { banned ->
+                bannedPatterns.forEach { banned ->
                     assertFalse(
                         "Found banned animation API '$banned' in ${file.name}",
                         text.contains(banned)
                     )
-                }
-                if (file.name != "MusicIslandView.kt") {
-                    musicOnlyPatterns.forEach { banned ->
-                        assertFalse(
-                            "Found banned animation API '$banned' in ${file.name}",
-                            text.contains(banned)
-                        )
-                    }
                 }
             }
     }
@@ -576,6 +568,16 @@ class DynamicIslandRobolectricTest {
             ownPackageName = composeRule.activity.packageName
         )
         assertTrue(refused is TierAResult.Refused)
+    }
+
+    @Test
+    fun `floating window manager builds freeform windowing mode 5 bundle`() {
+        val app = composeRule.activity.application as DynamicIslandApp
+        val bundle = app.floatingWindowManager.buildFreeformOptionsBundle(Rect(40, 120, 680, 960))
+        assertEquals(
+            FloatingWindowManager.WINDOWING_MODE_FREEFORM,
+            bundle.getInt(FloatingWindowManager.KEY_LAUNCH_WINDOWING_MODE)
+        )
     }
 
     @Test
@@ -667,20 +669,20 @@ class DynamicIslandRobolectricTest {
         composeRule.onNodeWithTag("chooser_tab_calc").assertDoesNotExist()
 
         // Switch sandbox tab to Tools: Screenshot->Vault exists and Floating Apps button does NOT exist
-        composeRule.onNodeWithTag("chooser_tab_tools").performScrollTo().performClick()
+        composeRule.onNodeWithTag("chooser_tab_tools").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("tools_screenshot_vault_btn").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("tools_floating_apps_btn").assertDoesNotExist()
 
         // Switch sandbox tab to Timer and verify Sleep Dial tab renders
-        composeRule.onNodeWithTag("chooser_tab_timer").performScrollTo().performClick()
+        composeRule.onNodeWithTag("chooser_tab_timer").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("timer_mode_sleep").performScrollTo().assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("timer_mode_sleep").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("sleep_start_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("sleep_start_button").assertIsDisplayed()
 
         // Switch sandbox tab to Search, pin Calculator, and verify PINNED APPS section renders
-        composeRule.onNodeWithTag("chooser_tab_search").performScrollTo().performClick()
+        composeRule.onNodeWithTag("chooser_tab_search").performClick()
         composeRule.waitForIdle()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
             runCatching {
@@ -698,12 +700,12 @@ class DynamicIslandRobolectricTest {
         composeRule.onNodeWithTag("search_pinned_chip_$calcPkg").assertIsDisplayed()
 
         // Verify Shelf tab is directly accessible in main chooser bar
-        composeRule.onNodeWithTag("chooser_tab_vault").performScrollTo().assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("chooser_tab_vault").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("vault_filter_all").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_filter_all").assertIsDisplayed()
 
         // Open Settings and verify all 7 groups render
-        composeRule.onNodeWithTag("open_settings_button").performScrollTo().performClick()
+        composeRule.onNodeWithTag("open_settings_button").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_island_master_switch").assertIsDisplayed().assertIsOn()
         composeRule.onNodeWithTag("settings_home_list").performScrollToNode(hasTestTag("settings_group_look"))
@@ -712,8 +714,8 @@ class DynamicIslandRobolectricTest {
         composeRule.onNodeWithTag("settings_group_motion").assertIsDisplayed()
         composeRule.onNodeWithTag("settings_home_list").performScrollToNode(hasTestTag("settings_group_pill"))
         composeRule.onNodeWithTag("settings_group_pill").assertIsDisplayed()
-        composeRule.onNodeWithTag("settings_home_list").performScrollToNode(hasTestTag("settings_group_media"))
-        composeRule.onNodeWithTag("settings_group_media").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_home_list").performScrollToNode(hasTestTag("settings_group_media_pet"))
+        composeRule.onNodeWithTag("settings_group_media_pet").assertIsDisplayed()
         composeRule.onNodeWithTag("settings_home_list").performScrollToNode(hasTestTag("settings_group_features"))
         composeRule.onNodeWithTag("settings_group_features").assertIsDisplayed()
         composeRule.onNodeWithTag("settings_home_list").performScrollToNode(hasTestTag("settings_group_privacy"))
@@ -721,12 +723,13 @@ class DynamicIslandRobolectricTest {
         composeRule.onNodeWithTag("settings_home_list").performScrollToNode(hasTestTag("settings_group_about"))
         composeRule.onNodeWithTag("settings_group_about").assertIsDisplayed()
 
-        // Open Settings > Look (Appearance) and tap both live previews + size presets (must never crash)
+        // Open Settings > Look (Appearance) and tap all 3 live previews + size presets (must never crash)
         composeRule.onNodeWithTag("settings_home_list").performScrollToNode(hasTestTag("settings_group_look"))
         composeRule.onNodeWithTag("settings_group_look").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("look_preview_black").assertIsDisplayed().performClick()
-        composeRule.onNodeWithTag("look_preview_apple_liquid").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("look_preview_apple_glass").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("look_preview_liquid_glass").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("look_size_large").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_detail_back").performClick()
@@ -818,29 +821,27 @@ class DynamicIslandRobolectricTest {
         repo.update {
             it.copy(
                 islandEnabled = false,
-                pillStyle = com.example.system.PillStyle.APPLE_LIQUID,
+                pillStyle = com.example.system.PillStyle.APPLE_GLASS,
                 pillSizePreset = com.example.system.PillSizePreset.LARGE
             )
         }
         val saved = repo.settingsFlow.first()
         assertFalse(saved.islandEnabled)
-        assertEquals(com.example.system.PillStyle.APPLE_LIQUID, saved.pillStyle)
+        assertEquals(com.example.system.PillStyle.APPLE_GLASS, saved.pillStyle)
         assertEquals(com.example.system.PillSizePreset.LARGE, saved.pillSizePreset)
         repo.resetSettings()
     }
 
     @Test
-    fun `round 5 defaults, shelf main dock, reels chip off, diagnostics, and approval prompt behave cleanly`() {
+    fun `round 3 defaults, shelf main dock, reels chip off, diagnostics, and approval prompt behave cleanly`() {
         val defaults = IslandSettings()
         assertEquals(2000L, defaults.alertsDwellMs)
-        assertEquals(com.example.system.PillStyle.APPLE_LIQUID, defaults.pillStyle)
+        assertEquals(com.example.system.PillStyle.LIQUID_GLASS, defaults.pillStyle)
         assertFalse(defaults.reelOverlayEnabled)
         assertFalse(defaults.appleWidthIdlePill)
         assertTrue(defaults.lyricsFromInternet)
-        assertTrue(defaults.energyRingEnabled)
-        assertTrue(defaults.privacyDotsEnabled)
-        assertTrue(defaults.matchAppColor)
-        assertFalse(defaults.performanceMode)
+        assertTrue(com.example.island.DeadZoneGeometry.idleCameraPillMetrics(27f, 34f).widthDp <= 36f)
+        assertEquals("Apple Liquid", com.example.system.PillStyle.APPLE_GLASS.label)
         assertTrue(defaults.swipeUpDismissEnabled)
         assertTrue(defaults.hideNotifInForegroundApp)
         assertTrue(IslandTab.VAULT.isMainRow)
@@ -939,49 +940,6 @@ class DynamicIslandRobolectricTest {
             lyricsFromInternet = false
         )
         assertEquals(com.example.media.LrclibResult.OfflineDisabled, result)
-    }
-
-    @Test
-    fun `round 5 reply safety guard, room permanent vault and deadzone caps work`() = kotlinx.coroutines.runBlocking {
-        // 1. ReplySafetyGuard
-        assertTrue(com.example.notifications.ReplySafetyGuard.isSensitiveContext("Bank Alert", "Approve UPI transfer"))
-        assertTrue(com.example.notifications.ReplySafetyGuard.requiresDoubleConfirm("Auth", "Message", "Your password is 123"))
-        assertFalse(com.example.notifications.ReplySafetyGuard.isSensitiveContext("Alex", "See you at lunch"))
-
-        // 2. Room TaskDao & VaultDao permanent exemption
-        val app = composeRule.activity.application as DynamicIslandApp
-        val taskDao = app.database.taskDao()
-        val taskId = taskDao.upsert(com.example.notes.TaskEntity(title = "Buy milk"))
-        assertTrue(taskId > 0L)
-        taskDao.toggleDone(taskId, true)
-        taskDao.deleteById(taskId)
-
-        val vaultDao = app.database.vaultDao()
-        val now = System.currentTimeMillis()
-        val permId = vaultDao.insert(
-            com.example.vault.VaultItemEntity(
-                filePath = "/tmp/screenrec.mp4",
-                mimeType = "video/mp4",
-                displayName = "Recording_01",
-                sourceType = "SCREEN_RECORDING",
-                createdAt = now - 3_600_000L,
-                expiresAt = now - 1_000L,
-                isPermanent = true
-            )
-        )
-        assertTrue(vaultDao.getTemporaryActiveOldestFirst().none { it.id == permId })
-        assertTrue(vaultDao.findExpiredActive(now).none { it.id == permId })
-        vaultDao.renameItem(permId, "Renamed_Rec")
-        assertEquals("Renamed_Rec", vaultDao.getById(permId)?.displayName)
-        vaultDao.deleteById(permId)
-
-        // 3. DeadZoneGeometry & MotionTokens Round 5 invariants
-        assertEquals(360f, com.example.island.DeadZoneGeometry.MEDIUM_MAX_WIDTH_DP, 0.01f)
-        assertEquals(369f, com.example.island.DeadZoneGeometry.FULL_MAX_WIDTH_DP, 0.01f)
-        assertTrue(com.example.island.DeadZoneGeometry.musicCompactPillMetrics(27f, 34f).totalWidthDp <= 210f)
-        assertTrue(com.example.island.DeadZoneGeometry.idleCameraPillMetrics(27f, 34f, false).widthDp in 32f..44f)
-        assertTrue(com.example.island.DeadZoneGeometry.idleCameraPillMetrics(27f, 34f, true).widthDp in 32f..44f)
-        assertEquals(0.85f, MotionTokens.computeMorphFraction(85f, 0f, 100f), 0.001f)
     }
 
     @Test

@@ -1,17 +1,11 @@
 package com.example.setup
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
-import android.provider.Settings
-import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
@@ -100,6 +94,7 @@ import com.example.system.EventGroup
 import com.example.system.EventKind
 import com.example.system.ExpandedSwipeAction
 import com.example.system.HapticsStrength
+import com.example.system.IdleWidgetType
 import com.example.system.IslandGesture
 import com.example.system.IslandSettings
 import com.example.system.LockScreenPreset
@@ -142,13 +137,6 @@ fun SettingsGroupDetailScreen(
     var backupText by remember { mutableStateOf("") }
     var showAppMultiPickerFor by remember { mutableStateOf<String?>(null) }
 
-    val calendarPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        scope.launch { app.settingsRepository.update { it.copy(calendarRemindersEnabled = granted) } }
-        if (!granted) {
-            Toast.makeText(context, "Calendar permission denied", Toast.LENGTH_SHORT).show()
-        }
-    }
-
     val screenshotsFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
         if (treeUri != null) {
             runCatching {
@@ -161,16 +149,6 @@ fun SettingsGroupDetailScreen(
                 app.settingsRepository.update { it.copy(vaultScreenshotsTreeUri = treeUri.toString()) }
                 Toast.makeText(context, "Screenshots folder linked for 10-min Auto-Shelf", Toast.LENGTH_SHORT).show()
             }
-        }
-    }
-
-    val crossWindowBlurEnabled = remember(context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching {
-                context.getSystemService(WindowManager::class.java)?.isCrossWindowBlurEnabled == true
-            }.getOrDefault(false)
-        } else {
-            true
         }
     }
 
@@ -409,6 +387,14 @@ fun SettingsGroupDetailScreen(
                         }
                         item {
                             SwitchRow(
+                                title = "Apple-width idle pill (125 dp)",
+                                helper = "Use 125 dp Apple capsule width when idle instead of compact 56 dp camera-hug pill.",
+                                checked = settings.appleWidthIdlePill,
+                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(appleWidthIdlePill = c) } } }
+                            )
+                        }
+                        item {
+                            SwitchRow(
                                 title = "Energy Ring around camera",
                                 helper = "Battery arc hugging the punch-hole camera cutout.",
                                 checked = settings.energyRingEnabled,
@@ -430,35 +416,6 @@ fun SettingsGroupDetailScreen(
                                 checked = settings.rotateAlbumArt,
                                 onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(rotateAlbumArt = c) } } }
                             )
-                        }
-                        item {
-                            SwitchRow(
-                                title = "Performance Mode",
-                                helper = "Use crisp zero-blur translucent glass for lowest latency on high refresh displays.",
-                                checked = settings.performanceMode,
-                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(performanceMode = c) } } }
-                            )
-                        }
-                        item {
-                            SwitchRow(
-                                title = "Match app colour",
-                                helper = "Tint incoming notification borders and dots using the app icon's dominant colour.",
-                                checked = settings.matchAppColor,
-                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(matchAppColor = c) } } }
-                            )
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !crossWindowBlurEnabled) {
-                            item {
-                                ObsidianGlassCard(highlighted = true, accentColor = IslandColors.AccentAmber) {
-                                    Text("MIUI Live Blur Disabled", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        "Enable 'Advanced textures' / 'Window blur' in MIUI Settings for real behind-window Liquid Glass refraction.",
-                                        color = IslandColors.TextSecondary,
-                                        fontSize = 12.sp
-                                    )
-                                }
-                            }
                         }
                     }
 
@@ -846,7 +803,7 @@ fun SettingsGroupDetailScreen(
                         }
                     }
 
-                    SettingsGroup.MEDIA -> {
+                    SettingsGroup.MEDIA_PET -> {
                         item {
                             SettingsSectionHeader("Lyrics & Music Playback")
                         }
@@ -933,6 +890,26 @@ fun SettingsGroupDetailScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+                        if (settings.whenIdleMode == WhenIdleMode.INFO_PILL) {
+                            item {
+                                EnumPickerRow(
+                                    title = "Left Idle Slot Widget",
+                                    helper = "Quiet readout left of the camera in Info Pill mode.",
+                                    selectedLabel = settings.idleLeftWidget.label,
+                                    options = IdleWidgetType.entries.map { it.label to it },
+                                    onSelect = { w -> scope.launch { app.settingsRepository.update { it.copy(idleLeftWidget = w) } } }
+                                )
+                            }
+                            item {
+                                EnumPickerRow(
+                                    title = "Right Idle Slot Widget",
+                                    helper = "Quiet readout right of the camera in Info Pill mode.",
+                                    selectedLabel = settings.idleRightWidget.label,
+                                    options = IdleWidgetType.entries.map { it.label to it },
+                                    onSelect = { w -> scope.launch { app.settingsRepository.update { it.copy(idleRightWidget = w) } } }
+                                )
                             }
                         }
                         item {
@@ -1076,60 +1053,6 @@ fun SettingsGroupDetailScreen(
                                 onSelect = { g -> scope.launch { app.settingsRepository.update { it.copy(longPressGesture = g) } } }
                             )
                         }
-                        item { SettingsSectionHeader("Round 4 Utilities & Smart Modes") }
-                        item {
-                            SwitchRow(
-                                title = "Calendar Reminders",
-                                helper = "Show next 12h meeting countdown & Join link inside expanded card.",
-                                checked = settings.calendarRemindersEnabled,
-                                onCheckedChange = { c ->
-                                    if (c && ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) {
-                                        calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
-                                    } else {
-                                        scope.launch { app.settingsRepository.update { it.copy(calendarRemindersEnabled = c) } }
-                                    }
-                                }
-                            )
-                        }
-                        item {
-                            SwitchRow(
-                                title = "Landscape Quiet Mode",
-                                helper = "Shrink idle island and mute banner pop-ups during landscape video or gaming.",
-                                checked = settings.landscapeQuietMode,
-                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(landscapeQuietMode = c) } } }
-                            )
-                        }
-                        item {
-                            SwitchRow(
-                                title = "Auto-Rotate Suggestion Pill",
-                                helper = "Show temporary Rotate button when rotating the phone while system auto-rotate is off.",
-                                checked = settings.autoRotateSuggestionEnabled,
-                                onCheckedChange = { c ->
-                                    scope.launch { app.settingsRepository.update { it.copy(autoRotateSuggestionEnabled = c) } }
-                                    if (c && !Settings.System.canWrite(context)) {
-                                        Toast.makeText(context, "Grant Modify System Settings to apply rotation", Toast.LENGTH_SHORT).show()
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${context.packageName}"))
-                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            )
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                        item {
-                            ActionRow(
-                                title = "Reset Muted Channels (${settings.mutedNotificationChannels.size})",
-                                helper = "Clear notification channels muted directly from the island.",
-                                onClick = {
-                                    scope.launch {
-                                        app.settingsRepository.update { it.copy(mutedNotificationChannels = emptySet()) }
-                                        Toast.makeText(context, "Muted channels cleared", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            )
-                        }
                         item { SettingsSectionHeader("Master Feature Toggles") }
                         item {
                             SwitchRow("Music (PixelMusic-first)", "Media controls, lyrics & knob seek bar", settings.musicEnabled) { c ->
@@ -1157,17 +1080,17 @@ fun SettingsGroupDetailScreen(
                             }
                         }
                         item {
-                            SwitchRow("Quick Toggles & Tools", "Torch, DND, brightness, Wi-Fi/BT panels, Shelf Snap & OCR", settings.togglesEnabled) { c ->
+                            SwitchRow("Quick Toggles", "Torch, DND, brightness, Wi-Fi & Bluetooth panels", settings.togglesEnabled) { c ->
                                 scope.launch { app.settingsRepository.update { it.copy(togglesEnabled = c) } }
                             }
                         }
                         item {
-                            SwitchRow("10-Minute Photo Shelf", "Auto-expiring screenshots & permanent Screen Recordings", settings.vaultEnabled) { c ->
+                            SwitchRow("10-Minute Photo Shelf", "Auto-expiring screenshots & shared images", settings.vaultEnabled) { c ->
                                 scope.launch { app.settingsRepository.update { it.copy(vaultEnabled = c) } }
                             }
                         }
                         item {
-                            SwitchRow("Notes, Tasks, Voice Memo & Clips", "Quick notes, task checklist, memos & foreground clips", settings.notesEnabled) { c ->
+                            SwitchRow("Notes, Voice Memo & Clips", "Quick notes, microphone memos & foreground clips", settings.notesEnabled) { c ->
                                 scope.launch { app.settingsRepository.update { it.copy(notesEnabled = c, memoEnabled = c, clipsEnabled = c) } }
                             }
                         }
