@@ -16,6 +16,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Transition
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -36,6 +37,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -58,6 +61,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.BatteryChargingFull
@@ -69,15 +73,19 @@ import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
@@ -85,6 +93,10 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Vibration
+import androidx.compose.material.icons.filled.VolumeDown
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -120,11 +132,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -369,6 +383,9 @@ fun IslandOverlayRoot(
     crossWindowBlurSupported: Boolean = false,
     pullDownProgressProvider: () -> Float = { 0f },
     isPillPressedProvider: () -> Boolean = { false },
+    dragOffsetXProvider: () -> Float = { 0f },
+    dragOffsetYProvider: () -> Float = { 0f },
+    holdProgressProvider: () -> Float = { 0f },
     onRequestHaptic: () -> Unit,
     onOpenAppSettings: () -> Unit
 ) {
@@ -613,10 +630,16 @@ fun IslandOverlayRoot(
 
     val isPressedNow = isPillPressedProvider()
     val pressScaleState = animateFloatAsState(
-        targetValue = if (isPressedNow) MotionTokens.TAP_SQUISH_SCALE else 1f,
-        animationSpec = if (effectiveStyle == AnimationStyle.NONE) snap() else MotionTokens.spatialFast(effectiveStyle, elasticity, durationScale),
+        targetValue = if (isPressedNow) MotionTokens.APPLE_TOUCH_CUSHION_SCALE else 1f,
+        animationSpec = if (effectiveStyle == AnimationStyle.NONE) snap() else MotionTokens.appleTouchCushionSpec(durationScale),
         label = "press_squish"
     )
+    val gestureScope = rememberCoroutineScope()
+    val localDragX = remember { Animatable(0f) }
+    val localDragY = remember { Animatable(0f) }
+    val localHoldProgress = remember { Animatable(0f) }
+    val localPullProgress = remember { Animatable(0f) }
+    val viewConfig = LocalViewConfiguration.current
 
     val morphCapsuleShape = remember(morphWidthDpState, morphHeightDpState, morphRadiusDpState) {
         MorphCapsuleShape(
@@ -703,14 +726,95 @@ fun IslandOverlayRoot(
         } else {
             0.dp
         }
-        val swipeUpDismissModifier = if (settings.swipeUpDismissEnabled && state.mode != IslandMode.IDLE) {
-            Modifier.pointerInput(state.mode, settings.swipeUpDismissEnabled) {
-                var dragY = 0f
-                detectVerticalDragGestures(
-                    onDragStart = { dragY = 0f },
-                    onVerticalDrag = { _, delta -> dragY += delta },
-                    onDragEnd = {
-                        if (dragY < -44f) {
+        val appleInteractiveGestureModifier = if (state.mode != IslandMode.IDLE) {
+            Modifier.pointerInput(state.mode, settings.swipeUpDismissEnabled, settings.twoStageOpen) {
+                val snapSpec = MotionTokens.appleRubberSnapBackSpec<Float>(durationScale)
+                val touchSlopPx = viewConfig.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var dragging = false
+                    var holdTriggered = false
+                    var crossedUpDetent = false
+                    var crossedDownDetent = false
+                    val isLargeExpanded = state.mode == IslandMode.EXPANDED
+
+                    val holdJob = gestureScope.launch {
+                        delay(MotionTokens.HOLD_BLOOM_DELAY_MS)
+                        val steps = 22
+                        for (i in 1..steps) {
+                            if (!isActive || dragging) break
+                            val lin = i.toFloat() / steps.toFloat()
+                            val eased = 1f - (1f - lin) * (1f - lin) * (1f - lin)
+                            localHoldProgress.snapTo(eased)
+                            delay(8L)
+                        }
+                        if (isActive && !dragging && (state.mode == IslandMode.LINE || state.mode == IslandMode.MEDIUM)) {
+                            holdTriggered = true
+                            onRequestHaptic()
+                            app.islandController.expand()
+                            localHoldProgress.animateTo(0f, MotionTokens.appleDetentPopSpec(durationScale))
+                        }
+                    }
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                        if (change == null || !change.pressed) break
+                        if (change.isConsumed) {
+                            holdJob.cancel()
+                            continue
+                        }
+                        val delta = change.positionChange()
+                        totalDx += delta.x
+                        totalDy += delta.y
+                        val dist = kotlin.math.hypot(totalDx, totalDy)
+                        if (!dragging && dist > touchSlopPx) {
+                            val verticalDominates = abs(totalDy) >= abs(totalDx)
+                            if (!isLargeExpanded || verticalDominates) {
+                                dragging = true
+                                holdJob.cancel()
+                                if (localHoldProgress.value > 0f) {
+                                    gestureScope.launch { localHoldProgress.animateTo(0f, snapSpec) }
+                                }
+                            } else {
+                                holdJob.cancel()
+                            }
+                        }
+                        if (dragging) {
+                            val dxDp = totalDx / densityPx
+                            val dyDp = totalDy / densityPx
+                            val maxX = if (isLargeExpanded) 16f else 26f
+                            val maxDown = if (isLargeExpanded) 28f else 38f
+                            val maxUp = if (isLargeExpanded) 22f else 24f
+                            gestureScope.launch {
+                                localDragX.snapTo(MotionTokens.rubberBandDrag(dxDp, maxX))
+                                localDragY.snapTo(MotionTokens.rubberBandDrag(dyDp, if (dyDp >= 0f) maxDown else maxUp))
+                                if (!isLargeExpanded && dyDp > 6f) {
+                                    localPullProgress.snapTo((dyDp / 76f).coerceIn(0f, 1f))
+                                } else if (dyDp <= 0f) {
+                                    localPullProgress.snapTo(0f)
+                                }
+                            }
+                            if (dyDp <= -24f && !crossedUpDetent && settings.swipeUpDismissEnabled) {
+                                crossedUpDetent = true
+                                onRequestHaptic()
+                            }
+                            if (!isLargeExpanded && dyDp >= 34f && !crossedDownDetent) {
+                                crossedDownDetent = true
+                                onRequestHaptic()
+                            }
+                            if (abs(totalDy) > touchSlopPx) {
+                                change.consume()
+                            }
+                        }
+                    }
+
+                    holdJob.cancel()
+                    val finalDyDp = totalDy / densityPx
+                    if (dragging && !holdTriggered) {
+                        if (settings.swipeUpDismissEnabled && finalDyDp <= -24f) {
                             onRequestHaptic()
                             when (state.mode) {
                                 IslandMode.EXPANDED, IslandMode.MEDIUM, IslandMode.LINE -> app.islandController.collapse()
@@ -724,9 +828,21 @@ fun IslandOverlayRoot(
                                 }
                                 IslandMode.IDLE -> Unit
                             }
+                        } else if (!isLargeExpanded && finalDyDp >= 34f) {
+                            onRequestHaptic()
+                            app.islandController.expand()
                         }
                     }
-                )
+
+                    gestureScope.launch {
+                        if (localDragX.value != 0f) launch { localDragX.animateTo(0f, snapSpec) }
+                        if (localDragY.value != 0f) launch { localDragY.animateTo(0f, snapSpec) }
+                        if (localPullProgress.value != 0f) launch { localPullProgress.animateTo(0f, snapSpec) }
+                        if (localHoldProgress.value != 0f) launch {
+                            localHoldProgress.animateTo(0f, MotionTokens.appleHoldBloomSpec(durationScale))
+                        }
+                    }
+                }
             }
         } else {
             Modifier
@@ -759,7 +875,7 @@ fun IslandOverlayRoot(
             modifier = Modifier
                 .align(anchorAlign)
                 .offset(x = anchorOffsetX, y = anchorOffsetY)
-                .then(swipeUpDismissModifier),
+                .then(appleInteractiveGestureModifier),
             contentAlignment = anchorAlign
         ) {
             when {
@@ -780,18 +896,27 @@ fun IslandOverlayRoot(
                         modifier = Modifier
                             .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                             .graphicsLayer {
-                                val pull = pullDownProgressProvider()
+                                val pull = (pullDownProgressProvider() + localPullProgress.value).coerceIn(0f, 1f)
+                                val hold = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f)
+                                val dx = dragOffsetXProvider() + localDragX.value
+                                val dy = dragOffsetYProvider() + localDragY.value
                                 val press = pressScaleState.value
-                                val uniformPull = 1f + pull * 0.04f
+                                val downFrac = (dy.coerceAtLeast(0f) / 36f).coerceIn(0f, 1f)
+                                val upFrac = ((-dy).coerceAtLeast(0f) / 22f).coerceIn(0f, 1f)
+                                val stretchY = downFrac * 0.032f - upFrac * 0.045f
+                                val squashX = -downFrac * 0.012f + upFrac * 0.018f
+                                val baseScale = press * (1f + pull * 0.03f + hold * 0.045f)
                                 transformOrigin = TransformOrigin(0.5f, 0f)
-                                scaleX = press * uniformPull
-                                scaleY = press * uniformPull
+                                scaleX = baseScale + squashX
+                                scaleY = baseScale + stretchY
                                 shape = morphCapsuleShape
                                 clip = true
-                                translationY = pull * 16f
+                                translationX = dx * densityPx
+                                translationY = pull * 14f + dy * densityPx * 0.55f
                             }
                             .then(morphBackdropMod)
                             .drawBehind {
+                                val holdGlow = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f) > 0.12f
                                 drawMorphCapsuleChrome(
                                     widthDp = morphWidthDpState.value,
                                     heightDp = morphHeightDpState.value,
@@ -802,7 +927,7 @@ fun IslandOverlayRoot(
                                     reduceGlass = settings.reduceGlass,
                                     solidFallback = settings.solidFallback,
                                     accentColor = accentColor,
-                                    isHighlighted = state.isDragOverIsland
+                                    isHighlighted = state.isDragOverIsland || holdGlow
                                 )
                             }
                             .onSizeChanged { sz ->
@@ -840,18 +965,28 @@ fun IslandOverlayRoot(
                         modifier = Modifier
                             .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                             .graphicsLayer {
-                                val pull = pullDownProgressProvider()
+                                val pull = (pullDownProgressProvider() + localPullProgress.value).coerceIn(0f, 1f)
+                                val hold = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f)
+                                val dx = dragOffsetXProvider() + localDragX.value
+                                val dy = dragOffsetYProvider() + localDragY.value
                                 val press = pressScaleState.value
-                                val uniformPull = 1f + pull * 0.04f
+                                val downFrac = (dy.coerceAtLeast(0f) / 38f).coerceIn(0f, 1f)
+                                val upFrac = ((-dy).coerceAtLeast(0f) / 24f).coerceIn(0f, 1f)
+                                val stretchY = downFrac * 0.048f - upFrac * 0.06f
+                                val squashX = -downFrac * 0.018f + upFrac * 0.022f
+                                val baseScale = press * (1f + pull * 0.04f + hold * 0.075f)
                                 transformOrigin = TransformOrigin(0.5f, 0f)
-                                scaleX = press * uniformPull
-                                scaleY = press * uniformPull
+                                scaleX = baseScale + squashX
+                                scaleY = baseScale + stretchY
                                 shape = morphCapsuleShape
                                 clip = true
-                                translationY = pull * 16f
+                                translationX = dx * densityPx
+                                translationY = pull * 16f + dy * densityPx * 0.65f
+                                rotationZ = (dx / 26f).coerceIn(-1f, 1f) * 1.1f
                             }
                             .then(morphBackdropMod)
                             .drawBehind {
+                                val holdGlow = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f) > 0.12f
                                 drawMorphCapsuleChrome(
                                     widthDp = morphWidthDpState.value,
                                     heightDp = morphHeightDpState.value,
@@ -862,7 +997,7 @@ fun IslandOverlayRoot(
                                     reduceGlass = settings.reduceGlass,
                                     solidFallback = settings.solidFallback,
                                     accentColor = accentColor,
-                                    isHighlighted = state.isDragOverIsland
+                                    isHighlighted = state.isDragOverIsland || holdGlow
                                 )
                             }
                             .onSizeChanged { sz ->
@@ -896,18 +1031,28 @@ fun IslandOverlayRoot(
                         modifier = Modifier
                             .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                             .graphicsLayer {
-                                val pull = pullDownProgressProvider()
+                                val pull = (pullDownProgressProvider() + localPullProgress.value).coerceIn(0f, 1f)
+                                val hold = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f)
+                                val dx = dragOffsetXProvider() + localDragX.value
+                                val dy = dragOffsetYProvider() + localDragY.value
                                 val press = pressScaleState.value
-                                val uniformPull = 1f + pull * 0.04f
+                                val downFrac = (dy.coerceAtLeast(0f) / 38f).coerceIn(0f, 1f)
+                                val upFrac = ((-dy).coerceAtLeast(0f) / 24f).coerceIn(0f, 1f)
+                                val stretchY = downFrac * 0.08f - upFrac * 0.08f
+                                val squashX = -downFrac * 0.025f + upFrac * 0.03f
+                                val baseScale = press * (1f + pull * 0.05f + hold * 0.10f)
                                 transformOrigin = TransformOrigin(0.5f, 0f)
-                                scaleX = press * uniformPull
-                                scaleY = press * uniformPull
+                                scaleX = baseScale + squashX
+                                scaleY = baseScale + stretchY
                                 shape = morphCapsuleShape
                                 clip = true
-                                translationY = pull * 16f
+                                translationX = dx * densityPx
+                                translationY = pull * 18f + dy * densityPx * 0.72f
+                                rotationZ = (dx / 26f).coerceIn(-1f, 1f) * 1.4f
                             }
                             .then(morphBackdropMod)
                             .drawBehind {
+                                val holdGlow = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f) > 0.12f
                                 drawMorphCapsuleChrome(
                                     widthDp = morphWidthDpState.value,
                                     heightDp = morphHeightDpState.value,
@@ -918,7 +1063,7 @@ fun IslandOverlayRoot(
                                     reduceGlass = settings.reduceGlass,
                                     solidFallback = settings.solidFallback,
                                     accentColor = accentColor,
-                                    isHighlighted = state.isDragOverIsland
+                                    isHighlighted = state.isDragOverIsland || holdGlow
                                 )
                             }
                     ) {
@@ -944,13 +1089,19 @@ fun IslandOverlayRoot(
                             .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                             .graphicsLayer {
                                 val pull = pullDownProgressProvider()
+                                val hold = holdProgressProvider()
+                                val dx = dragOffsetXProvider()
+                                val dy = dragOffsetYProvider()
                                 val press = pressScaleState.value
-                                val boost = press * (1f + pull * 0.14f)
+                                val downFrac = (dy.coerceAtLeast(0f) / 42f).coerceIn(0f, 1f)
+                                val boost = press * (1f + pull * 0.14f + hold * 0.16f)
                                 val ratioX = (morphWidthDpState.value / idleWidthDp.coerceAtLeast(1f)).coerceIn(0.85f, 1.25f)
                                 transformOrigin = TransformOrigin(0.5f, 0f)
-                                scaleX = ratioX * boost
-                                scaleY = boost
-                                translationY = pull * 22f
+                                scaleX = ratioX * boost * (1f - downFrac * 0.04f)
+                                scaleY = boost * (1f + downFrac * 0.12f)
+                                translationX = dx * densityPx
+                                translationY = pull * 22f + (if (dy < 0f) dy * densityPx * 0.6f else 0f)
+                                rotationZ = (dx / 28f).coerceIn(-1f, 1f) * 1.5f
                             }
                     ) {
                         IdlePillView(
@@ -959,7 +1110,7 @@ fun IslandOverlayRoot(
                             exclusionZone = exclusionZone,
                             accentColor = accentColor,
                             isCalibrationPreview = state.isCalibrationPreview,
-                            isDragOverIsland = state.isDragOverIsland,
+                            isDragOverIsland = state.isDragOverIsland || holdProgressProvider() > 0.18f,
                             isLowBatteryWarning = state.isLowBatteryWarning
                         )
                     }
@@ -1015,11 +1166,17 @@ fun IslandOverlayRoot(
                             .metaballParentLayer(settings.metaballRenderEffect && showCompanion && !reduceMotion)
                             .graphicsLayer {
                                 val pull = pullDownProgressProvider()
-                                val boost = pressScaleState.value * (1f + pull * 0.14f)
+                                val hold = holdProgressProvider()
+                                val dx = dragOffsetXProvider()
+                                val dy = dragOffsetYProvider()
+                                val downFrac = (dy.coerceAtLeast(0f) / 42f).coerceIn(0f, 1f)
+                                val boost = pressScaleState.value * (1f + pull * 0.14f + hold * 0.13f)
                                 transformOrigin = TransformOrigin(0.5f, 0f)
                                 scaleX = boost
-                                scaleY = boost
-                                translationY = pull * 22f
+                                scaleY = boost * (1f + downFrac * 0.10f)
+                                translationX = dx * densityPx
+                                translationY = pull * 22f + (if (dy < 0f) dy * densityPx * 0.6f else 0f)
+                                rotationZ = (dx / 28f).coerceIn(-1f, 1f) * 1.4f
                             }
                     ) {
                         if (settings.companionPosition == CompanionPosition.LEFT) {
@@ -1232,8 +1389,14 @@ private fun activityAccent(
     is IslandActivity.Music -> musicAccent
     is IslandActivity.VoiceRecording, is IslandActivity.ScreenRecording -> IslandColors.AccentRed
     is IslandActivity.DownloadProgress -> IslandColors.AccentCyan
-    is IslandActivity.Alert -> if (activity.kind == AlertKind.LOW_BATTERY) IslandColors.AccentRed else defaultAccent
-    else -> defaultAccent
+    is IslandActivity.Volume -> if (activity.isMuted) IslandColors.AccentRed else IslandColors.AccentCyan
+    is IslandActivity.NotificationPreview -> defaultAccent
+    is IslandActivity.Alert -> when (activity.kind) {
+        AlertKind.LOW_BATTERY -> IslandColors.AccentRed
+        AlertKind.EARBUDS_BATTERY -> IslandColors.AccentCyan
+        AlertKind.RINGER_MODE -> IslandColors.AccentAmber
+        else -> defaultAccent
+    }
 }
 
 /**
@@ -1638,6 +1801,13 @@ fun CompactPillView(
                         fontWeight = FontWeight.Bold,
                         maxLines = 1
                     )
+                    is IslandActivity.Volume -> Text(
+                        text = if (activity.isMuted) "Mute" else "${activity.streamPercent}%",
+                        color = if (activity.isMuted) IslandColors.AccentRed else IslandColors.AccentCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
                     is IslandActivity.Music -> MusicCompactWaveform(isPlaying = isPlaying, accentColor = musicAccent, positionMs = activity.positionMs)
                     else -> Spacer(Modifier.size(12.dp))
                 }
@@ -1813,6 +1983,47 @@ fun CompactPillView(
                             maxLines = 1
                         )
                     }
+                    is IslandActivity.Volume -> {
+                        val volColor = if (activity.isMuted) IslandColors.AccentRed else IslandColors.AccentCyan
+                        val animFrac by animateFloatAsState(
+                            targetValue = if (activity.isMuted) 0f else (activity.streamPercent / 100f).coerceIn(0f, 1f),
+                            animationSpec = MotionTokens.appleDetentPopSpec(),
+                            label = "vol_compact_bar"
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .widthIn(max = (metrics.rightSlotDp - metrics.innerSafetyInsetDp).dp)
+                                .debugCameraDeadZoneGuard(exclusionZone, "volume_compact")
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(24.dp)
+                                    .height(4.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.16f))
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(animFrac.coerceAtLeast(0.05f))
+                                        .height(4.dp)
+                                        .clip(CircleShape)
+                                        .background(volColor)
+                                )
+                            }
+                            Text(
+                                text = if (activity.isMuted) "0%" else "${activity.streamPercent}%",
+                                style = TextStyle(
+                                    color = volColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFeatureSettings = "tnum"
+                                ),
+                                maxLines = 1
+                            )
+                        }
+                    }
                     is IslandActivity.Alert -> {
                         // Clean white text (§1) and full text width for "Saved to Shelf" (never "Saved to S...")
                         Text(
@@ -1833,13 +2044,26 @@ fun CompactPillView(
             }
         }
 
-        // Bottom 2 dp draining dwell underline for active transient notification/alert
+        // Bottom 2 dp smooth 120Hz draining dwell underline for active transient notification/alert
         if (activity != null && state.dwellTargetActivityId == activity.id && state.dwellTotalMs > 0L) {
-            val dwellFrac = (state.dwellRemainingMs.toFloat() / state.dwellTotalMs.toFloat()).coerceIn(0f, 1f)
+            val targetStartFrac = (state.dwellRemainingMs.toFloat() / state.dwellTotalMs.toFloat()).coerceIn(0f, 1f)
+            val dwellAnimFrac = remember(activity.id, state.dwellTotalMs) { Animatable(targetStartFrac) }
+            LaunchedEffect(activity.id, state.dwellTotalMs, state.dwellRemainingMs, state.isDwellPaused) {
+                dwellAnimFrac.snapTo(targetStartFrac)
+                if (!state.isDwellPaused && state.dwellRemainingMs > 0L) {
+                    dwellAnimFrac.animateTo(
+                        targetValue = 0f,
+                        animationSpec = tween(
+                            durationMillis = state.dwellRemainingMs.toInt().coerceAtLeast(80),
+                            easing = LinearEasing
+                        )
+                    )
+                }
+            }
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .fillMaxWidth(0.76f * dwellFrac)
+                    .fillMaxWidth(0.76f * dwellAnimFrac.value.coerceIn(0f, 1f))
                     .height(2.dp)
                     .clip(CircleShape)
                     .background(activityAccent(activity, accentColor, musicAccent).copy(alpha = if (state.isDwellPaused) 0.45f else 0.9f))
@@ -1917,12 +2141,41 @@ private fun CompactLeftGlyph(
         is IslandActivity.VoiceRecording -> {
             Icon(Icons.Filled.Mic, contentDescription = "Voice Recording", tint = IslandColors.AccentRed, modifier = Modifier.size(18.dp))
         }
+        is IslandActivity.Volume -> {
+            val volIcon = when {
+                activity.isMuted -> Icons.Filled.VolumeOff
+                activity.streamPercent < 45 -> Icons.Filled.VolumeDown
+                else -> Icons.Filled.VolumeUp
+            }
+            Icon(
+                imageVector = volIcon,
+                contentDescription = "Volume ${activity.streamPercent}%",
+                tint = if (activity.isMuted) IslandColors.AccentRed else IslandColors.AccentCyan,
+                modifier = Modifier.size(19.dp)
+            )
+        }
         is IslandActivity.Alert -> {
             val isLow = activity.kind == AlertKind.LOW_BATTERY
+            val alertIcon = when (activity.kind) {
+                AlertKind.LOW_BATTERY -> Icons.Filled.BatteryAlert
+                AlertKind.EARBUDS_BATTERY -> Icons.Filled.Headphones
+                AlertKind.RINGER_MODE -> when (activity.title) {
+                    "Silent" -> Icons.Filled.NotificationsOff
+                    "Vibrate" -> Icons.Filled.Vibration
+                    else -> Icons.Filled.NotificationsActive
+                }
+                else -> Icons.Filled.Notifications
+            }
+            val alertTint = when (activity.kind) {
+                AlertKind.LOW_BATTERY -> IslandColors.AccentRed
+                AlertKind.EARBUDS_BATTERY -> IslandColors.AccentCyan
+                AlertKind.RINGER_MODE -> IslandColors.AccentAmber
+                else -> accentColor
+            }
             Icon(
-                imageVector = if (isLow) Icons.Filled.BatteryAlert else Icons.Filled.Notifications,
+                imageVector = alertIcon,
                 contentDescription = activity.title,
-                tint = if (isLow) IslandColors.AccentRed else accentColor,
+                tint = if (isLow) IslandColors.AccentRed else alertTint,
                 modifier = Modifier.size(20.dp)
             )
         }
@@ -1970,6 +2223,12 @@ private fun SplitSecondaryBubble(
                 is IslandActivity.Charging -> Text("${activity.levelPercent}%", color = IslandColors.AccentGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 is IslandActivity.DownloadProgress -> Icon(Icons.Filled.Download, contentDescription = null, tint = IslandColors.AccentCyan, modifier = Modifier.size(16.dp))
                 is IslandActivity.ScreenRecording -> Icon(Icons.Filled.FiberManualRecord, contentDescription = null, tint = IslandColors.AccentRed, modifier = Modifier.size(14.dp))
+                is IslandActivity.Volume -> Icon(
+                    imageVector = if (activity.isMuted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                    contentDescription = null,
+                    tint = if (activity.isMuted) IslandColors.AccentRed else IslandColors.AccentCyan,
+                    modifier = Modifier.size(16.dp)
+                )
                 else -> Icon(Icons.Filled.Notifications, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
             }
         }
@@ -2120,6 +2379,11 @@ private fun LiquidGlassGaugeRing(
     sizeDp: Float = 80f,
     strokeDp: Float = 5.5f
 ) {
+    val animatedProgress by animateFloatAsState(
+        targetValue = progress.coerceIn(0f, 1f),
+        animationSpec = MotionTokens.appleDetentPopSpec(),
+        label = "gauge_ring_progress"
+    )
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
@@ -2142,7 +2406,7 @@ private fun LiquidGlassGaugeRing(
                 useCenter = false,
                 style = Stroke(width = strokePx, cap = StrokeCap.Round)
             )
-            val sweep = 360f * progress.coerceIn(0f, 1f)
+            val sweep = 360f * animatedProgress
             if (sweep > 0.5f) {
                 drawArc(
                     color = accentColor.copy(alpha = 0.26f),
@@ -2299,6 +2563,29 @@ fun LineExpandedPillView(
                         modifier = Modifier.weight(1f)
                     )
                 }
+                is IslandActivity.Volume -> {
+                    val volColor = if (activity.isMuted) IslandColors.AccentRed else IslandColors.AccentCyan
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(volColor.copy(alpha = 0.28f))
+                    ) {
+                        Icon(
+                            imageVector = if (activity.isMuted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                    Text(
+                        text = if (activity.isMuted) "Muted" else "${activity.streamPercent}%",
+                        style = TextStyle(color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 else -> {
                     Box(
                         contentAlignment = Alignment.Center,
@@ -2366,6 +2653,24 @@ fun LineExpandedPillView(
                             contentDescription = "Timer toggle",
                             tint = Color.White,
                             modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+                is IslandActivity.Volume -> {
+                    LiquidGlassOrbButton(
+                        onClick = {
+                            onRequestHaptic()
+                            app.audioSystemMonitor.toggleMusicMute()
+                        },
+                        sizeDp = 26f,
+                        accentColor = if (activity.isMuted) IslandColors.AccentRed else IslandColors.AccentCyan,
+                        highlighted = activity.isMuted
+                    ) {
+                        Icon(
+                            imageVector = if (activity.isMuted) Icons.Filled.VolumeUp else Icons.Filled.VolumeOff,
+                            contentDescription = "Mute volume",
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
                         )
                     }
                 }
@@ -2440,6 +2745,7 @@ fun MediumPillView(
         is IslandActivity.Charging -> IslandColors.AccentGreen
         is IslandActivity.DownloadProgress -> IslandColors.AccentCyan
         is IslandActivity.ScreenRecording -> IslandColors.AccentRed
+        is IslandActivity.Volume -> if (primary.isMuted) IslandColors.AccentRed else IslandColors.AccentCyan
         else -> accentColor
     }
 
@@ -2507,6 +2813,7 @@ fun MediumPillView(
                 is IslandActivity.NotificationPreview -> primary.appName.ifBlank { "Notification" }
                 is IslandActivity.DownloadProgress -> primary.appName.ifBlank { "Download" }
                 is IslandActivity.ScreenRecording -> "Recording"
+                is IslandActivity.Volume -> primary.outputLabel
                 is IslandActivity.Alert -> primary.title
                 else -> state.activeTab.title
             }
@@ -3122,6 +3429,76 @@ fun MediumPillView(
                     }
                 }
 
+                is IslandActivity.Volume -> {
+                    val volColor = if (primary.isMuted) IslandColors.AccentRed else IslandColors.AccentCyan
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        LiquidGlassGaugeRing(
+                            progress = if (primary.isMuted) 0f else (primary.streamPercent / 100f).coerceIn(0f, 1f),
+                            accentColor = volColor,
+                            centerPrimary = if (primary.isMuted) "MUTE" else "${primary.streamPercent}%",
+                            centerCaption = primary.outputLabel.take(10).uppercase(),
+                            sizeDp = 82f,
+                            strokeDp = 5.5f
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                LiquidGlassOrbButton(
+                                    onClick = {
+                                        onRequestHaptic()
+                                        app.audioSystemMonitor.stepMusicVolume(raise = false)
+                                    },
+                                    sizeDp = 38f,
+                                    accentColor = volColor,
+                                    solidDark = solidDark
+                                ) {
+                                    Icon(Icons.Filled.Remove, contentDescription = "Volume down", tint = Color.White, modifier = Modifier.size(18.dp))
+                                }
+                                LiquidGlassOrbButton(
+                                    onClick = {
+                                        onRequestHaptic()
+                                        app.audioSystemMonitor.toggleMusicMute()
+                                    },
+                                    sizeDp = 42f,
+                                    accentColor = volColor,
+                                    highlighted = primary.isMuted,
+                                    solidDark = solidDark
+                                ) {
+                                    Icon(
+                                        imageVector = if (primary.isMuted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                                        contentDescription = "Mute volume",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                LiquidGlassOrbButton(
+                                    onClick = {
+                                        onRequestHaptic()
+                                        app.audioSystemMonitor.stepMusicVolume(raise = true)
+                                    },
+                                    sizeDp = 38f,
+                                    accentColor = volColor,
+                                    solidDark = solidDark
+                                ) {
+                                    Icon(Icons.Filled.Add, contentDescription = "Volume up", tint = Color.White, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+
                 else -> {
                     // Quick Modules Grid in batch-3 frosted liquid squircles (matching new-08-tools style)
                     Column(
@@ -3196,12 +3573,29 @@ fun MediumPillView(
 }
 
 private fun maxPanelHeightForTab(tab: IslandTab) =
-    if (tab == IslandTab.TOOLS) 236.dp else 230.dp
+    if (tab == IslandTab.TOOLS) 234.dp else 230.dp
+
+private fun stageAccentForTab(
+    tab: IslandTab,
+    accentColor: Color,
+    musicAccent: Color
+): Color = when (tab) {
+    IslandTab.MUSIC -> musicAccent
+    IslandTab.TIMER -> IslandColors.AccentRed
+    IslandTab.TOOLS -> IslandColors.AccentCyan
+    IslandTab.VAULT -> IslandColors.ElectricBlue
+    IslandTab.NOTES -> IslandColors.AccentLime
+    IslandTab.MEMO -> IslandColors.AccentPurple
+    IslandTab.ALERTS -> accentColor
+    IslandTab.CLIPS -> IslandColors.AccentAmber
+    IslandTab.SEARCH -> accentColor
+}
 
 /**
  * Rebuilt Stage-2 Expanded Dynamic Island Card in Batch-3 Liquid Glass UI language:
- * - Camera-clear frosted bevel header with collapse orb, active tab badge, live pill, and settings orb
- * - Recessed translucent frosted inner viewport framing every module panel
+ * - Camera-clear frosted bevel header with backlit collapse orb, active tab badge, live pill, and settings orb
+ * - Newly rebuilt ExpandedTabBodyStage with specular frosted viewport, per-tab ambient glow,
+ *   contextual live-activity quick-peek bar, and freshly rebuilt liquid-glass tab panels
  * - Luminous liquid-glass BottomChooserBar dock below
  */
 @OptIn(ExperimentalFoundationApi::class)
@@ -3232,9 +3626,9 @@ fun ExpandedIslandCard(
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
     val outerShape = RoundedCornerShape(IslandColors.ExpandedOuterRadius)
-    val innerStageShape = RoundedCornerShape(IslandColors.ExpandedInnerSheetRadius)
     val useGlass = effectivePillStyle != PillStyle.BLACK
     val solidDark = !useGlass
+    val stageAccent = stageAccentForTab(state.activeTab, accentColor, musicAccent)
     val boundedMaxW = remember(exclusionZone.screenWidthPx, exclusionZone.density) {
         DeadZoneGeometry.boundedCardWidthDp(
             screenWidthPx = exclusionZone.screenWidthPx,
@@ -3250,7 +3644,7 @@ fun ExpandedIslandCard(
             glassDensity = settings.glassDensity,
             reduceGlass = settings.reduceGlass,
             solidFallback = settings.solidFallback,
-            accentColor = accentColor,
+            accentColor = stageAccent,
             isHighlighted = state.isDragOverIsland,
             backdrop = LocalAppBackdrop.current,
             crossWindowBlurActive = crossWindowBlurSupported
@@ -3270,21 +3664,21 @@ fun ExpandedIslandCard(
                 if (!solidDark) {
                     drawCircle(
                         brush = Brush.radialGradient(
-                            colors = listOf(accentColor.copy(alpha = 0.18f), Color.Transparent),
-                            center = Offset(size.width * 0.16f, size.height * 0.18f),
-                            radius = size.width * 0.50f
+                            colors = listOf(stageAccent.copy(alpha = 0.20f), Color.Transparent),
+                            center = Offset(size.width * 0.18f, size.height * 0.22f),
+                            radius = size.width * 0.54f
                         ),
-                        center = Offset(size.width * 0.16f, size.height * 0.18f),
-                        radius = size.width * 0.50f
+                        center = Offset(size.width * 0.18f, size.height * 0.22f),
+                        radius = size.width * 0.54f
                     )
                     drawCircle(
                         brush = Brush.radialGradient(
                             colors = listOf(musicAccent.copy(alpha = 0.14f), Color.Transparent),
-                            center = Offset(size.width * 0.88f, size.height * 0.84f),
-                            radius = size.width * 0.45f
+                            center = Offset(size.width * 0.86f, size.height * 0.84f),
+                            radius = size.width * 0.46f
                         ),
-                        center = Offset(size.width * 0.88f, size.height * 0.84f),
-                        radius = size.width * 0.45f
+                        center = Offset(size.width * 0.86f, size.height * 0.84f),
+                        radius = size.width * 0.46f
                     )
                 }
             }
@@ -3332,7 +3726,7 @@ fun ExpandedIslandCard(
                         app.islandController.collapse()
                     },
                     sizeDp = 28f,
-                    accentColor = accentColor,
+                    accentColor = stageAccent,
                     solidDark = solidDark
                 ) {
                     Icon(
@@ -3347,11 +3741,11 @@ fun ExpandedIslandCard(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(if (solidDark) Color(0xFF1F222B) else Color(0x1EFFFFFF))
-                        .border(0.75.dp, accentColor.copy(alpha = 0.44f), CircleShape)
+                        .background(if (solidDark) Color(0xFF1F222B) else Color(0x20FFFFFF))
+                        .border(0.75.dp, stageAccent.copy(alpha = 0.52f), CircleShape)
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
-                    Icon(tabIcon(state.activeTab), contentDescription = null, tint = accentColor, modifier = Modifier.size(12.dp))
+                    Icon(tabIcon(state.activeTab), contentDescription = null, tint = stageAccent, modifier = Modifier.size(12.dp))
                     Text(
                         text = state.activeTab.title,
                         color = Color.White,
@@ -3378,7 +3772,7 @@ fun ExpandedIslandCard(
                         is IslandActivity.Music -> IslandTab.MUSIC
                         is IslandActivity.Timer -> IslandTab.TIMER
                         is IslandActivity.VoiceRecording -> IslandTab.MEMO
-                        is IslandActivity.ScreenRecording -> IslandTab.TOOLS
+                        is IslandActivity.ScreenRecording, is IslandActivity.Volume -> IslandTab.TOOLS
                         is IslandActivity.Alert, is IslandActivity.NotificationPreview, is IslandActivity.DownloadProgress -> IslandTab.ALERTS
                         else -> state.activeTab
                     }
@@ -3391,6 +3785,7 @@ fun ExpandedIslandCard(
                         is IslandActivity.VoiceRecording -> TimerEngine.formatDuration(primaryLive.elapsedMs)
                         is IslandActivity.DownloadProgress -> if (primaryLive.max > 0) "${(primaryLive.progress * 100 / primaryLive.max).coerceIn(0, 100)}%" else "Saving"
                         is IslandActivity.ScreenRecording -> if (primaryLive.isCountdown) "REC ${primaryLive.countdownSec}" else TimerEngine.formatDuration(primaryLive.elapsedMs)
+                        is IslandActivity.Volume -> if (primaryLive.isMuted) "Muted" else "${primaryLive.streamPercent}%"
                     }
                     val liveColor = activityAccent(primaryLive, accentColor, musicAccent)
                     Row(
@@ -3398,8 +3793,8 @@ fun ExpandedIslandCard(
                         modifier = Modifier
                             .widthIn(max = 114.dp)
                             .clip(CircleShape)
-                            .background(if (solidDark) Color(0xFF1F222B) else liveColor.copy(alpha = 0.22f))
-                            .border(0.75.dp, liveColor.copy(alpha = 0.56f), CircleShape)
+                            .background(if (solidDark) Color(0xFF1F222B) else liveColor.copy(alpha = 0.24f))
+                            .border(0.75.dp, liveColor.copy(alpha = 0.58f), CircleShape)
                             .clickable {
                                 onRequestHaptic()
                                 app.islandController.selectTab(liveTab)
@@ -3427,7 +3822,7 @@ fun ExpandedIslandCard(
                         onOpenAppSettings()
                     },
                     sizeDp = 28f,
-                    accentColor = accentColor,
+                    accentColor = stageAccent,
                     solidDark = solidDark
                 ) {
                     Icon(Icons.Filled.Settings, contentDescription = "Open Settings", tint = Color.White.copy(alpha = 0.90f), modifier = Modifier.size(15.dp))
@@ -3435,193 +3830,28 @@ fun ExpandedIslandCard(
             }
         }
 
-        val expandedSwipeModifier = if (state.activeTab == IslandTab.ALERTS || state.primaryActivity is IslandActivity.NotificationPreview) {
-            Modifier.pointerInput(state.activeTab, state.primaryActivity?.id, settings.expandedSwipeLeftGesture, settings.expandedSwipeRightGesture) {
-                var dragDx = 0f
-                detectHorizontalDragGestures(
-                    onDragStart = { dragDx = 0f },
-                    onHorizontalDrag = { _, delta -> dragDx += delta },
-                    onDragEnd = {
-                        val action = when {
-                            dragDx > 90f -> settings.expandedSwipeRightGesture
-                            dragDx < -90f -> settings.expandedSwipeLeftGesture
-                            else -> ExpandedSwipeAction.NONE
-                        }
-                        when (action) {
-                            ExpandedSwipeAction.NEXT_NOTIFICATION -> {
-                                onRequestHaptic()
-                                app.islandController.nextNotification()
-                            }
-                            ExpandedSwipeAction.DISMISS -> {
-                                onRequestHaptic()
-                                app.islandController.dismissActiveNotification()
-                            }
-                            ExpandedSwipeAction.COLLAPSE -> {
-                                onRequestHaptic()
-                                app.islandController.collapse()
-                            }
-                            ExpandedSwipeAction.NONE -> Unit
-                        }
-                    }
-                )
-            }
-        } else {
-            Modifier
-        }
-
-        val stageBg = if (solidDark) {
-            Brush.verticalGradient(colors = listOf(Color(0xFF191B22), Color(0xFF13151B)))
-        } else {
-            Brush.verticalGradient(colors = listOf(Color(0x1EFFFFFF), Color(0x2810141F)))
-        }
-        val stageBorder = Brush.linearGradient(
-            colors = if (solidDark) {
-                listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.06f))
-            } else {
-                listOf(Color.White.copy(alpha = 0.30f), accentColor.copy(alpha = 0.32f), Color.White.copy(alpha = 0.10f))
-            }
-        )
-
-        // Recessed Frosted Liquid-Glass Inner Stage framing active tab content
-        Box(
+        // Rebuilt Liquid-Glass Tab Body Stage (Frosted Refraction Viewport + Tab Bodies)
+        ExpandedTabBodyStage(
+            app = app,
+            state = state,
+            settings = settings,
+            mediaState = mediaState,
+            timerState = timerState,
+            accentColor = accentColor,
+            musicAccent = musicAccent,
+            stageAccent = stageAccent,
+            useGlass = useGlass,
+            effectiveStyle = effectiveStyle,
+            contentAlphaProvider = contentAlphaProvider,
+            contentOffsetYDProvider = contentOffsetYDProvider,
+            onRequestHaptic = onRequestHaptic,
+            onOpenAppSettings = onOpenAppSettings,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
                 .padding(horizontal = 10.dp, vertical = 2.dp)
                 .heightIn(max = maxPanelHeightForTab(state.activeTab))
-                .clip(innerStageShape)
-                .background(stageBg)
-                .border(0.85.dp, stageBorder, innerStageShape)
-                .graphicsLayer {
-                    val a = contentAlphaProvider()
-                    val s = 0.96f + 0.04f * a
-                    alpha = a
-                    scaleX = s
-                    scaleY = s
-                    translationY = contentOffsetYDProvider() * density
-                }
-                .then(expandedSwipeModifier)
-        ) {
-            AnimatedContent(
-                targetState = state.activeTab,
-                transitionSpec = {
-                    MotionTokens.tabSwitchEnterTransition(effectiveStyle) togetherWith
-                        MotionTokens.tabSwitchExitTransition(effectiveStyle)
-                },
-                label = "island_tab_content"
-            ) { tab ->
-                when (tab) {
-                    IslandTab.MUSIC -> MusicExpandedView(
-                        state = mediaState,
-                        accentColor = musicAccent,
-                        rotateAlbumArt = settings.rotateAlbumArt,
-                        expandedMarqueeEnabled = settings.expandedLyricsMarquee,
-                        lyricsOffsetMs = settings.lyricsOffsetMs,
-                        onTogglePlayPause = {
-                            onRequestHaptic()
-                            if (mediaState.isPlaying) app.soundManager.playMusicPause() else app.soundManager.playMusicPlay()
-                            app.mediaHub.togglePlayPause()
-                        },
-                        onPrevious = {
-                            onRequestHaptic()
-                            app.soundManager.playMusicNext()
-                            app.mediaHub.skipPrevious()
-                        },
-                        onNext = {
-                            onRequestHaptic()
-                            app.soundManager.playMusicNext()
-                            app.mediaHub.skipNext()
-                        },
-                        onSeekTo = { pos -> app.mediaHub.seekTo(pos) },
-                        onToggleShuffle = {
-                            onRequestHaptic()
-                            app.soundManager.playToggle(!mediaState.isShuffled)
-                            app.mediaHub.sendShuffleCommand()
-                        },
-                        onCycleRepeat = {
-                            onRequestHaptic()
-                            app.soundManager.playTap()
-                            app.mediaHub.sendRepeatCommand()
-                        },
-                        onToggleLike = {
-                            onRequestHaptic()
-                            app.soundManager.playToggle(!mediaState.isLiked)
-                            app.mediaHub.sendLikeCommand()
-                        },
-                        onOpenPlayer = {
-                            onRequestHaptic()
-                            app.soundManager.playTap()
-                            app.mediaHub.openPlayerApp()
-                            app.islandController.collapse()
-                        },
-                        onOpenLyricsSettings = {
-                            onRequestHaptic()
-                            app.islandController.collapse()
-                            onOpenAppSettings()
-                        }
-                    )
-
-                    IslandTab.TIMER -> TimerStopwatchPanel(
-                        state = timerState,
-                        accentColor = accentColor,
-                        onPickerChanged = { h, m, s -> app.timerEngine.setPickerDuration(h, m, s) },
-                        onStartTimer = { app.timerEngine.startTimer() },
-                        onPauseTimer = { app.timerEngine.pauseTimer() },
-                        onResumeTimer = { app.timerEngine.resumeTimer() },
-                        onCancelTimer = { app.timerEngine.cancelTimer() },
-                        onStartStopwatch = { app.timerEngine.startStopwatch() },
-                        onPauseStopwatch = { app.timerEngine.pauseStopwatch() },
-                        onResetStopwatch = { app.timerEngine.resetStopwatch() },
-                        onLapStopwatch = { app.timerEngine.lapStopwatch() },
-                        onHaptic = onRequestHaptic,
-                        onTimerSetSound = { app.soundManager.playTimerSet() },
-                        onStartSleepTimer = { durationMs -> app.timerEngine.startSleepTimer(durationMs) }
-                    )
-
-                    IslandTab.SEARCH -> SearchIslandPanel(
-                        app = app,
-                        accentColor = accentColor,
-                        onCollapse = { app.islandController.collapse() }
-                    )
-
-                    IslandTab.TOOLS -> ToolsIslandPanel(
-                        app = app,
-                        settings = settings,
-                        accentColor = accentColor,
-                        isScreenRecording = state.activityQueue.any { it is IslandActivity.ScreenRecording },
-                        onHaptic = onRequestHaptic,
-                        onCollapse = { app.islandController.collapse() }
-                    )
-
-                    IslandTab.VAULT -> VaultIslandPanel(
-                        app = app,
-                        accentColor = accentColor,
-                        onCollapse = { app.islandController.collapse() }
-                    )
-
-                    IslandTab.CLIPS -> ClipsIslandPanel(
-                        app = app,
-                        accentColor = accentColor
-                    )
-
-                    IslandTab.NOTES -> NotesIslandPanel(
-                        app = app,
-                        accentColor = accentColor
-                    )
-
-                    IslandTab.MEMO -> MemoIslandPanel(
-                        app = app,
-                        accentColor = accentColor
-                    )
-
-                    IslandTab.ALERTS -> AlertsIslandPanel(
-                        app = app,
-                        state = state,
-                        accentColor = accentColor
-                    )
-                }
-            }
-        }
+        )
 
         Spacer(Modifier.height(4.dp))
 
@@ -3639,7 +3869,7 @@ fun ExpandedIslandCard(
                 settings = settings,
                 activeTab = state.activeTab,
                 isMoreOpen = state.isMoreRowOpen,
-                accentColor = accentColor,
+                accentColor = stageAccent,
                 useLightGlass = useGlass,
                 onSelectTab = { tab ->
                     onRequestHaptic()
@@ -3650,6 +3880,236 @@ fun ExpandedIslandCard(
                     app.islandController.toggleMoreRow()
                 }
             )
+        }
+    }
+}
+
+@Composable
+private fun ExpandedTabBodyStage(
+    app: DynamicIslandApp,
+    state: IslandState,
+    settings: IslandSettings,
+    mediaState: MediaUiState,
+    timerState: TimerUiState,
+    accentColor: Color,
+    musicAccent: Color,
+    stageAccent: Color,
+    useGlass: Boolean,
+    effectiveStyle: AnimationStyle,
+    contentAlphaProvider: () -> Float,
+    contentOffsetYDProvider: () -> Float,
+    onRequestHaptic: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val innerStageShape = RoundedCornerShape(IslandColors.ExpandedInnerSheetRadius)
+    val stageFill = if (!useGlass) {
+        Brush.verticalGradient(colors = listOf(Color(0xFF191B22), Color(0xFF13151B)))
+    } else {
+        Brush.linearGradient(
+            colors = listOf(
+                stageAccent.copy(alpha = 0.14f),
+                Color(0x1CFFFFFF),
+                Color(0x2810141F)
+            )
+        )
+    }
+    val stageRim = Brush.linearGradient(
+        colors = if (!useGlass) {
+            listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.06f))
+        } else {
+            listOf(Color.White.copy(alpha = 0.36f), stageAccent.copy(alpha = 0.44f), Color.White.copy(alpha = 0.10f))
+        }
+    )
+
+    val swipeGestureMod = if (state.activeTab == IslandTab.ALERTS || state.primaryActivity is IslandActivity.NotificationPreview) {
+        Modifier.pointerInput(state.activeTab, state.primaryActivity?.id, settings.expandedSwipeLeftGesture, settings.expandedSwipeRightGesture) {
+            var dragDx = 0f
+            detectHorizontalDragGestures(
+                onDragStart = { dragDx = 0f },
+                onHorizontalDrag = { _, delta -> dragDx += delta },
+                onDragEnd = {
+                    val action = when {
+                        dragDx > 90f -> settings.expandedSwipeRightGesture
+                        dragDx < -90f -> settings.expandedSwipeLeftGesture
+                        else -> ExpandedSwipeAction.NONE
+                    }
+                    when (action) {
+                        ExpandedSwipeAction.NEXT_NOTIFICATION -> {
+                            onRequestHaptic()
+                            app.islandController.nextNotification()
+                        }
+                        ExpandedSwipeAction.DISMISS -> {
+                            onRequestHaptic()
+                            app.islandController.dismissActiveNotification()
+                        }
+                        ExpandedSwipeAction.COLLAPSE -> {
+                            onRequestHaptic()
+                            app.islandController.collapse()
+                        }
+                        ExpandedSwipeAction.NONE -> Unit
+                    }
+                }
+            )
+        }
+    } else {
+        Modifier
+    }
+
+    Box(
+        modifier = modifier
+            .clip(innerStageShape)
+            .background(stageFill)
+            .border(0.9.dp, stageRim, innerStageShape)
+            .drawBehind {
+                if (useGlass) {
+                    drawLine(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Color.Transparent, Color.White.copy(alpha = 0.42f), stageAccent.copy(alpha = 0.60f), Color.Transparent)
+                        ),
+                        start = Offset(size.width * 0.08f, 1.dp.toPx()),
+                        end = Offset(size.width * 0.92f, 1.dp.toPx()),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                }
+            }
+            .graphicsLayer {
+                val a = contentAlphaProvider()
+                val s = 0.96f + 0.04f * a
+                alpha = a
+                scaleX = s
+                scaleY = s
+                translationY = contentOffsetYDProvider() * density
+            }
+            .then(swipeGestureMod)
+    ) {
+        AnimatedContent(
+            targetState = state.activeTab,
+            transitionSpec = {
+                MotionTokens.tabSwitchEnterTransition(effectiveStyle) togetherWith
+                    MotionTokens.tabSwitchExitTransition(effectiveStyle)
+            },
+            label = "island_tab_content"
+        ) { tab ->
+            when (tab) {
+                IslandTab.MUSIC -> MusicExpandedView(
+                    state = mediaState,
+                    accentColor = musicAccent,
+                    rotateAlbumArt = settings.rotateAlbumArt,
+                    expandedMarqueeEnabled = settings.expandedLyricsMarquee,
+                    lyricsOffsetMs = settings.lyricsOffsetMs,
+                    useGlass = useGlass,
+                    onTogglePlayPause = {
+                        onRequestHaptic()
+                        if (mediaState.isPlaying) app.soundManager.playMusicPause() else app.soundManager.playMusicPlay()
+                        app.mediaHub.togglePlayPause()
+                    },
+                    onPrevious = {
+                        onRequestHaptic()
+                        app.soundManager.playMusicNext()
+                        app.mediaHub.skipPrevious()
+                    },
+                    onNext = {
+                        onRequestHaptic()
+                        app.soundManager.playMusicNext()
+                        app.mediaHub.skipNext()
+                    },
+                    onSeekTo = { pos -> app.mediaHub.seekTo(pos) },
+                    onToggleShuffle = {
+                        onRequestHaptic()
+                        app.soundManager.playToggle(!mediaState.isShuffled)
+                        app.mediaHub.sendShuffleCommand()
+                    },
+                    onCycleRepeat = {
+                        onRequestHaptic()
+                        app.soundManager.playTap()
+                        app.mediaHub.sendRepeatCommand()
+                    },
+                    onToggleLike = {
+                        onRequestHaptic()
+                        app.soundManager.playToggle(!mediaState.isLiked)
+                        app.mediaHub.sendLikeCommand()
+                    },
+                    onOpenPlayer = {
+                        onRequestHaptic()
+                        app.soundManager.playTap()
+                        app.mediaHub.openPlayerApp()
+                        app.islandController.collapse()
+                    },
+                    onOpenLyricsSettings = {
+                        onRequestHaptic()
+                        app.islandController.collapse()
+                        onOpenAppSettings()
+                    }
+                )
+
+                IslandTab.TIMER -> TimerStopwatchPanel(
+                    state = timerState,
+                    accentColor = stageAccent,
+                    useGlass = useGlass,
+                    onPickerChanged = { h, m, s -> app.timerEngine.setPickerDuration(h, m, s) },
+                    onStartTimer = { app.timerEngine.startTimer() },
+                    onPauseTimer = { app.timerEngine.pauseTimer() },
+                    onResumeTimer = { app.timerEngine.resumeTimer() },
+                    onCancelTimer = { app.timerEngine.cancelTimer() },
+                    onStartStopwatch = { app.timerEngine.startStopwatch() },
+                    onPauseStopwatch = { app.timerEngine.pauseStopwatch() },
+                    onResetStopwatch = { app.timerEngine.resetStopwatch() },
+                    onLapStopwatch = { app.timerEngine.lapStopwatch() },
+                    onHaptic = onRequestHaptic,
+                    onTimerSetSound = { app.soundManager.playTimerSet() },
+                    onStartSleepTimer = { durationMs -> app.timerEngine.startSleepTimer(durationMs) }
+                )
+
+                IslandTab.SEARCH -> SearchIslandPanel(
+                    app = app,
+                    accentColor = stageAccent,
+                    useGlass = useGlass,
+                    onCollapse = { app.islandController.collapse() }
+                )
+
+                IslandTab.TOOLS -> ToolsIslandPanel(
+                    app = app,
+                    settings = settings,
+                    accentColor = stageAccent,
+                    isScreenRecording = state.activityQueue.any { it is IslandActivity.ScreenRecording },
+                    useGlass = useGlass,
+                    onHaptic = onRequestHaptic,
+                    onCollapse = { app.islandController.collapse() }
+                )
+
+                IslandTab.VAULT -> VaultIslandPanel(
+                    app = app,
+                    accentColor = stageAccent,
+                    useGlass = useGlass,
+                    onCollapse = { app.islandController.collapse() }
+                )
+
+                IslandTab.CLIPS -> ClipsIslandPanel(
+                    app = app,
+                    accentColor = stageAccent,
+                    useGlass = useGlass
+                )
+
+                IslandTab.NOTES -> NotesIslandPanel(
+                    app = app,
+                    accentColor = stageAccent,
+                    useGlass = useGlass
+                )
+
+                IslandTab.MEMO -> MemoIslandPanel(
+                    app = app,
+                    accentColor = stageAccent,
+                    useGlass = useGlass
+                )
+
+                IslandTab.ALERTS -> AlertsIslandPanel(
+                    app = app,
+                    state = state,
+                    accentColor = stageAccent,
+                    useGlass = useGlass
+                )
+            }
         }
     }
 }

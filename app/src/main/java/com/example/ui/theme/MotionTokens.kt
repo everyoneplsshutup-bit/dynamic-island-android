@@ -308,14 +308,22 @@ object MotionTokens {
         if (style == AnimationStyle.NONE) {
             fadeIn(tween(0))
         } else {
-            fadeIn(tween(durationMillis = GLASS_FADE_MS, easing = ContentCrossfadeEasing))
+            fadeIn(tween(durationMillis = GLASS_FADE_MS, easing = ContentCrossfadeEasing)) +
+                androidx.compose.animation.scaleIn(
+                    initialScale = 0.94f,
+                    animationSpec = appleHoldBloomSpec()
+                )
         }
 
     fun tabSwitchExitTransition(style: AnimationStyle): ExitTransition =
         if (style == AnimationStyle.NONE) {
             fadeOut(tween(0))
         } else {
-            fadeOut(tween(durationMillis = 100))
+            fadeOut(tween(durationMillis = 100)) +
+                androidx.compose.animation.scaleOut(
+                    targetScale = 1.02f,
+                    animationSpec = tween(durationMillis = 100)
+                )
         }
 
     fun contentCrossfadeTween(style: AnimationStyle, durationScale: Float): TweenSpec<Float> =
@@ -323,4 +331,43 @@ object MotionTokens {
             durationMillis = if (style == AnimationStyle.NONE) 0 else (GLASS_FADE_MS / durationScale).toInt().coerceIn(80, 300),
             easing = ContentCrossfadeEasing
         )
+
+    // Apple-grade 120Hz Live Touch Cushion, Hold-Bloom & Rubber-Band Drag Physics
+    const val APPLE_TOUCH_CUSHION_SCALE = 0.945f
+    const val HOLD_BLOOM_THRESHOLD_MS = 310L
+    const val HOLD_BLOOM_DELAY_MS = 85L
+
+    fun <T> appleTouchCushionSpec(durationScale: Float = 1.0f): SpringSpec<T> = spring(
+        dampingRatio = 0.72f,
+        stiffness = 1150f * durationScale.coerceIn(0.6f, 1.8f)
+    )
+
+    fun <T> appleHoldBloomSpec(durationScale: Float = 1.0f): SpringSpec<T> = spring(
+        dampingRatio = 0.78f,
+        stiffness = 520f * durationScale.coerceIn(0.6f, 1.8f)
+    )
+
+    fun <T> appleDetentPopSpec(durationScale: Float = 1.0f): SpringSpec<T> = spring(
+        dampingRatio = 0.62f,
+        stiffness = 580f * durationScale.coerceIn(0.6f, 1.8f)
+    )
+
+    fun <T> appleRubberSnapBackSpec(durationScale: Float = 1.0f): SpringSpec<T> = spring(
+        dampingRatio = 0.64f,
+        stiffness = 390f * durationScale.coerceIn(0.6f, 1.8f)
+    )
+
+    /**
+     * Hyperbolic rubber-band displacement matching iOS tactile elastic resistance:
+     * zero at rest, smooth linear response near origin, asymptotic bound at +/- maxRange.
+     */
+    fun rubberBandDrag(offset: Float, maxRange: Float): Float {
+        if (offset == 0f || maxRange <= 0f) return 0f
+        val absOff = kotlin.math.abs(offset)
+        val c = 0.55f
+        val range = maxRange.coerceAtLeast(1f)
+        val damped = (1f - (1f / ((absOff * c / range) + 1f))) * range
+        return if (offset >= 0f) damped else -damped
+    }
 }
+

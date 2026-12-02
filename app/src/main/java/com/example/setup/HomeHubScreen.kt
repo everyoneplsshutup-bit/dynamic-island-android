@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -11,6 +12,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -58,6 +61,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,10 +71,16 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -106,6 +117,7 @@ import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.ObsidianCrimsonBackground
 import com.example.ui.theme.ObsidianGlassCard
 import com.example.ui.theme.islandGlassChrome
+import kotlinx.coroutines.launch
 
 @Composable
 fun HomeHubScreen(
@@ -585,12 +597,89 @@ fun HomeHubScreen(
                 }
 
                 // Live Interactive Island Sandbox placed cleanly at bottom so top reveals Crimson Horizon Planet Hero
+                val sandboxScope = rememberCoroutineScope()
+                val sandboxDragX = remember { Animatable(0f) }
+                val sandboxDragY = remember { Animatable(0f) }
+                val sandboxHold = remember { Animatable(0f) }
+                val sandboxDensity = LocalDensity.current.density
+                val sandboxSlop = LocalViewConfiguration.current.touchSlop
+                val sandboxHaptic = LocalHapticFeedback.current
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .widthIn(max = DeadZoneGeometry.FULL_MAX_WIDTH_DP.dp)
                         .heightIn(max = DeadZoneGeometry.FULL_MAX_HEIGHT_DP.dp)
                         .align(Alignment.CenterHorizontally)
+                        .pointerInput(settings.animationSpeed) {
+                            val snapSpec = MotionTokens.appleRubberSnapBackSpec<Float>(settings.animationSpeed)
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                var totalDx = 0f
+                                var totalDy = 0f
+                                var dragging = false
+                                val holdJob = sandboxScope.launch {
+                                    kotlinx.coroutines.delay(MotionTokens.HOLD_BLOOM_DELAY_MS)
+                                    val steps = 20
+                                    for (i in 1..steps) {
+                                        if (dragging) break
+                                        val lin = i.toFloat() / steps.toFloat()
+                                        sandboxHold.snapTo(1f - (1f - lin) * (1f - lin) * (1f - lin))
+                                        kotlinx.coroutines.delay(8L)
+                                    }
+                                    if (!dragging) {
+                                        sandboxHaptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                    }
+                                }
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val ch = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                                    if (ch == null || !ch.pressed) break
+                                    if (ch.isConsumed) {
+                                        holdJob.cancel()
+                                        continue
+                                    }
+                                    val d = ch.positionChange()
+                                    totalDx += d.x
+                                    totalDy += d.y
+                                    val dist = kotlin.math.hypot(totalDx, totalDy)
+                                    if (!dragging && dist > sandboxSlop && kotlin.math.abs(totalDy) >= kotlin.math.abs(totalDx)) {
+                                        dragging = true
+                                        holdJob.cancel()
+                                        if (sandboxHold.value > 0f) {
+                                            sandboxScope.launch { sandboxHold.animateTo(0f, snapSpec) }
+                                        }
+                                    }
+                                    if (dragging) {
+                                        val dxDp = totalDx / sandboxDensity
+                                        val dyDp = totalDy / sandboxDensity
+                                        sandboxScope.launch {
+                                            sandboxDragX.snapTo(MotionTokens.rubberBandDrag(dxDp, 14f))
+                                            sandboxDragY.snapTo(MotionTokens.rubberBandDrag(dyDp, 22f))
+                                        }
+                                        ch.consume()
+                                    }
+                                }
+                                holdJob.cancel()
+                                sandboxScope.launch {
+                                    if (sandboxDragX.value != 0f) sandboxScope.launch { sandboxDragX.animateTo(0f, snapSpec) }
+                                    if (sandboxDragY.value != 0f) sandboxScope.launch { sandboxDragY.animateTo(0f, snapSpec) }
+                                    if (sandboxHold.value != 0f) sandboxScope.launch {
+                                        sandboxHold.animateTo(0f, MotionTokens.appleHoldBloomSpec(settings.animationSpeed))
+                                    }
+                                }
+                            }
+                        }
+                        .graphicsLayer {
+                            val holdScale = 1f + sandboxHold.value * 0.035f
+                            val dy = sandboxDragY.value
+                            val downFrac = (dy.coerceAtLeast(0f) / 22f).coerceIn(0f, 1f)
+                            transformOrigin = TransformOrigin(0.5f, 0f)
+                            scaleX = holdScale - downFrac * 0.01f
+                            scaleY = holdScale + downFrac * 0.025f
+                            translationX = sandboxDragX.value * sandboxDensity
+                            translationY = dy * sandboxDensity * 0.5f
+                        }
                         .islandGlassChrome(
                             shape = outerShape,
                             pillStyle = effectivePillStyle,
@@ -598,6 +687,7 @@ fun HomeHubScreen(
                             reduceGlass = settings.reduceGlass,
                             solidFallback = settings.solidFallback,
                             accentColor = accentColor,
+                            isHighlighted = sandboxHold.value > 0.12f,
                             backdrop = LocalAppBackdrop.current
                         )
                         .testTag("home_live_sandbox")
@@ -667,12 +757,8 @@ fun HomeHubScreen(
                             AnimatedContent(
                                 targetState = islandState.activeTab,
                                 transitionSpec = {
-                                    if (effectiveStyle == AnimationStyle.NONE) {
-                                        fadeIn(tween(0)) togetherWith fadeOut(tween(0))
-                                    } else {
-                                        MotionTokens.contentEnterTransition(effectiveStyle) togetherWith
-                                            MotionTokens.contentExitTransition(effectiveStyle)
-                                    }
+                                    MotionTokens.tabSwitchEnterTransition(effectiveStyle) togetherWith
+                                        MotionTokens.tabSwitchExitTransition(effectiveStyle)
                                 },
                                 label = "sandbox_tab"
                             ) { tab ->

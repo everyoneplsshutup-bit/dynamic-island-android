@@ -23,6 +23,7 @@ enum class AlertKind {
     ACCESSIBILITY_RECOVERED,
     OCR_COPIED,
     EARBUDS_BATTERY,
+    RINGER_MODE,
     GENERAL
 }
 
@@ -226,6 +227,15 @@ sealed interface IslandActivity {
         val elapsedMs: Long = 0L,
         val isCountdown: Boolean = false,
         val countdownSec: Int = 0
+    ) : IslandActivity
+
+    data class Volume(
+        override val id: String = "system_volume",
+        override val priority: Int = 88,
+        override val timestamp: Long = System.currentTimeMillis(),
+        val streamPercent: Int,
+        val isMuted: Boolean,
+        val outputLabel: String = "Speaker"
     ) : IslandActivity
 }
 

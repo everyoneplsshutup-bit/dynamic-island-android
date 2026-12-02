@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
-import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.VibrationEffect
@@ -21,6 +20,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,6 +28,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.platform.ComposeView
@@ -56,12 +57,18 @@ import com.example.system.PillSwipeAction
 import com.example.system.WhenIdleMode
 import com.example.ui.theme.DynamicIslandTheme
 import com.example.ui.theme.LocalAppBackdrop
+import com.example.ui.theme.MotionTokens
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.function.Consumer
 
@@ -94,6 +101,11 @@ class OverlayWindowHost(
     private var lastTouchSignature: String = ""
     private var lastDrawingSignature: String = ""
     private val pillPressedState = androidx.compose.runtime.mutableStateOf(false)
+    private val dragOffsetXState = mutableFloatStateOf(0f)
+    private val dragOffsetYState = mutableFloatStateOf(0f)
+    private val holdProgressState = mutableFloatStateOf(0f)
+    private var holdBloomJob: Job? = null
+    private var snapBackJob: Job? = null
     private var activeWindowType: Int = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
     private var latestSettings: IslandSettings = IslandSettings()
@@ -261,6 +273,9 @@ class OverlayWindowHost(
                                 crossWindowBlurSupported = blurSupported,
                                 pullDownProgressProvider = { pullDownFractionState.floatValue },
                                 isPillPressedProvider = { pillPressedState.value },
+                                dragOffsetXProvider = { dragOffsetXState.floatValue },
+                                dragOffsetYProvider = { dragOffsetYState.floatValue },
+                                holdProgressProvider = { holdProgressState.floatValue },
                                 onRequestHaptic = { performSelectionHaptic() },
                                 onOpenAppSettings = {
                                     val i = Intent(serviceContext, MainActivity::class.java).apply {
@@ -294,11 +309,28 @@ class OverlayWindowHost(
         }
         touchParams = tParams
 
+        var downRawX = 0f
+        var downRawY = 0f
+        var lastVolStepX = 0f
+        var handledHorizontalDrag = false
+        var isPullingDown = false
+        var longPressTriggered = false
+        var crossedDownDetent = false
+        var crossedUpDetent = false
+        var crossedHorizDetent = false
+        val pullThresholdPx = 36f * density
+        val upDismissThresholdPx = 22f * density
+        val horizSwipeThresholdPx = 30f * density
+        val touchSlopPx = 8f * density
+        val volStepPx = 22f * density
+
         val gestureDetector = GestureDetector(uiCtx, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean = true
 
             override fun onSingleTapUp(e: MotionEvent): Boolean {
+                holdBloomJob?.cancel()
                 pillPressedState.value = false
+                if (longPressTriggered) return true
                 if (latestState.isSelectModeActive) {
                     onSelectModePoint(e.rawX.toInt(), e.rawY.toInt())
                     return true
@@ -308,7 +340,11 @@ class OverlayWindowHost(
             }
 
             override fun onLongPress(e: MotionEvent) {
-                performSelectionHaptic()
+                if (longPressTriggered || handledHorizontalDrag || isPullingDown) return
+                longPressTriggered = true
+                holdBloomJob?.cancel()
+                pillPressedState.value = false
+                performSelectionHaptic(lightPress = false)
                 if (latestState.isSelectModeActive) {
                     onSelectModePoint(e.rawX.toInt(), e.rawY.toInt())
                 } else {
@@ -322,7 +358,7 @@ class OverlayWindowHost(
                 velocityX: Float,
                 velocityY: Float
             ): Boolean {
-                if (latestState.isSelectModeActive) return false
+                if (latestState.isSelectModeActive || longPressTriggered) return false
                 val absX = kotlin.math.abs(velocityX)
                 val absY = kotlin.math.abs(velocityY)
                 val sensitivity = latestSettings.gestureSensitivity.coerceIn(0.5f, 1.5f)
@@ -349,14 +385,6 @@ class OverlayWindowHost(
             }
         })
 
-        var downRawX = 0f
-        var downRawY = 0f
-        var lastVolStepX = 0f
-        var handledHorizontalDrag = false
-        var isPullingDown = false
-        val pullThresholdPx = 38f * density
-        val horizSwipeThresholdPx = 32f * density
-        val volStepPx = 22f * density
         val invisibleTouch = View(uiCtx).apply {
             setBackgroundColor(android.graphics.Color.TRANSPARENT)
             setOnTouchListener { _, event ->
@@ -364,22 +392,74 @@ class OverlayWindowHost(
                 if (!latestState.isSelectModeActive) {
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
+                            snapBackJob?.cancel()
+                            holdBloomJob?.cancel()
+                            dragOffsetXState.floatValue = 0f
+                            dragOffsetYState.floatValue = 0f
+                            holdProgressState.floatValue = 0f
+                            pullDownFractionState.floatValue = 0f
                             downRawX = event.rawX
                             downRawY = event.rawY
                             lastVolStepX = event.rawX
                             handledHorizontalDrag = false
                             isPullingDown = false
+                            longPressTriggered = false
+                            crossedDownDetent = false
+                            crossedUpDetent = false
+                            crossedHorizDetent = false
                             pillPressedState.value = true
                             performSelectionHaptic(lightPress = true)
                             app.soundManager.playTap()
                             app.islandController.setDwellPaused(DwellPauseReason.TOUCH, true)
+
+                            holdBloomJob = scope.launch(Dispatchers.Main.immediate) {
+                                delay(MotionTokens.HOLD_BLOOM_DELAY_MS)
+                                val totalRamp = (MotionTokens.HOLD_BLOOM_THRESHOLD_MS - MotionTokens.HOLD_BLOOM_DELAY_MS)
+                                    .coerceAtLeast(120L)
+                                val steps = (totalRamp / 8L).toInt().coerceAtLeast(12)
+                                for (i in 1..steps) {
+                                    if (!isActive || longPressTriggered || handledHorizontalDrag || isPullingDown) break
+                                    val lin = i.toFloat() / steps.toFloat()
+                                    val eased = 1f - (1f - lin) * (1f - lin) * (1f - lin)
+                                    holdProgressState.floatValue = eased
+                                    delay(8L)
+                                }
+                                if (isActive && !longPressTriggered && !handledHorizontalDrag && !isPullingDown) {
+                                    longPressTriggered = true
+                                    pillPressedState.value = false
+                                    performSelectionHaptic(lightPress = false)
+                                    handlePillLongPress(app)
+                                    val decay = Animatable(holdProgressState.floatValue)
+                                    decay.animateTo(0f, MotionTokens.appleDetentPopSpec()) {
+                                        holdProgressState.floatValue = value
+                                    }
+                                }
+                            }
                         }
                         MotionEvent.ACTION_MOVE -> {
-                            val dxFromDown = event.rawX - downRawX
-                            val dyFromDown = (event.rawY - downRawY).coerceAtLeast(0f)
+                            val dxPx = event.rawX - downRawX
+                            val dyPx = event.rawY - downRawY
+                            val dxDp = dxPx / density
+                            val dyDp = dyPx / density
+                            val moveDistPx = kotlin.math.hypot(dxPx, dyPx)
+
+                            if (moveDistPx > touchSlopPx) {
+                                holdBloomJob?.cancel()
+                                if (holdProgressState.floatValue > 0f) {
+                                    holdProgressState.floatValue = (holdProgressState.floatValue * 0.72f)
+                                        .takeIf { it > 0.02f } ?: 0f
+                                }
+                            }
+
+                            dragOffsetXState.floatValue = MotionTokens.rubberBandDrag(dxDp, maxRange = 28f)
+                            dragOffsetYState.floatValue = MotionTokens.rubberBandDrag(
+                                offset = dyDp,
+                                maxRange = if (dyDp >= 0f) 42f else 18f
+                            )
+
                             val horizontalDragVolume = latestSettings.pillSwipeLeftGesture == PillSwipeAction.VOLUME ||
                                 latestSettings.pillSwipeRightGesture == PillSwipeAction.VOLUME
-                            if (horizontalDragVolume && kotlin.math.abs(dxFromDown) > kotlin.math.abs(event.rawY - downRawY) &&
+                            if (horizontalDragVolume && kotlin.math.abs(dxPx) > kotlin.math.abs(dyPx) &&
                                 kotlin.math.abs(event.rawX - lastVolStepX) >= volStepPx
                             ) {
                                 handledHorizontalDrag = true
@@ -387,31 +467,75 @@ class OverlayWindowHost(
                                 val stepLeft = event.rawX < lastVolStepX
                                 lastVolStepX = event.rawX
                                 executePillSwipeAction(app, PillSwipeAction.VOLUME, isLeft = stepLeft)
-                            } else if (dyFromDown > 12f * density && dyFromDown >= kotlin.math.abs(dxFromDown)) {
+                            } else if (dyPx > 10f * density && dyPx >= kotlin.math.abs(dxPx)) {
                                 isPullingDown = true
                                 pillPressedState.value = false
-                                pullDownFractionState.floatValue = (dyFromDown / (96f * density)).coerceIn(0f, 1f)
+                                pullDownFractionState.floatValue = (dyPx / (88f * density)).coerceIn(0f, 1f)
+                                if (!crossedDownDetent && dyPx >= pullThresholdPx) {
+                                    crossedDownDetent = true
+                                    performSelectionHaptic(lightPress = false)
+                                }
+                            } else if (dyPx < -upDismissThresholdPx && -dyPx > kotlin.math.abs(dxPx)) {
+                                if (!crossedUpDetent) {
+                                    crossedUpDetent = true
+                                    performSelectionHaptic(lightPress = true)
+                                }
+                            } else if (kotlin.math.abs(dxPx) >= horizSwipeThresholdPx && kotlin.math.abs(dxPx) > kotlin.math.abs(dyPx)) {
+                                if (!crossedHorizDetent) {
+                                    crossedHorizDetent = true
+                                    performSelectionHaptic(lightPress = true)
+                                }
                             }
                         }
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            holdBloomJob?.cancel()
                             pillPressedState.value = false
                             app.islandController.setDwellPaused(DwellPauseReason.TOUCH, false)
-                            if (isPullingDown) {
-                                val dy = event.rawY - downRawY
-                                isPullingDown = false
-                                pullDownFractionState.floatValue = 0f
-                                if (dy >= pullThresholdPx) {
-                                    performSelectionHaptic()
-                                    app.islandController.openFromPill(latestSettings.twoStageOpen)
+                            if (event.actionMasked == MotionEvent.ACTION_UP && !longPressTriggered) {
+                                val dxPx = event.rawX - downRawX
+                                val dyPx = event.rawY - downRawY
+                                if (isPullingDown) {
+                                    if (dyPx >= pullThresholdPx) {
+                                        performSelectionHaptic(lightPress = false)
+                                        app.islandController.openFromPill(latestSettings.twoStageOpen)
+                                    }
+                                } else if (!detectorHandled && !handledHorizontalDrag) {
+                                    if (dyPx <= -upDismissThresholdPx && latestSettings.swipeUpDismissEnabled && -dyPx > kotlin.math.abs(dxPx)) {
+                                        performSelectionHaptic(lightPress = false)
+                                        executePillSwipeAction(app, latestSettings.pillSwipeUpGesture, isLeft = true)
+                                    } else if (kotlin.math.abs(dxPx) >= horizSwipeThresholdPx && kotlin.math.abs(dxPx) > kotlin.math.abs(dyPx)) {
+                                        performSelectionHaptic(lightPress = false)
+                                        val isLeft = dxPx < 0f
+                                        val action = if (isLeft) latestSettings.pillSwipeLeftGesture else latestSettings.pillSwipeRightGesture
+                                        executePillSwipeAction(app, action, isLeft = isLeft)
+                                    }
                                 }
-                            } else if (!detectorHandled && !handledHorizontalDrag) {
-                                val dx = event.rawX - downRawX
-                                val dy = event.rawY - downRawY
-                                if (kotlin.math.abs(dx) >= horizSwipeThresholdPx && kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
-                                    performSelectionHaptic()
-                                    val isLeft = dx < 0f
-                                    val action = if (isLeft) latestSettings.pillSwipeLeftGesture else latestSettings.pillSwipeRightGesture
-                                    executePillSwipeAction(app, action, isLeft = isLeft)
+                            }
+                            isPullingDown = false
+                            val startX = dragOffsetXState.floatValue
+                            val startY = dragOffsetYState.floatValue
+                            val startPull = pullDownFractionState.floatValue
+                            val startHold = holdProgressState.floatValue
+                            if (startX != 0f || startY != 0f || startPull != 0f || startHold != 0f) {
+                                snapBackJob?.cancel()
+                                snapBackJob = scope.launch(Dispatchers.Main.immediate) {
+                                    coroutineScope {
+                                        val spec = MotionTokens.appleRubberSnapBackSpec<Float>(latestSettings.animationSpeed)
+                                        if (startX != 0f) launch {
+                                            Animatable(startX).animateTo(0f, spec) { dragOffsetXState.floatValue = value }
+                                        }
+                                        if (startY != 0f) launch {
+                                            Animatable(startY).animateTo(0f, spec) { dragOffsetYState.floatValue = value }
+                                        }
+                                        if (startPull != 0f) launch {
+                                            Animatable(startPull).animateTo(0f, spec) { pullDownFractionState.floatValue = value }
+                                        }
+                                        if (startHold != 0f) launch {
+                                            Animatable(startHold).animateTo(0f, MotionTokens.appleHoldBloomSpec()) {
+                                                holdProgressState.floatValue = value
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -474,6 +598,11 @@ class OverlayWindowHost(
     }
 
     fun detach() {
+        holdBloomJob?.cancel()
+        snapBackJob?.cancel()
+        holdProgressState.floatValue = 0f
+        dragOffsetXState.floatValue = 0f
+        dragOffsetYState.floatValue = 0f
         unregisterBlurListener()
         val wm = windowManager
         if (wm != null) {
@@ -759,9 +888,7 @@ class OverlayWindowHost(
                 }
             }
             PillSwipeAction.VOLUME -> {
-                val am = serviceContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                val dir = if (isLeft) AudioManager.ADJUST_LOWER else AudioManager.ADJUST_RAISE
-                am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
+                app.audioSystemMonitor.stepMusicVolume(raise = !isLeft)
             }
             PillSwipeAction.SEARCH -> app.islandController.expand(IslandTab.SEARCH)
             PillSwipeAction.EXPAND -> app.islandController.openFromPill(latestSettings.twoStageOpen)

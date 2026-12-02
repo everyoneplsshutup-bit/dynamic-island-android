@@ -1049,4 +1049,58 @@ class DynamicIslandRobolectricTest {
         app.soundManager.playTestSound()
         assertTrue(app.soundManager.pendingCount() >= 0)
     }
+
+    @Test
+    fun `round 7 follow-up 3 verifies apple rubber band drag, hold tokens, volume hud, and ringer mode alert`() {
+        // Rubber-band physics: monotonic, bounded strictly below maxRange, symmetric sign
+        val zero = MotionTokens.rubberBandDrag(0f, maxRange = 20f)
+        val mid = MotionTokens.rubberBandDrag(18f, maxRange = 20f)
+        val large = MotionTokens.rubberBandDrag(400f, maxRange = 20f)
+        val neg = MotionTokens.rubberBandDrag(-400f, maxRange = 20f)
+        assertEquals(0f, zero, 0.0001f)
+        assertTrue(mid > 0f && mid < large)
+        assertTrue(large < 20f && large > 17f)
+        assertEquals(-large, neg, 0.0001f)
+
+        // Apple touch cushion & hold thresholds
+        assertTrue(MotionTokens.APPLE_TOUCH_CUSHION_SCALE < 1f && MotionTokens.APPLE_TOUCH_CUSHION_SCALE > 0.9f)
+        assertTrue(MotionTokens.HOLD_BLOOM_DELAY_MS < MotionTokens.HOLD_BLOOM_THRESHOLD_MS)
+        assertNotNull(MotionTokens.appleHoldBloomSpec<Float>())
+        assertNotNull(MotionTokens.appleDetentPopSpec<Float>())
+        assertNotNull(MotionTokens.appleRubberSnapBackSpec<Float>())
+
+        // Volume HUD activity updates primary activity & routes to Tools tab on expand
+        val controller = IslandController()
+        controller.showVolumeHud(percent = 68, isMuted = false, outputLabel = "Speaker")
+        val vol = controller.state.value.primaryActivity as? IslandActivity.Volume
+        assertNotNull(vol)
+        assertEquals(68, vol!!.streamPercent)
+        assertFalse(vol.isMuted)
+        assertEquals("Speaker", vol.outputLabel)
+        assertEquals(IslandMode.COMPACT, controller.state.value.mode)
+        controller.expand()
+        assertEquals(IslandTab.TOOLS, controller.state.value.activeTab)
+        controller.collapse()
+
+        // Ringer mode alert kind displays cleanly
+        controller.upsertActivity(
+            IslandActivity.Alert(
+                id = "alert_ringer_mode_test",
+                kind = com.example.island.AlertKind.RINGER_MODE,
+                title = "Silent",
+                subtitle = "Ringer muted"
+            ),
+            autoShowCompact = true,
+            autoDismissMs = 1500L
+        )
+        val alert = controller.state.value.primaryActivity as? IslandActivity.Alert
+        assertNotNull(alert)
+        assertEquals(com.example.island.AlertKind.RINGER_MODE, alert!!.kind)
+        assertEquals("Silent", alert.title)
+
+        // AudioSystemMonitor notifies volume safely in Robolectric environment
+        val app = composeRule.activity.application as DynamicIslandApp
+        app.audioSystemMonitor.notifyVolumeChanged()
+        assertTrue(app.islandController.state.value.activityQueue.any { it is IslandActivity.Volume })
+    }
 }

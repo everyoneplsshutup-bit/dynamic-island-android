@@ -17,6 +17,7 @@ import com.example.notes.ShareToIslandActivity
 import com.example.notes.VoiceMemoManager
 import com.example.search.SearchEngine
 import com.example.system.AppDatabase
+import com.example.system.AudioSystemMonitor
 import com.example.system.BatteryMonitor
 import com.example.system.IslandSoundManager
 import com.example.system.PrivacyOpsMonitor
@@ -67,6 +68,8 @@ class DynamicIslandApp : Application() {
         private set
     lateinit var privacyOpsMonitor: PrivacyOpsMonitor
         private set
+    lateinit var audioSystemMonitor: AudioSystemMonitor
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -99,9 +102,16 @@ class DynamicIslandApp : Application() {
         floatingWindowManager = FloatingWindowManager(this, settingsRepository)
         searchEngine = SearchEngine(this, database.noteDao(), floatingWindowManager)
         privacyOpsMonitor = PrivacyOpsMonitor(this, islandController)
+        audioSystemMonitor = AudioSystemMonitor(
+            context = this,
+            islandController = islandController,
+            settingsRepository = settingsRepository,
+            onRingerFeedbackSound = { soundManager.playTap() }
+        )
 
         batteryMonitor.start()
         privacyOpsMonitor.start()
+        audioSystemMonitor.start()
         publishDirectShareShortcuts()
 
         appScope.launch {

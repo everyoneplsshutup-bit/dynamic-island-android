@@ -85,7 +85,7 @@ class IslandController(
                 is IslandActivity.Timer -> IslandTab.TIMER
                 is IslandActivity.Music -> IslandTab.MUSIC
                 is IslandActivity.VoiceRecording -> IslandTab.MEMO
-                is IslandActivity.ScreenRecording -> IslandTab.TOOLS
+                is IslandActivity.ScreenRecording, is IslandActivity.Volume -> IslandTab.TOOLS
                 is IslandActivity.Alert, is IslandActivity.NotificationPreview, is IslandActivity.DownloadProgress -> IslandTab.ALERTS
                 else -> current.activeTab
             }
@@ -736,11 +736,24 @@ class IslandController(
         clearInboxWithUndo()
     }
 
+    fun showVolumeHud(percent: Int, isMuted: Boolean, outputLabel: String) {
+        val clamped = percent.coerceIn(0, 100)
+        upsertActivity(
+            IslandActivity.Volume(
+                streamPercent = clamped,
+                isMuted = isMuted || clamped == 0,
+                outputLabel = outputLabel
+            ),
+            autoShowCompact = true,
+            autoDismissMs = 1900L
+        )
+    }
+
     private fun defaultTabForPrimary(primary: IslandActivity?, fallback: IslandTab): IslandTab = when (primary) {
         is IslandActivity.Timer -> IslandTab.TIMER
         is IslandActivity.Music -> IslandTab.MUSIC
         is IslandActivity.VoiceRecording -> IslandTab.MEMO
-        is IslandActivity.ScreenRecording -> IslandTab.TOOLS
+        is IslandActivity.ScreenRecording, is IslandActivity.Volume -> IslandTab.TOOLS
         is IslandActivity.Alert, is IslandActivity.NotificationPreview, is IslandActivity.DownloadProgress -> IslandTab.ALERTS
         else -> fallback
     }
@@ -760,6 +773,8 @@ class IslandController(
             a.isCountdown == b.isCountdown && a.countdownSec == b.countdownSec && (a.elapsedMs / 1000L) == (b.elapsedMs / 1000L)
         a is IslandActivity.VoiceRecording && b is IslandActivity.VoiceRecording ->
             (a.elapsedMs / 1000L) == (b.elapsedMs / 1000L)
+        a is IslandActivity.Volume && b is IslandActivity.Volume ->
+            a.streamPercent == b.streamPercent && a.isMuted == b.isMuted && a.outputLabel == b.outputLabel
         a is IslandActivity.Alert && b is IslandActivity.Alert ->
             a.kind == b.kind && a.title == b.title && a.subtitle == b.subtitle
         else -> false

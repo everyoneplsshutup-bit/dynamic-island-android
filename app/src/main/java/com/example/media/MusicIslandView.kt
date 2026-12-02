@@ -1,9 +1,15 @@
 package com.example.media
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -37,9 +43,9 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -132,14 +138,14 @@ private fun MusicLiveEqualizer(isPlaying: Boolean, accentColor: Color, positionM
 
     Canvas(
         modifier = Modifier
-            .width(20.dp)
-            .height(16.dp)
+            .width(18.dp)
+            .height(14.dp)
     ) {
-        val barW = 2.5.dp.toPx()
+        val barW = 2.4.dp.toPx()
         val gap = (size.width - barW * 4f) / 3f
         val heights = floatArrayOf(f0, f1, f2, f3)
         val color = (if (isPlaying) accentColor else IslandColors.TextSecondary)
-            .copy(alpha = if (isPlaying) 0.90f else 0.40f)
+            .copy(alpha = if (isPlaying) 0.94f else 0.45f)
         for (i in 0 until 4) {
             val h = (size.height * heights[i]).coerceAtLeast(3.dp.toPx())
             val x = i * (barW + gap)
@@ -155,12 +161,10 @@ private fun MusicLiveEqualizer(isPlaying: Boolean, accentColor: Color, positionM
 }
 
 /**
- * Expanded Music Card (§0, §1, §4):
- * - 56 dp album art with -12° -> 0° spin-settle when track starts
- * - 16 sp semibold white title up to 2 lines, artist on its own 13 sp line
- * - Opt-in marquee ONLY inside expanded music card (1500 ms dwell, 40 dp/s, 2000 ms end pause, stops on pause/touch)
- * - Lyrics pane collapsed by default (toggled ONLY by the Lyrics icon button)
- * - Honest LRCLIB vs offline/missing lyrics copy
+ * Rebuilt Batch-3 Liquid Glass Expanded Music Card:
+ * - Translucent rimmed Hero Track Stage with backlit album disc halo & opt-in marquee
+ * - Interactive hazy WavySeekBar or frosted LRCLIB synced lyrics viewport
+ * - Glowing halo Play/Pause orb, frosted transport orbs, and Lyrics action capsule
  */
 @Composable
 fun MusicExpandedView(
@@ -169,6 +173,7 @@ fun MusicExpandedView(
     rotateAlbumArt: Boolean = true,
     expandedMarqueeEnabled: Boolean = false,
     lyricsOffsetMs: Int = 0,
+    useGlass: Boolean = true,
     onTogglePlayPause: () -> Unit,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
@@ -206,76 +211,118 @@ fun MusicExpandedView(
         label = "art_rotation"
     )
     val artScaleState = animateFloatAsState(
-        targetValue = if (state.isPlaying) 1.0f else 0.95f,
+        targetValue = if (state.isPlaying) 1.0f else 0.94f,
         animationSpec = MotionTokens.spatialDefault(),
         label = "art_scale"
     )
     val playBtnScaleState = animateFloatAsState(
-        targetValue = if (state.isPlaying) 1.04f else 1.0f,
+        targetValue = if (state.isPlaying) 1.05f else 1.0f,
         animationSpec = MotionTokens.spatialFast(),
         label = "play_btn_scale"
+    )
+
+    val heroShape = RoundedCornerShape(18.dp)
+    val heroFill = if (!useGlass) {
+        Brush.verticalGradient(colors = listOf(Color(0xFF20222A), Color(0xFF161820)))
+    } else {
+        Brush.linearGradient(
+            colors = listOf(
+                effectiveAccent.copy(alpha = if (state.isPlaying) 0.22f else 0.12f),
+                Color(0x16FFFFFF),
+                Color(0x200E111B)
+            )
+        )
+    }
+    val heroBorder = Brush.linearGradient(
+        colors = listOf(
+            Color.White.copy(alpha = 0.36f),
+            effectiveAccent.copy(alpha = if (state.hasActiveSession) 0.56f else 0.22f),
+            Color.White.copy(alpha = 0.10f)
+        )
     )
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .drawBehind {
-                if (state.hasActiveSession) {
+                if (useGlass && state.hasActiveSession) {
                     drawCircle(
                         brush = Brush.radialGradient(
                             colors = listOf(
-                                effectiveAccent.copy(alpha = if (state.isPlaying) 0.20f else 0.08f),
+                                effectiveAccent.copy(alpha = if (state.isPlaying) 0.24f else 0.10f),
                                 Color.Transparent
                             ),
-                            center = Offset(44.dp.toPx(), 34.dp.toPx()),
-                            radius = 120.dp.toPx()
+                            center = Offset(size.width * 0.22f, size.height * 0.28f),
+                            radius = size.width * 0.52f
                         ),
-                        center = Offset(44.dp.toPx(), 34.dp.toPx()),
-                        radius = 120.dp.toPx()
+                        center = Offset(size.width * 0.22f, size.height * 0.28f),
+                        radius = size.width * 0.52f
                     )
                 }
             }
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        // Hero Track Stage Card
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onOpenPlayer),
+                .clip(heroShape)
+                .background(heroFill)
+                .border(0.9.dp, heroBorder, heroShape)
+                .clickable(onClick = onOpenPlayer)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             val artShape = if (rotateAlbumArt && state.isPlaying) CircleShape else RoundedCornerShape(14.dp)
             Box(
                 modifier = Modifier
                     .size(56.dp)
-                    .graphicsLayer {
-                        scaleX = artScaleState.value
-                        scaleY = artScaleState.value
-                        rotationZ = artRotationState.value % 360f
-                    }
-                    .clip(artShape)
-                    .background(Color.White.copy(alpha = 0.10f))
-                    .border(1.dp, effectiveAccent.copy(alpha = 0.72f), artShape),
+                    .drawBehind {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    effectiveAccent.copy(alpha = if (state.isPlaying) 0.48f else 0.20f),
+                                    Color.Transparent
+                                )
+                            ),
+                            radius = size.minDimension * 0.72f
+                        )
+                    },
                 contentAlignment = Alignment.Center
             ) {
-                if (state.albumArt != null) {
-                    Image(
-                        bitmap = state.albumArt.asImageBitmap(),
-                        contentDescription = "Album art",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.size(56.dp)
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Filled.MusicNote,
-                        contentDescription = "Music",
-                        tint = effectiveAccent,
-                        modifier = Modifier.size(26.dp)
-                    )
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .graphicsLayer {
+                            scaleX = artScaleState.value
+                            scaleY = artScaleState.value
+                            rotationZ = artRotationState.value % 360f
+                        }
+                        .clip(artShape)
+                        .background(Color.White.copy(alpha = 0.12f))
+                        .border(1.1.dp, effectiveAccent.copy(alpha = 0.78f), artShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (state.albumArt != null) {
+                        Image(
+                            bitmap = state.albumArt.asImageBitmap(),
+                            contentDescription = "Album art",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.size(52.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.MusicNote,
+                            contentDescription = "Music",
+                            tint = effectiveAccent,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
             }
 
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(10.dp))
 
             Column(
                 modifier = Modifier
@@ -288,7 +335,7 @@ fun MusicExpandedView(
                             }
                         }
                     },
-                verticalArrangement = Arrangement.spacedBy(3.dp)
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 ExpandedTitleText(
                     title = if (state.hasActiveSession) state.title else "No Active Music Session",
@@ -303,48 +350,49 @@ fun MusicExpandedView(
                         else -> "Tap to open PixelMusic"
                     },
                     style = MaterialTheme.typography.bodyMedium,
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     color = Color.White.copy(alpha = 0.76f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    lineHeight = 17.sp
+                    lineHeight = 16.sp
                 )
             }
 
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(6.dp))
             MusicLiveEqualizer(isPlaying = state.isPlaying, accentColor = effectiveAccent, positionMs = state.positionMs)
 
-            IconButton(
-                onClick = { showLyricsPane = !showLyricsPane },
-                modifier = Modifier
-                    .size(44.dp)
-                    .testTag("music_lyrics_toggle")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Lyrics,
-                    contentDescription = "Toggle lyrics",
-                    tint = if (showLyricsPane) effectiveAccent else Color.White.copy(alpha = 0.74f),
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-
             if (state.supportsLike) {
-                IconButton(
-                    onClick = onToggleLike,
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(44.dp)
+                        .minimumInteractiveComponentSize()
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (state.isLiked) IslandColors.CrimsonBright.copy(alpha = 0.24f)
+                            else Color.White.copy(alpha = 0.12f)
+                        )
+                        .border(
+                            0.8.dp,
+                            if (state.isLiked) IslandColors.CrimsonBright.copy(alpha = 0.75f)
+                            else Color.White.copy(alpha = 0.24f),
+                            CircleShape
+                        )
+                        .clickable(onClick = onToggleLike)
                         .testTag("music_like_button")
                 ) {
                     Icon(
                         imageVector = if (state.isLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
                         contentDescription = "Like track",
-                        tint = if (state.isLiked) IslandColors.CrimsonBright else Color.White.copy(alpha = 0.74f),
-                        modifier = Modifier.size(20.dp)
+                        tint = if (state.isLiked) IslandColors.CrimsonBright else Color.White.copy(alpha = 0.84f),
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }
         }
 
+        // Interactive Seekbar or Frosted Synced Lyrics Viewport
         if (showLyricsPane) {
             if (state.lyrics.isNotEmpty()) {
                 SyncedLyricsPanel(
@@ -356,21 +404,23 @@ fun MusicExpandedView(
                 )
             } else {
                 val (statusMessage, showLearnMore) = when (state.lyricsStatus) {
-                    LyricsLookupStatus.LOADING -> "Checking lyrics..." to false
+                    LyricsLookupStatus.LOADING -> "Checking synced lyrics..." to false
                     LyricsLookupStatus.NEEDS_INTERNET_STREAMED ->
-                        "Lyrics need internet — PixelMusic downloads them from LRCLIB" to true
+                        "Lyrics need internet — PixelMusic fetches from LRCLIB" to true
                     LyricsLookupStatus.RATE_LIMITED ->
                         "LRCLIB busy — try again in a moment" to false
-                    else -> "No lyrics for this track" to false
+                    else -> "No synced lyrics for this track" to false
                 }
+                val lyricsBoxShape = RoundedCornerShape(14.dp)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color.White.copy(alpha = 0.08f))
+                        .clip(lyricsBoxShape)
+                        .background(Color.White.copy(alpha = 0.09f))
+                        .border(0.75.dp, Color.White.copy(alpha = 0.18f), lyricsBoxShape)
                         .clickable { showLyricsPane = false }
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -379,13 +429,13 @@ fun MusicExpandedView(
                         Icon(
                             Icons.Filled.Lyrics,
                             contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.68f),
-                            modifier = Modifier.size(16.dp)
+                            tint = effectiveAccent,
+                            modifier = Modifier.size(15.dp)
                         )
                         Text(
                             text = statusMessage,
-                            color = Color.White.copy(alpha = 0.86f),
-                            fontSize = 12.sp,
+                            color = Color.White.copy(alpha = 0.88f),
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
@@ -393,26 +443,27 @@ fun MusicExpandedView(
                         )
                         if (showLearnMore) {
                             Text(
-                                text = "Learn more",
+                                text = "Settings",
                                 color = effectiveAccent,
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(CircleShape)
+                                    .background(effectiveAccent.copy(alpha = 0.18f))
                                     .clickable {
                                         showLearnMoreDialog = !showLearnMoreDialog
                                         onOpenLyricsSettings()
                                     }
-                                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
                     }
                     if (showLearnMoreDialog) {
                         Text(
-                            text = "Only title, artist, album & length are sent to lrclib.net when \"Lyrics from internet\" is enabled in Settings.",
+                            text = "Only title, artist, album & length are sent to lrclib.net when \"Lyrics from internet\" is enabled.",
                             color = Color.White.copy(alpha = 0.72f),
                             fontSize = 11.sp,
-                            lineHeight = 15.sp
+                            lineHeight = 14.sp
                         )
                     }
                 }
@@ -427,44 +478,62 @@ fun MusicExpandedView(
             )
         }
 
+        // Batch-3 Transport Orb Deck + Frosted Lyrics Action Capsule
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (state.supportsShuffle) {
-                IconButton(
-                    onClick = onToggleShuffle,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .testTag("music_shuffle_button")
+                MusicGlassOrb(
+                    active = state.isShuffled,
+                    accentColor = effectiveAccent,
+                    useGlass = useGlass,
+                    sizeDp = 34f,
+                    testTag = "music_shuffle_button",
+                    onClick = onToggleShuffle
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Shuffle,
                         contentDescription = "Toggle shuffle",
-                        tint = if (state.isShuffled) effectiveAccent else Color.White.copy(alpha = 0.72f),
-                        modifier = Modifier.size(20.dp)
+                        tint = if (state.isShuffled) Color.White else Color.White.copy(alpha = 0.76f),
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }
 
-            IconButton(
-                onClick = onPrevious,
-                modifier = Modifier
-                    .size(46.dp)
-                    .testTag("music_prev_button")
+            MusicGlassOrb(
+                active = false,
+                accentColor = effectiveAccent,
+                useGlass = useGlass,
+                sizeDp = 38f,
+                testTag = "music_prev_button",
+                onClick = onPrevious
             ) {
                 Icon(
                     imageVector = Icons.Filled.SkipPrevious,
                     contentDescription = "Previous track",
                     tint = Color.White,
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier.size(21.dp)
                 )
             }
 
+            // Backlit Glowing Halo Play/Pause Orb
             Box(
                 modifier = Modifier
+                    .minimumInteractiveComponentSize()
                     .size(48.dp)
+                    .drawBehind {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    effectiveAccent.copy(alpha = if (state.isPlaying) 0.54f else 0.28f),
+                                    Color.Transparent
+                                )
+                            ),
+                            radius = size.minDimension * 0.74f
+                        )
+                    }
                     .graphicsLayer {
                         scaleX = playBtnScaleState.value
                         scaleY = playBtnScaleState.value
@@ -472,52 +541,149 @@ fun MusicExpandedView(
                     .clip(CircleShape)
                     .background(
                         Brush.radialGradient(
-                            colors = listOf(effectiveAccent, effectiveAccent.copy(alpha = 0.76f))
+                            colors = listOf(effectiveAccent, effectiveAccent.copy(alpha = 0.74f))
                         )
                     )
-                    .border(1.dp, Color.White.copy(alpha = 0.45f), CircleShape)
+                    .border(
+                        1.2.dp,
+                        Brush.linearGradient(
+                            colors = listOf(Color.White.copy(alpha = 0.72f), effectiveAccent.copy(alpha = 0.90f))
+                        ),
+                        CircleShape
+                    )
                     .clickable(onClick = onTogglePlayPause)
                     .testTag("music_play_pause_button"),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                    contentDescription = if (state.isPlaying) "Pause" else "Play",
-                    tint = Color.White,
-                    modifier = Modifier.size(26.dp)
-                )
+                AnimatedContent(
+                    targetState = state.isPlaying,
+                    transitionSpec = {
+                        (fadeIn(tween(140)) + scaleIn(initialScale = 0.72f, animationSpec = MotionTokens.appleDetentPopSpec()))
+                            .togetherWith(fadeOut(tween(90)) + scaleOut(targetScale = 0.72f))
+                    },
+                    label = "play_pause_morph"
+                ) { playing ->
+                    Icon(
+                        imageVector = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        contentDescription = if (playing) "Pause" else "Play",
+                        tint = Color.White,
+                        modifier = Modifier.size(25.dp)
+                    )
+                }
             }
 
-            IconButton(
-                onClick = onNext,
-                modifier = Modifier
-                    .size(46.dp)
-                    .testTag("music_next_button")
+            MusicGlassOrb(
+                active = false,
+                accentColor = effectiveAccent,
+                useGlass = useGlass,
+                sizeDp = 38f,
+                testTag = "music_next_button",
+                onClick = onNext
             ) {
                 Icon(
                     imageVector = Icons.Filled.SkipNext,
                     contentDescription = "Next track",
                     tint = Color.White,
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier.size(21.dp)
                 )
             }
 
             if (state.supportsRepeat) {
-                IconButton(
-                    onClick = onCycleRepeat,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .testTag("music_repeat_button")
+                MusicGlassOrb(
+                    active = state.repeatModeLabel != "Off",
+                    accentColor = effectiveAccent,
+                    useGlass = useGlass,
+                    sizeDp = 34f,
+                    testTag = "music_repeat_button",
+                    onClick = onCycleRepeat
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Repeat,
                         contentDescription = "Cycle repeat (${state.repeatModeLabel})",
-                        tint = if (state.repeatModeLabel != "Off") effectiveAccent else Color.White.copy(alpha = 0.72f),
-                        modifier = Modifier.size(20.dp)
+                        tint = if (state.repeatModeLabel != "Off") Color.White else Color.White.copy(alpha = 0.76f),
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }
+
+            // Frosted Lyrics Action Capsule matching Batch-3 new-07 mockup
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .height(34.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (showLyricsPane) effectiveAccent.copy(alpha = 0.28f)
+                        else if (!useGlass) Color(0xFF232630)
+                        else Color(0x20FFFFFF)
+                    )
+                    .border(
+                        0.85.dp,
+                        if (showLyricsPane) effectiveAccent.copy(alpha = 0.75f)
+                        else Color.White.copy(alpha = 0.24f),
+                        CircleShape
+                    )
+                    .clickable { showLyricsPane = !showLyricsPane }
+                    .padding(horizontal = 10.dp)
+                    .testTag("music_lyrics_toggle")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Lyrics,
+                    contentDescription = "Toggle lyrics",
+                    tint = if (showLyricsPane) effectiveAccent else Color.White.copy(alpha = 0.88f),
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = "Lyrics",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun MusicGlassOrb(
+    active: Boolean,
+    accentColor: Color,
+    useGlass: Boolean,
+    sizeDp: Float,
+    testTag: String,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .size(sizeDp.dp)
+            .clip(CircleShape)
+            .background(
+                when {
+                    active -> accentColor.copy(alpha = 0.30f)
+                    !useGlass -> Color(0xFF22252F)
+                    else -> Color(0x20FFFFFF)
+                }
+            )
+            .border(
+                width = 0.85.dp,
+                brush = Brush.linearGradient(
+                    colors = if (active) {
+                        listOf(Color.White.copy(alpha = 0.56f), accentColor.copy(alpha = 0.84f))
+                    } else {
+                        listOf(Color.White.copy(alpha = 0.32f), Color.White.copy(alpha = 0.10f))
+                    }
+                ),
+                shape = CircleShape
+            )
+            .clickable(onClick = onClick)
+            .testTag(testTag)
+    ) {
+        content()
     }
 }
 
@@ -530,12 +696,12 @@ private fun ExpandedTitleText(
         Text(
             text = title,
             style = MaterialTheme.typography.titleMedium,
-            fontSize = 16.sp,
+            fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             color = Color.White,
-            maxLines = 2,
+            maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            lineHeight = 20.sp
+            lineHeight = 19.sp
         )
         return
     }
@@ -565,7 +731,7 @@ private fun ExpandedTitleText(
         Text(
             text = title,
             style = MaterialTheme.typography.titleMedium,
-            fontSize = 16.sp,
+            fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             color = Color.White,
             maxLines = 1,
@@ -597,9 +763,10 @@ private fun SyncedLyricsPanel(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(68.dp)
+            .height(58.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(Color.White.copy(alpha = 0.08f))
+            .border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -622,7 +789,7 @@ private fun SyncedLyricsPanel(
     ) {
         LazyColumn(
             state = listState,
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             itemsIndexed(lyrics) { index, line ->
                 val isCurrent = index == activeIndex
@@ -658,19 +825,19 @@ fun KnobSeekBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(24.dp),
+            .height(22.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
             text = TimerEngine.formatDuration(positionMs),
-            style = TextStyle(fontSize = 11.sp, color = Color.White.copy(alpha = 0.74f), fontFeatureSettings = "tnum")
+            style = TextStyle(fontSize = 11.sp, color = Color.White.copy(alpha = 0.78f), fontFeatureSettings = "tnum")
         )
         WavyProgressBar(
             progress = liveFraction,
             isActiveWave = isPlaying,
             accentColor = accentColor,
-            height = 18.dp,
+            height = 16.dp,
             interactive = true,
             onSeekFraction = { frac -> onSeekTo((frac * safeDuration).toLong()) },
             modifier = Modifier
@@ -679,7 +846,7 @@ fun KnobSeekBar(
         )
         Text(
             text = TimerEngine.formatDuration(durationMs),
-            style = TextStyle(fontSize = 11.sp, color = Color.White.copy(alpha = 0.74f), fontFeatureSettings = "tnum")
+            style = TextStyle(fontSize = 11.sp, color = Color.White.copy(alpha = 0.78f), fontFeatureSettings = "tnum")
         )
     }
 }

@@ -1,10 +1,13 @@
 package com.example.system
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -21,7 +24,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,17 +33,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bedtime
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -54,7 +50,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -68,7 +66,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.IslandColors
 import com.example.ui.theme.MotionTokens
-import com.example.ui.theme.WavyProgressBar
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -77,14 +74,16 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Roomy Timer, Stopwatch & Sleep Dial card for the Dynamic Island pill.
- * Features clear Timer / Stopwatch / Sleep tabs, 32sp+ tabular digits,
- * full Start pill, and 44dp+ touch targets.
+ * Rebuilt Batch-3 Liquid Glass Timer / Stopwatch / Sleep Dial Panel (new-14-timer mockup):
+ * - Frosted segmented mode bar with luminous active pill
+ * - Glowing neon Canvas countdown & stopwatch gauge rings with ambient radial halos
+ * - Recessed frosted tumbler wheels & orbital Sleep Dial + backlit action capsules/orbs
  */
 @Composable
 fun TimerStopwatchPanel(
     state: TimerUiState,
     accentColor: Color,
+    useGlass: Boolean = true,
     onPickerChanged: (Int, Int, Int) -> Unit,
     onStartTimer: () -> Unit,
     onPauseTimer: () -> Unit,
@@ -99,33 +98,72 @@ fun TimerStopwatchPanel(
     onStartSleepTimer: (Long) -> Unit = {}
 ) {
     var modeIndex by remember { mutableIntStateOf(0) } // 0 = Timer, 1 = Stopwatch, 2 = Sleep
-    val crimsonAccent = accentColor
+    val stageShape = RoundedCornerShape(18.dp)
+    val stageFill = if (!useGlass) {
+        Brush.verticalGradient(colors = listOf(Color(0xFF1F222A), Color(0xFF15171F)))
+    } else {
+        Brush.linearGradient(
+            colors = listOf(
+                accentColor.copy(alpha = 0.14f),
+                Color(0x16FFFFFF),
+                Color(0x1C0E111B)
+            )
+        )
+    }
+    val stageBorder = Brush.linearGradient(
+        colors = listOf(
+            Color.White.copy(alpha = 0.34f),
+            accentColor.copy(alpha = 0.42f),
+            Color.White.copy(alpha = 0.10f)
+        )
+    )
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        // Frosted Segmented Mode Selector
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(34.dp)
                 .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.08f))
-                .border(0.75.dp, Color.White.copy(alpha = 0.14f), CircleShape)
+                .background(if (!useGlass) Color(0xFF1E212B) else Color(0x18FFFFFF))
+                .border(
+                    0.85.dp,
+                    Brush.linearGradient(
+                        colors = listOf(Color.White.copy(alpha = 0.30f), accentColor.copy(alpha = 0.34f))
+                    ),
+                    CircleShape
+                )
                 .padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             listOf("Timer", "Stopwatch", "Sleep").forEachIndexed { idx, label ->
                 val selected = modeIndex == idx
+                val segColor = if (idx == 2) IslandColors.AccentPurple else accentColor
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .height(28.dp)
                         .clip(CircleShape)
-                        .background(if (selected) crimsonAccent.copy(alpha = 0.34f) else Color.Transparent)
+                        .background(
+                            if (selected) {
+                                Brush.radialGradient(
+                                    colors = listOf(segColor.copy(alpha = 0.46f), segColor.copy(alpha = 0.22f))
+                                )
+                            } else {
+                                Brush.verticalGradient(colors = listOf(Color.Transparent, Color.Transparent))
+                            }
+                        )
+                        .border(
+                            width = if (selected) 0.75.dp else 0.dp,
+                            color = if (selected) segColor.copy(alpha = 0.72f) else Color.Transparent,
+                            shape = CircleShape
+                        )
                         .clickable { onHaptic(); onTimerSetSound(); modeIndex = idx }
                         .testTag("timer_mode_${label.lowercase()}"),
                     contentAlignment = Alignment.Center
@@ -134,62 +172,84 @@ fun TimerStopwatchPanel(
                         text = label,
                         fontSize = 12.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (selected) Color.White else Color.White.copy(alpha = 0.72f),
+                        color = if (selected) Color.White else Color.White.copy(alpha = 0.74f),
                         maxLines = 1
                     )
                 }
             }
         }
 
-        when (modeIndex) {
-            0 -> {
-                if (state.isActive) {
-                    ActiveTimerRingView(
-                        state = state,
-                        accentColor = crimsonAccent,
-                        onPause = { onHaptic(); onTimerSetSound(); onPauseTimer() },
-                        onResume = { onHaptic(); onTimerSetSound(); onResumeTimer() },
-                        onCancel = { onHaptic(); onCancelTimer() }
-                    )
-                } else {
-                    WheelTimerPickerView(
-                        state = state,
-                        accentColor = crimsonAccent,
-                        onPickerChanged = { h, m, s ->
-                            onHaptic()
-                            onPickerChanged(h, m, s)
-                        },
-                        onStart = {
-                            onHaptic()
-                            onTimerSetSound()
-                            onStartTimer()
+        // Frosted Hero Mode Stage
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(stageShape)
+                .background(stageFill)
+                .border(0.85.dp, stageBorder, stageShape)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            AnimatedContent(
+                targetState = modeIndex,
+                transitionSpec = {
+                    (fadeIn(tween(180)) + scaleIn(initialScale = 0.94f, animationSpec = MotionTokens.appleHoldBloomSpec()))
+                        .togetherWith(fadeOut(tween(100)) + scaleOut(targetScale = 1.02f))
+                },
+                label = "timer_mode_transition"
+            ) { currentMode ->
+                when (currentMode) {
+                    0 -> {
+                        if (state.isActive) {
+                            ActiveTimerRingView(
+                                state = state,
+                                accentColor = accentColor,
+                                useGlass = useGlass,
+                                onPause = { onHaptic(); onTimerSetSound(); onPauseTimer() },
+                                onResume = { onHaptic(); onTimerSetSound(); onResumeTimer() },
+                                onCancel = { onHaptic(); onCancelTimer() }
+                            )
+                        } else {
+                            WheelTimerPickerView(
+                                state = state,
+                                accentColor = accentColor,
+                                onPickerChanged = { h, m, s ->
+                                    onHaptic()
+                                    onPickerChanged(h, m, s)
+                                },
+                                onStart = {
+                                    onHaptic()
+                                    onTimerSetSound()
+                                    onStartTimer()
+                                }
+                            )
                         }
-                    )
-                }
-            }
-
-            1 -> {
-                StopwatchView(
-                    state = state,
-                    accentColor = crimsonAccent,
-                    onStart = { onHaptic(); onTimerSetSound(); onStartStopwatch() },
-                    onPause = { onHaptic(); onTimerSetSound(); onPauseStopwatch() },
-                    onReset = { onHaptic(); onResetStopwatch() },
-                    onLap = { onHaptic(); onTimerSetSound(); onLapStopwatch() }
-                )
-            }
-
-            else -> {
-                SleepDialView(
-                    accentColor = accentColor,
-                    onHaptic = onHaptic,
-                    onStartSleepTimer = { durationMs ->
-                        onHaptic()
-                        onTimerSetSound()
-                        onStartSleepTimer(durationMs)
-                        modeIndex = 0
                     }
-                )
+
+                    1 -> {
+                        StopwatchView(
+                            state = state,
+                            accentColor = accentColor,
+                            useGlass = useGlass,
+                            onStart = { onHaptic(); onTimerSetSound(); onStartStopwatch() },
+                            onPause = { onHaptic(); onTimerSetSound(); onPauseStopwatch() },
+                            onReset = { onHaptic(); onResetStopwatch() },
+                            onLap = { onHaptic(); onTimerSetSound(); onLapStopwatch() }
+                        )
+                    }
+
+                    else -> {
+                        SleepDialView(
+                            accentColor = accentColor,
+                            onHaptic = onHaptic,
+                            onStartSleepTimer = { durationMs ->
+                                onHaptic()
+                                onTimerSetSound()
+                                onStartSleepTimer(durationMs)
+                                modeIndex = 0
+                            }
+                        )
+                    }
+                }
             }
         }
     }
@@ -224,6 +284,14 @@ private fun SleepDialView(
         Box(
             modifier = Modifier
                 .size(84.dp)
+                .drawBehind {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(IslandColors.AccentPurple.copy(alpha = 0.28f), Color.Transparent)
+                        ),
+                        radius = size.minDimension * 0.65f
+                    )
+                }
                 .pointerInput(Unit) {
                     detectDragGestures(
                         onDragStart = { start ->
@@ -267,7 +335,7 @@ private fun SleepDialView(
                 val cy = size.height / 2f
 
                 drawCircle(
-                    color = Color.White.copy(alpha = 0.12f),
+                    color = Color.White.copy(alpha = 0.14f),
                     radius = r,
                     style = Stroke(width = strokeW)
                 )
@@ -284,7 +352,7 @@ private fun SleepDialView(
                     sweepAngle = sweepDeg,
                     useCenter = false,
                     topLeft = Offset(cx - r, cy - r),
-                    size = androidx.compose.ui.geometry.Size(r * 2f, r * 2f),
+                    size = Size(r * 2f, r * 2f),
                     style = Stroke(width = strokeW, cap = StrokeCap.Round)
                 )
 
@@ -293,8 +361,10 @@ private fun SleepDialView(
                 val bedPos = Offset(cx + cos(bedRad).toFloat() * r, cy + sin(bedRad).toFloat() * r)
                 val wakePos = Offset(cx + cos(wakeRad).toFloat() * r, cy + sin(wakeRad).toFloat() * r)
 
-                drawCircle(color = IslandColors.AccentPurple, radius = 5.dp.toPx(), center = bedPos)
-                drawCircle(color = accentColor, radius = 5.dp.toPx(), center = wakePos)
+                drawCircle(color = Color.White, radius = 6.dp.toPx(), center = bedPos)
+                drawCircle(color = IslandColors.AccentPurple, radius = 4.2.dp.toPx(), center = bedPos)
+                drawCircle(color = Color.White, radius = 6.dp.toPx(), center = wakePos)
+                drawCircle(color = accentColor, radius = 4.2.dp.toPx(), center = wakePos)
             }
 
             Text(
@@ -311,7 +381,7 @@ private fun SleepDialView(
 
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -330,25 +400,20 @@ private fun SleepDialView(
                 )
             }
             Text(
-                text = "Drag dial · ${sleepHours}h ${sleepRemMin}m sleep",
+                text = "Drag handles · ${sleepHours}h ${sleepRemMin}m sleep",
                 color = Color.White.copy(alpha = 0.72f),
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 maxLines = 1
             )
         }
 
-        Button(
-            onClick = { onStartSleepTimer(durationMs) },
+        TimerGlassActionCapsule(
+            text = "Start",
+            accentColor = IslandColors.AccentPurple,
             enabled = sleepMinutes > 0,
-            colors = ButtonDefaults.buttonColors(containerColor = IslandColors.AccentPurple, contentColor = Color.White),
-            shape = CircleShape,
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
-            modifier = Modifier
-                .height(44.dp)
-                .testTag("sleep_start_button")
-        ) {
-            Text("Start", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-        }
+            testTag = "sleep_start_button",
+            onClick = { onStartSleepTimer(durationMs) }
+        )
     }
 }
 
@@ -366,6 +431,7 @@ private fun formatClockMinutes(minutesFromMidnight: Int): String {
 private fun ActiveTimerRingView(
     state: TimerUiState,
     accentColor: Color,
+    useGlass: Boolean,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onCancel: () -> Unit
@@ -380,7 +446,11 @@ private fun ActiveTimerRingView(
         label = "urgent_scale"
     )
     val formattedText = TimerEngine.formatDuration(state.remainingMs)
-    val ringColor = if (isUrgent) IslandColors.AccentRed else accentColor
+    val ringColor by animateColorAsState(
+        targetValue = if (isUrgent) IslandColors.AccentRed else accentColor,
+        animationSpec = tween(durationMillis = 220),
+        label = "timer_ring_color"
+    )
 
     Row(
         modifier = Modifier
@@ -396,15 +466,23 @@ private fun ActiveTimerRingView(
         ) {
             Box(
                 modifier = Modifier
-                    .size(56.dp)
+                    .size(64.dp)
+                    .drawBehind {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(ringColor.copy(alpha = 0.34f), Color.Transparent)
+                            ),
+                            radius = size.minDimension * 0.68f
+                        )
+                    }
                     .graphicsLayer {
                         scaleX = urgentPulseState.value
                         scaleY = urgentPulseState.value
                     },
                 contentAlignment = Alignment.Center
             ) {
-                Canvas(modifier = Modifier.size(52.dp)) {
-                    val strokeW = 4.5.dp.toPx()
+                Canvas(modifier = Modifier.size(58.dp)) {
+                    val strokeW = 5.dp.toPx()
                     val stroke = Stroke(width = strokeW, cap = StrokeCap.Round)
                     drawArc(
                         color = Color.White.copy(alpha = 0.14f),
@@ -414,7 +492,9 @@ private fun ActiveTimerRingView(
                         style = stroke
                     )
                     drawArc(
-                        color = ringColor,
+                        brush = Brush.sweepGradient(
+                            colors = listOf(ringColor, Color.White.copy(alpha = 0.90f), ringColor)
+                        ),
                         startAngle = -90f,
                         sweepAngle = 360f * progress,
                         useCenter = false,
@@ -423,9 +503,9 @@ private fun ActiveTimerRingView(
                 }
                 Text(
                     text = "${(progress * 100).roundToInt()}%",
-                    color = Color.White.copy(alpha = 0.78f),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
+                    color = Color.White.copy(alpha = 0.86f),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
                 )
             }
 
@@ -442,7 +522,7 @@ private fun ActiveTimerRingView(
                         text = textVal,
                         style = TextStyle(
                             color = if (isUrgent) IslandColors.AccentRed else Color.White,
-                            fontSize = 34.sp,
+                            fontSize = 32.sp,
                             fontWeight = FontWeight.Bold,
                             fontFeatureSettings = "tnum"
                         ),
@@ -455,13 +535,13 @@ private fun ActiveTimerRingView(
                         text = "${state.mirroredClockLabel} ${TimerEngine.formatDuration(state.mirroredRemainingMs)}",
                         color = ringColor,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1
                     )
                 } else {
                     Text(
                         text = if (state.isRunning) state.label.ifBlank { "Counting down" } else "Paused",
-                        color = Color.White.copy(alpha = 0.70f),
+                        color = Color.White.copy(alpha = 0.72f),
                         fontSize = 12.sp,
                         maxLines = 1
                     )
@@ -470,20 +550,28 @@ private fun ActiveTimerRingView(
         }
 
         Row(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .size(46.dp)
+                    .drawBehind {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(ringColor.copy(alpha = 0.45f), Color.Transparent)
+                            ),
+                            radius = size.minDimension * 0.72f
+                        )
+                    }
                     .clip(CircleShape)
                     .background(
                         Brush.radialGradient(
                             colors = listOf(ringColor, ringColor.copy(alpha = 0.74f))
                         )
                     )
-                    .border(1.2.dp, Color.White.copy(alpha = 0.50f), CircleShape)
+                    .border(1.1.dp, Color.White.copy(alpha = 0.54f), CircleShape)
                     .clickable(onClick = if (state.isRunning) onPause else onResume)
                     .testTag("timer_pause_resume_button"),
                 contentAlignment = Alignment.Center
@@ -492,7 +580,7 @@ private fun ActiveTimerRingView(
                     imageVector = if (state.isRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                     contentDescription = if (state.isRunning) "Pause timer" else "Resume timer",
                     tint = Color.White,
-                    modifier = Modifier.size(24.dp)
+                    modifier = Modifier.size(23.dp)
                 )
             }
 
@@ -501,8 +589,14 @@ private fun ActiveTimerRingView(
                     .minimumInteractiveComponentSize()
                     .size(44.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.12f))
-                    .border(1.dp, Color.White.copy(alpha = 0.26f), CircleShape)
+                    .background(if (!useGlass) Color(0xFF232630) else Color(0x20FFFFFF))
+                    .border(
+                        0.9.dp,
+                        Brush.linearGradient(
+                            colors = listOf(Color.White.copy(alpha = 0.34f), Color.White.copy(alpha = 0.12f))
+                        ),
+                        CircleShape
+                    )
                     .clickable(onClick = onCancel)
                     .testTag("timer_cancel_button"),
                 contentAlignment = Alignment.Center
@@ -525,14 +619,20 @@ private fun WheelTimerPickerView(
             .fillMaxWidth()
             .height(92.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(
             modifier = Modifier
                 .weight(1f)
                 .clip(RoundedCornerShape(16.dp))
-                .background(Color.White.copy(alpha = 0.07f))
-                .border(0.75.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
+                .background(Color(0x16000000))
+                .border(
+                    0.8.dp,
+                    Brush.linearGradient(
+                        colors = listOf(Color.White.copy(alpha = 0.24f), accentColor.copy(alpha = 0.30f))
+                    ),
+                    RoundedCornerShape(16.dp)
+                )
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
@@ -563,21 +663,13 @@ private fun WheelTimerPickerView(
             )
         }
 
-        Button(
-            onClick = onStart,
+        TimerGlassActionCapsule(
+            text = "Start",
+            accentColor = accentColor,
             enabled = (state.selectedHours + state.selectedMinutes + state.selectedSeconds) > 0,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = accentColor,
-                contentColor = Color.White
-            ),
-            shape = CircleShape,
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
-            modifier = Modifier
-                .height(46.dp)
-                .testTag("timer_start_button")
-        ) {
-            Text("Start", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-        }
+            testTag = "timer_start_button",
+            onClick = onStart
+        )
     }
 }
 
@@ -622,7 +714,8 @@ private fun NumberWheelColumn(
                     .fillMaxWidth()
                     .height(itemHeight)
                     .clip(RoundedCornerShape(8.dp))
-                    .background(Color.White.copy(alpha = 0.10f))
+                    .background(accentColor.copy(alpha = 0.16f))
+                    .border(0.6.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
             )
 
             LazyColumn(
@@ -646,7 +739,7 @@ private fun NumberWheelColumn(
                             text = String.format("%02d", num),
                             fontSize = if (isCenter) 20.sp else 12.sp,
                             fontWeight = if (isCenter) FontWeight.Bold else FontWeight.Normal,
-                            color = if (isCenter) accentColor else Color.White.copy(alpha = 0.50f)
+                            color = if (isCenter) Color.White else Color.White.copy(alpha = 0.46f)
                         )
                     }
                 }
@@ -661,11 +754,13 @@ private fun NumberWheelColumn(
 private fun StopwatchView(
     state: TimerUiState,
     accentColor: Color,
+    useGlass: Boolean,
     onStart: () -> Unit,
     onPause: () -> Unit,
     onReset: () -> Unit,
     onLap: () -> Unit
 ) {
+    val sweepFrac = ((state.stopwatchElapsedMs % 60_000L) / 60_000f).coerceIn(0f, 1f)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -673,30 +768,75 @@ private fun StopwatchView(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                text = TimerEngine.formatStopwatch(state.stopwatchElapsedMs),
-                style = TextStyle(
-                    color = Color.White,
-                    fontSize = 34.sp,
-                    fontWeight = FontWeight.Light,
-                    fontFeatureSettings = "tnum"
-                ),
-                maxLines = 1,
-                modifier = Modifier.testTag("stopwatch_display")
-            )
-            Text(
-                text = if (state.laps.isNotEmpty()) {
-                    "Lap ${state.laps.size} · ${TimerEngine.formatStopwatch(state.laps.first())}"
-                } else {
-                    if (state.isStopwatchRunning) "Running" else "Tap Start to time"
-                },
-                style = TextStyle(color = Color.White.copy(alpha = 0.72f), fontSize = 12.sp, fontFeatureSettings = "tnum")
-            )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .drawBehind {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(accentColor.copy(alpha = if (state.isStopwatchRunning) 0.34f else 0.14f), Color.Transparent)
+                            ),
+                            radius = size.minDimension * 0.68f
+                        )
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.size(50.dp)) {
+                    val strokeW = 4.5.dp.toPx()
+                    val stroke = Stroke(width = strokeW, cap = StrokeCap.Round)
+                    drawArc(
+                        color = Color.White.copy(alpha = 0.14f),
+                        startAngle = -90f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        style = stroke
+                    )
+                    drawArc(
+                        color = accentColor,
+                        startAngle = -90f,
+                        sweepAngle = 360f * sweepFrac.coerceAtLeast(if (state.stopwatchElapsedMs > 0L) 0.04f else 0f),
+                        useCenter = false,
+                        style = stroke
+                    )
+                }
+                Text(
+                    text = if (state.laps.isNotEmpty()) "L${state.laps.size}" else "SW",
+                    color = Color.White.copy(alpha = 0.86f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = TimerEngine.formatStopwatch(state.stopwatchElapsedMs),
+                    style = TextStyle(
+                        color = Color.White,
+                        fontSize = 30.sp,
+                        fontWeight = FontWeight.Light,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    maxLines = 1,
+                    modifier = Modifier.testTag("stopwatch_display")
+                )
+                Text(
+                    text = if (state.laps.isNotEmpty()) {
+                        "Lap ${state.laps.size} · ${TimerEngine.formatStopwatch(state.laps.first())}"
+                    } else {
+                        if (state.isStopwatchRunning) "Running" else "Tap Start to time"
+                    },
+                    style = TextStyle(color = Color.White.copy(alpha = 0.72f), fontSize = 12.sp, fontFeatureSettings = "tnum")
+                )
+            }
         }
 
         Row(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
@@ -704,8 +844,14 @@ private fun StopwatchView(
                     .minimumInteractiveComponentSize()
                     .size(44.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.12f))
-                    .border(1.dp, Color.White.copy(alpha = 0.26f), CircleShape)
+                    .background(if (!useGlass) Color(0xFF232630) else Color(0x20FFFFFF))
+                    .border(
+                        0.9.dp,
+                        Brush.linearGradient(
+                            colors = listOf(Color.White.copy(alpha = 0.34f), Color.White.copy(alpha = 0.12f))
+                        ),
+                        CircleShape
+                    )
                     .clickable(onClick = if (state.isStopwatchRunning) onLap else onReset)
                     .testTag("stopwatch_lap_reset_button"),
                 contentAlignment = Alignment.Center
@@ -722,13 +868,21 @@ private fun StopwatchView(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .size(48.dp)
+                    .drawBehind {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(accentColor.copy(alpha = 0.45f), Color.Transparent)
+                            ),
+                            radius = size.minDimension * 0.72f
+                        )
+                    }
                     .clip(CircleShape)
                     .background(
                         Brush.radialGradient(
-                            colors = listOf(accentColor, accentColor.copy(alpha = 0.76f))
+                            colors = listOf(accentColor, accentColor.copy(alpha = 0.74f))
                         )
                     )
-                    .border(1.2.dp, Color.White.copy(alpha = 0.50f), CircleShape)
+                    .border(1.1.dp, Color.White.copy(alpha = 0.54f), CircleShape)
                     .clickable(onClick = if (state.isStopwatchRunning) onPause else onStart)
                     .testTag("stopwatch_start_pause_button"),
                 contentAlignment = Alignment.Center
@@ -741,5 +895,51 @@ private fun StopwatchView(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun TimerGlassActionCapsule(
+    text: String,
+    accentColor: Color,
+    enabled: Boolean,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    val activeBrush = if (enabled) {
+        Brush.radialGradient(colors = listOf(accentColor, accentColor.copy(alpha = 0.72f)))
+    } else {
+        Brush.verticalGradient(colors = listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.08f)))
+    }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .height(44.dp)
+            .drawBehind {
+                if (enabled) {
+                    drawCircle(
+                        brush = Brush.radialGradient(colors = listOf(accentColor.copy(alpha = 0.36f), Color.Transparent)),
+                        radius = size.maxDimension * 0.70f
+                    )
+                }
+            }
+            .clip(CircleShape)
+            .background(activeBrush)
+            .border(
+                1.dp,
+                if (enabled) Color.White.copy(alpha = 0.54f) else Color.White.copy(alpha = 0.18f),
+                CircleShape
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 18.dp)
+            .testTag(testTag)
+    ) {
+        Text(
+            text = text,
+            color = if (enabled) Color.White else Color.White.copy(alpha = 0.45f),
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold
+        )
     }
 }

@@ -3,6 +3,7 @@ package com.example.ui.theme
 import android.graphics.RenderEffect as AndroidRenderEffect
 import android.graphics.RuntimeShader
 import android.os.Build
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -282,6 +283,20 @@ fun WavyProgressBar(
 
     val displayFraction = if (isDragging) dragFraction else clamped
     val wavePhase = if (isActiveWave) (displayFraction * 6f * PI.toFloat()) else 0f
+    val waveAmpDp by animateFloatAsState(
+        targetValue = when {
+            isDragging && isActiveWave -> 3.0f
+            isActiveWave -> 2.4f
+            else -> 0f
+        },
+        animationSpec = MotionTokens.appleDetentPopSpec(),
+        label = "wavy_amp"
+    )
+    val knobRadiusDp by animateFloatAsState(
+        targetValue = if (isDragging) 6.5f else if (interactive) 5f else 3.5f,
+        animationSpec = MotionTokens.appleTouchCushionSpec(),
+        label = "wavy_knob"
+    )
 
     val wavePath = remember { Path() }
 
@@ -337,7 +352,7 @@ fun WavyProgressBar(
 
         val activeLen = (knobX - trackStart).coerceAtLeast(0f)
         if (activeLen > 2f) {
-            val amplitude = if (isActiveWave) 2.4.dp.toPx() else 0f
+            val amplitude = waveAmpDp.dp.toPx()
             if (amplitude > 0.1f) {
                 wavePath.reset()
                 val wavelengthPx = 18.dp.toPx()
@@ -382,7 +397,7 @@ fun WavyProgressBar(
         }
         drawCircle(
             color = Color.White,
-            radius = if (isDragging) 6.5.dp.toPx() else if (interactive) 5.dp.toPx() else 3.5.dp.toPx(),
+            radius = knobRadiusDp.dp.toPx(),
             center = Offset(knobX, cy)
         )
     }
