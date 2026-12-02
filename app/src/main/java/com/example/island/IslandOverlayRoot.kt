@@ -61,6 +61,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Description
@@ -69,6 +70,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.MusicNote
@@ -109,6 +111,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
@@ -241,7 +244,7 @@ private fun DrawScope.drawMorphCapsuleChrome(
     val isLiquid = effectiveStyle == PillStyle.LIQUID_GLASS
     val d = glassDensity.coerceIn(0f, 1f)
     val targetBaseAlpha = if (isLiquid) (0.16f + d * 0.16f).coerceIn(0.16f, 0.34f) else (0.68f + d * 0.20f).coerceIn(0.68f, 0.88f)
-    val obsidianUnderlayAlpha = if (isLiquid) (0.72f * (1f - g) + targetBaseAlpha * g) else (0.94f * (1f - g) + targetBaseAlpha * g)
+    val obsidianUnderlayAlpha = if (isLiquid) (0.34f * (1f - g) + targetBaseAlpha * g) else (0.94f * (1f - g) + targetBaseAlpha * g)
     val underlayColor = if (isLiquid) Color(0xFF1A2230) else IslandColors.PillBlack
 
     // Continuous core smoothly liquefies into translucent glass so background/blur shines through
@@ -1013,9 +1016,8 @@ fun IslandOverlayRoot(
                             .graphicsLayer {
                                 val pull = pullDownProgressProvider()
                                 val boost = pressScaleState.value * (1f + pull * 0.14f)
-                                val pillRatioX = (morphWidthDpState.value / compactMetrics.totalWidthDp.coerceAtLeast(1f)).coerceIn(0.84f, 1.24f)
                                 transformOrigin = TransformOrigin(0.5f, 0f)
-                                scaleX = (if (showCompanion) 1f else pillRatioX) * boost
+                                scaleX = boost
                                 scaleY = boost
                                 translationY = pull * 22f
                             }
@@ -1736,18 +1738,37 @@ fun CompactPillView(
                         )
                     }
                     is IslandActivity.NotificationPreview -> {
-                        // Notification compact pill: app name ONLY (never title/body)
-                        Text(
-                            text = activity.appName.ifBlank { "Alert" },
-                            color = IslandColors.TextPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        val titleText = activity.title.ifBlank { activity.appName.ifBlank { "Alert" } }
+                        val bodySnippet = activity.text.takeIf { it.isNotBlank() && it != titleText }
+                        val maxTextW = (metrics.rightSlotDp - metrics.innerSafetyInsetDp).dp
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.Center,
                             modifier = Modifier
-                                .widthIn(max = metrics.notificationAppNameMaxDp.dp)
-                                .debugCameraDeadZoneGuard(exclusionZone, "notif_app_name")
-                        )
+                                .widthIn(max = maxTextW)
+                                .debugCameraDeadZoneGuard(exclusionZone, "notif_compact_preview")
+                        ) {
+                            Text(
+                                text = titleText,
+                                color = IslandColors.TextPrimary,
+                                fontSize = if (bodySnippet != null) 11.sp else 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                lineHeight = if (bodySnippet != null) 12.sp else 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (bodySnippet != null) {
+                                Text(
+                                    text = bodySnippet,
+                                    color = IslandColors.TextSecondary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    lineHeight = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                     is IslandActivity.DownloadProgress -> {
                         val pct = if (activity.max > 0) ((activity.progress * 100) / activity.max).coerceIn(0, 100) else 0
@@ -1974,8 +1995,203 @@ private fun SplitSecondaryBubble(
 
 /**
  * Stage 1 Compact Line Expansion (§8): 204x42 dp horizontal strip hugging the camera cutout,
- * with inline primary action on one side and quick "Full" expansion on the other.
+ * Fresh Batch-3 Liquid Glass UI Stage-1 Compact Line & Preview/Expanded Cards.
  */
+
+@Composable
+private fun LiquidGlassOrbButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    sizeDp: Float = 40f,
+    accentColor: Color,
+    highlighted: Boolean = false,
+    solidDark: Boolean = false,
+    contentDescription: String? = null,
+    content: @Composable () -> Unit
+) {
+    val shape = CircleShape
+    val fillBrush = when {
+        highlighted -> Brush.radialGradient(
+            colors = listOf(
+                accentColor.copy(alpha = 0.94f),
+                accentColor.copy(alpha = 0.56f)
+            )
+        )
+        solidDark -> Brush.verticalGradient(
+            colors = listOf(Color(0xFF282B34), Color(0xFF1A1D24))
+        )
+        else -> Brush.verticalGradient(
+            colors = listOf(Color(0x2EFFFFFF), Color(0x18141A26))
+        )
+    }
+    val rimBrush = if (highlighted) {
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.68f),
+                accentColor.copy(alpha = 0.85f),
+                Color.White.copy(alpha = 0.24f)
+            )
+        )
+    } else {
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.42f),
+                Color.White.copy(alpha = 0.14f),
+                accentColor.copy(alpha = 0.28f)
+            )
+        )
+    }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(sizeDp.dp)
+            .then(
+                if (highlighted) {
+                    Modifier.drawBehind {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(accentColor.copy(alpha = 0.34f), Color.Transparent)
+                            ),
+                            radius = this.size.minDimension * 0.72f
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            )
+            .clip(shape)
+            .background(fillBrush)
+            .border(0.9.dp, rimBrush, shape)
+            .clickable(onClick = onClick)
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun LiquidGlassActionCapsule(
+    label: String,
+    accentColor: Color,
+    highlighted: Boolean = false,
+    solidDark: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val fill = when {
+        highlighted -> Brush.horizontalGradient(
+            colors = listOf(accentColor.copy(alpha = 0.88f), accentColor.copy(alpha = 0.58f))
+        )
+        solidDark -> Brush.verticalGradient(colors = listOf(Color(0xFF262932), Color(0xFF1A1C22)))
+        else -> Brush.verticalGradient(colors = listOf(Color(0x2AFFFFFF), Color(0x16121722)))
+    }
+    val border = Brush.linearGradient(
+        colors = if (highlighted) {
+            listOf(Color.White.copy(alpha = 0.56f), accentColor.copy(alpha = 0.80f))
+        } else {
+            listOf(Color.White.copy(alpha = 0.36f), Color.White.copy(alpha = 0.12f))
+        }
+    )
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .height(34.dp)
+            .clip(CircleShape)
+            .background(fill)
+            .border(0.85.dp, border, CircleShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 13.dp)
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 12.sp,
+            fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun LiquidGlassGaugeRing(
+    progress: Float,
+    accentColor: Color,
+    centerPrimary: String,
+    centerCaption: String? = null,
+    sizeDp: Float = 80f,
+    strokeDp: Float = 5.5f
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .drawBehind {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(accentColor.copy(alpha = 0.22f), Color.Transparent)
+                    ),
+                    radius = size.minDimension * 0.62f
+                )
+            }
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize().padding(3.dp)) {
+            val strokePx = strokeDp.dp.toPx()
+            drawArc(
+                color = Color.White.copy(alpha = 0.14f),
+                startAngle = -90f,
+                sweepAngle = 360f,
+                useCenter = false,
+                style = Stroke(width = strokePx, cap = StrokeCap.Round)
+            )
+            val sweep = 360f * progress.coerceIn(0f, 1f)
+            if (sweep > 0.5f) {
+                drawArc(
+                    color = accentColor.copy(alpha = 0.26f),
+                    startAngle = -90f,
+                    sweepAngle = sweep,
+                    useCenter = false,
+                    style = Stroke(width = strokePx * 1.8f, cap = StrokeCap.Round)
+                )
+                drawArc(
+                    brush = Brush.sweepGradient(
+                        colors = listOf(
+                            accentColor.copy(alpha = 0.78f),
+                            accentColor,
+                            Color.White.copy(alpha = 0.90f),
+                            accentColor
+                        )
+                    ),
+                    startAngle = -90f,
+                    sweepAngle = sweep,
+                    useCenter = false,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                )
+            }
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = centerPrimary,
+                style = TextStyle(
+                    color = Color.White,
+                    fontSize = if (sizeDp >= 76f) 18.sp else 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum"
+                ),
+                maxLines = 1
+            )
+            if (!centerCaption.isNullOrBlank()) {
+                Text(
+                    text = centerCaption,
+                    color = accentColor.copy(alpha = 0.90f),
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.7.sp,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun LineExpandedPillView(
     app: DynamicIslandApp,
@@ -2004,10 +2220,10 @@ fun LineExpandedPillView(
             .graphicsLayer { alpha = contentAlphaProvider() }
             .testTag("line_stage1_pill")
     ) {
-        // Left of camera cutout: active glyph + compact status/inline trigger
+        // Left of camera cutout: frosted liquid squircle glyph + status title
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
                 .width(sideWidthDp.dp)
                 .debugCameraDeadZoneGuard(exclusionZone, "line_left")
@@ -2019,10 +2235,22 @@ fun LineExpandedPillView(
                             bitmap = mediaState.albumArt.asImageBitmap(),
                             contentDescription = "Album art",
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier.size(26.dp).clip(RoundedCornerShape(8.dp))
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .border(0.8.dp, musicAccent.copy(alpha = 0.75f), RoundedCornerShape(7.dp))
                         )
                     } else {
-                        Icon(Icons.Filled.MusicNote, contentDescription = null, tint = musicAccent, modifier = Modifier.size(18.dp))
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(musicAccent.copy(alpha = 0.28f))
+                                .border(0.8.dp, musicAccent.copy(alpha = 0.60f), RoundedCornerShape(7.dp))
+                        ) {
+                            Icon(Icons.Filled.MusicNote, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                        }
                     }
                     Text(
                         text = mediaState.title.ifBlank { "Music" },
@@ -2035,7 +2263,15 @@ fun LineExpandedPillView(
                     )
                 }
                 is IslandActivity.Timer -> {
-                    Icon(Icons.Filled.Timer, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(accentColor.copy(alpha = 0.28f))
+                    ) {
+                        Icon(Icons.Filled.Timer, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                    }
                     Text(
                         text = TimerEngine.formatDuration(timerState.remainingMs),
                         style = TextStyle(color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
@@ -2044,7 +2280,15 @@ fun LineExpandedPillView(
                     )
                 }
                 is IslandActivity.NotificationPreview -> {
-                    Icon(Icons.Filled.Notifications, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(accentColor.copy(alpha = 0.28f))
+                    ) {
+                        Icon(Icons.Filled.Notifications, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                    }
                     Text(
                         text = activity.title.ifBlank { activity.appName },
                         color = Color.White,
@@ -2056,7 +2300,15 @@ fun LineExpandedPillView(
                     )
                 }
                 else -> {
-                    Icon(tabIcon(state.activeTab), contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(accentColor.copy(alpha = 0.28f))
+                    ) {
+                        Icon(tabIcon(state.activeTab), contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                    }
                     Text(
                         text = state.activeTab.title,
                         color = Color.White,
@@ -2071,23 +2323,25 @@ fun LineExpandedPillView(
 
         Spacer(Modifier.width(spacerDp.dp))
 
-        // Right of camera cutout: inline toggle/skip + Full expand pill
+        // Right of camera cutout: frosted orb quick action + specular glass expand orb
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
             modifier = Modifier
                 .width(sideWidthDp.dp)
                 .debugCameraDeadZoneGuard(exclusionZone, "line_right")
         ) {
             when (activity) {
                 is IslandActivity.Music -> {
-                    IconButton(
+                    LiquidGlassOrbButton(
                         onClick = {
                             onRequestHaptic()
                             if (mediaState.isPlaying) app.soundManager.playMusicPause() else app.soundManager.playMusicPlay()
                             app.mediaHub.togglePlayPause()
                         },
-                        modifier = Modifier.size(26.dp).clip(CircleShape).background(musicAccent.copy(alpha = 0.28f))
+                        sizeDp = 26f,
+                        accentColor = musicAccent,
+                        highlighted = true
                     ) {
                         Icon(
                             imageVector = if (mediaState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
@@ -2098,12 +2352,14 @@ fun LineExpandedPillView(
                     }
                 }
                 is IslandActivity.Timer -> {
-                    IconButton(
+                    LiquidGlassOrbButton(
                         onClick = {
                             onRequestHaptic()
                             if (timerState.isRunning) app.timerEngine.pauseTimer() else app.timerEngine.resumeTimer()
                         },
-                        modifier = Modifier.size(26.dp).clip(CircleShape).background(accentColor.copy(alpha = 0.28f))
+                        sizeDp = 26f,
+                        accentColor = accentColor,
+                        highlighted = true
                     ) {
                         Icon(
                             imageVector = if (timerState.isRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
@@ -2120,8 +2376,12 @@ fun LineExpandedPillView(
                 modifier = Modifier
                     .height(26.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.16f))
-                    .border(0.75.dp, accentColor.copy(alpha = 0.52f), CircleShape)
+                    .background(Brush.verticalGradient(listOf(Color(0x32FFFFFF), Color(0x16141A26))))
+                    .border(
+                        width = 0.85.dp,
+                        brush = Brush.linearGradient(listOf(Color.White.copy(alpha = 0.45f), accentColor.copy(alpha = 0.60f))),
+                        shape = CircleShape
+                    )
                     .clickable {
                         onRequestHaptic()
                         app.islandController.openFromPill(twoStageOpen = true)
@@ -2141,8 +2401,8 @@ fun LineExpandedPillView(
 }
 
 /**
- * Stage 1 Medium Pill Preview: roomy 340..380 x 170..240 dp card anchored below cutout & status bar,
- * rich Notification / Music / Timer views, and generous touch targets.
+ * Rebuilt Stage-1 Liquid Glass Card (Music / Timer / Notification / Charging / Download / Recording / Modules)
+ * following the batch-3 mockups with radial focal glow, frosted orb buttons, and camera-clear top bevel.
  */
 @Composable
 fun MediumPillView(
@@ -2163,6 +2423,7 @@ fun MediumPillView(
 ) {
     val context = LocalContext.current
     val primary = state.primaryActivity
+    val solidDark = effectivePillStyle == PillStyle.BLACK
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
     val shape = RoundedCornerShape(IslandColors.MediumOuterRadius)
@@ -2172,6 +2433,14 @@ fun MediumPillView(
             density = exclusionZone.density,
             desiredMaxDp = DeadZoneGeometry.MEDIUM_MAX_WIDTH_DP
         )
+    }
+
+    val heroGlowColor = when (primary) {
+        is IslandActivity.Music -> musicAccent
+        is IslandActivity.Charging -> IslandColors.AccentGreen
+        is IslandActivity.DownloadProgress -> IslandColors.AccentCyan
+        is IslandActivity.ScreenRecording -> IslandColors.AccentRed
+        else -> accentColor
     }
 
     val chromeMod = if (drawOwnChrome) {
@@ -2197,15 +2466,28 @@ fun MediumPillView(
             .widthIn(min = DeadZoneGeometry.MEDIUM_MIN_WIDTH_DP.coerceAtMost(boundedMaxW).dp, max = boundedMaxW.dp)
             .heightIn(min = DeadZoneGeometry.MEDIUM_MIN_HEIGHT_DP.dp, max = DeadZoneGeometry.MEDIUM_MAX_HEIGHT_DP.dp)
             .then(chromeMod)
+            .drawBehind {
+                if (!solidDark) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(heroGlowColor.copy(alpha = 0.22f), Color.Transparent),
+                            center = Offset(size.width * 0.22f, size.height * 0.56f),
+                            radius = size.width * 0.52f
+                        ),
+                        center = Offset(size.width * 0.22f, size.height * 0.56f),
+                        radius = size.width * 0.52f
+                    )
+                }
+            }
             .clickable {
                 onRequestHaptic()
                 app.islandController.expand()
             }
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
             .testTag("medium_stage1_pill"),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Top header strictly clears punch-hole camera exclusion zone even in standalone tests
+        // Minimal camera-clear top bevel: glowing live dot badge left of cutout, specular glass Open/Full pill right
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2218,32 +2500,62 @@ fun MediumPillView(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = when (primary) {
-                    is IslandActivity.Music -> mediaState.appLabel.ifBlank { "Now Playing" }
-                    is IslandActivity.Timer -> "Timer"
-                    is IslandActivity.Charging -> "Charging"
-                    is IslandActivity.NotificationPreview -> primary.appName.ifBlank { "Notification" }
-                    is IslandActivity.Alert -> primary.title
-                    else -> state.activeTab.title
-                },
-                color = accentColor,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .widthIn(max = 108.dp)
-                    .debugCameraDeadZoneGuard(exclusionZone, "medium_header_left")
-            )
-            Spacer(Modifier.width((holeW + 16f).dp))
+            val badgeLabel = when (primary) {
+                is IslandActivity.Music -> mediaState.appLabel.ifBlank { "Now Playing" }
+                is IslandActivity.Timer -> "Timer"
+                is IslandActivity.Charging -> "Charging"
+                is IslandActivity.NotificationPreview -> primary.appName.ifBlank { "Notification" }
+                is IslandActivity.DownloadProgress -> primary.appName.ifBlank { "Download" }
+                is IslandActivity.ScreenRecording -> "Recording"
+                is IslandActivity.Alert -> primary.title
+                else -> state.activeTab.title
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
-                    .height(30.dp)
+                    .widthIn(max = 114.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.12f))
-                    .border(0.75.dp, accentColor.copy(alpha = 0.48f), CircleShape)
+                    .background(if (solidDark) Color(0xFF1D2028) else Color(0x20FFFFFF))
+                    .border(0.75.dp, heroGlowColor.copy(alpha = 0.45f), CircleShape)
+                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                    .debugCameraDeadZoneGuard(exclusionZone, "medium_header_left")
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(heroGlowColor)
+                )
+                Text(
+                    text = badgeLabel,
+                    color = Color.White.copy(alpha = 0.92f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Spacer(Modifier.width((holeW + 16f).dp))
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier
+                    .height(28.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (solidDark) Brush.verticalGradient(listOf(Color(0xFF252830), Color(0xFF1A1C22)))
+                        else Brush.verticalGradient(listOf(Color(0x2EFFFFFF), Color(0x16141923)))
+                    )
+                    .border(
+                        width = 0.85.dp,
+                        brush = Brush.linearGradient(
+                            colors = listOf(Color.White.copy(alpha = 0.42f), accentColor.copy(alpha = 0.62f))
+                        ),
+                        shape = CircleShape
+                    )
                     .clickable {
                         onRequestHaptic()
                         app.islandController.expand()
@@ -2253,11 +2565,11 @@ fun MediumPillView(
                     .testTag("medium_expand_btn")
             ) {
                 Text("Full", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.width(2.dp))
-                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Open full card", tint = accentColor, modifier = Modifier.size(15.dp))
+                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Open full card", tint = accentColor, modifier = Modifier.size(14.dp))
             }
         }
 
+        // Rebuilt Liquid Glass Hero Stage
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2270,256 +2582,278 @@ fun MediumPillView(
                     translationY = (1f - a) * 8.dp.toPx()
                 }
         ) {
-        when (primary) {
-            is IslandActivity.Music -> {
-                val trackFraction = if (mediaState.durationMs > 0L) {
-                    (mediaState.positionMs.toFloat() / mediaState.durationMs.toFloat()).coerceIn(0f, 1f)
-                } else 0f
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
+            when (primary) {
+                is IslandActivity.Music -> {
+                    val trackFraction = if (mediaState.durationMs > 0L) {
+                        (mediaState.positionMs.toFloat() / mediaState.durationMs.toFloat()).coerceIn(0f, 1f)
+                    } else 0f
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        if (mediaState.albumArt != null) {
-                            Image(
-                                bitmap = mediaState.albumArt.asImageBitmap(),
-                                contentDescription = "Album art",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(54.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .border(0.9.dp, musicAccent.copy(alpha = 0.70f), RoundedCornerShape(12.dp))
-                            )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .size(54.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(Color.White.copy(alpha = 0.12f))
-                                    .border(0.9.dp, musicAccent.copy(alpha = 0.55f), RoundedCornerShape(12.dp)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Filled.MusicNote, contentDescription = null, tint = musicAccent, modifier = Modifier.size(24.dp))
-                            }
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = mediaState.title.ifBlank { "No track playing" },
-                                color = Color.White,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 2,
-                                lineHeight = 20.sp,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = mediaState.artist.ifBlank { "Tap to open music" },
-                                color = IslandColors.TextSecondary,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Spacer(Modifier.width(6.dp))
-                        IconButton(onClick = { onRequestHaptic(); app.mediaHub.skipPrevious() }, modifier = Modifier.size(40.dp)) {
-                            Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(22.dp))
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(musicAccent)
-                                .border(0.9.dp, Color.White.copy(alpha = 0.48f), CircleShape)
-                                .clickable {
-                                    onRequestHaptic()
-                                    if (mediaState.isPlaying) app.soundManager.playMusicPause() else app.soundManager.playMusicPlay()
-                                    app.mediaHub.togglePlayPause()
-                                },
-                            contentAlignment = Alignment.Center
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = if (mediaState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                contentDescription = "Play or pause",
-                                tint = Color.White,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                        IconButton(onClick = { onRequestHaptic(); app.mediaHub.skipNext() }, modifier = Modifier.size(40.dp)) {
-                            Icon(Icons.Filled.SkipNext, contentDescription = "Next", tint = Color.White, modifier = Modifier.size(22.dp))
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = TimerEngine.formatDuration(mediaState.positionMs),
-                            style = TextStyle(color = Color.White.copy(alpha = 0.72f), fontSize = 11.sp, fontFeatureSettings = "tnum")
-                        )
-                        WavyProgressBar(
-                            progress = trackFraction,
-                            isActiveWave = mediaState.isPlaying,
-                            accentColor = musicAccent,
-                            height = 16.dp,
-                            interactive = mediaState.durationMs > 0L,
-                            onSeekFraction = { frac ->
-                                if (mediaState.durationMs > 0L) app.mediaHub.seekTo((mediaState.durationMs * frac).toLong())
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = TimerEngine.formatDuration(mediaState.durationMs),
-                            style = TextStyle(color = Color.White.copy(alpha = 0.72f), fontSize = 11.sp, fontFeatureSettings = "tnum")
-                        )
-                    }
-                }
-            }
-
-            is IslandActivity.NotificationPreview -> {
-                val hideTextOnLock = state.isDeviceLocked && settings.lockScreenPreset == LockScreenPreset.PRIVACY_HIDE_TEXT
-                val appIconBmp = remember(primary.packageName) {
-                    runCatching { context.packageManager.getApplicationIcon(primary.packageName).toBitmap(64, 64) }.getOrNull()
-                }
-                val richBitmap = remember(primary.id, primary.hasPicture) {
-                    if (primary.hasPicture) NotificationMediaCache.getPicture(primary.id)?.takeIf { !it.isRecycled } else null
-                }
-                val otpMatch = remember(primary.title, primary.text, hideTextOnLock) {
-                    if (hideTextOnLock) null else OtpExtractor.extract(primary.title, primary.text)
-                }
-
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        if (appIconBmp != null) {
-                            Image(
-                                bitmap = appIconBmp.asImageBitmap(),
-                                contentDescription = primary.appName,
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .border(0.75.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
-                            )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(accentColor.copy(alpha = 0.22f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Filled.Notifications, contentDescription = null, tint = accentColor, modifier = Modifier.size(22.dp))
-                            }
-                        }
-
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(
-                                text = if (hideTextOnLock) primary.appName else primary.title.ifBlank { primary.appName },
-                                color = Color.White,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = if (hideTextOnLock) "Content hidden on lock screen" else primary.text.ifBlank { "New notification" },
-                                color = Color.White.copy(alpha = 0.78f),
-                                fontSize = 12.sp,
-                                lineHeight = 16.sp,
-                                maxLines = if (richBitmap != null) 2 else 3,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-
-                    if (richBitmap != null && !hideTextOnLock) {
-                        Image(
-                            bitmap = richBitmap.asImageBitmap(),
-                            contentDescription = "Notification banner attachment",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(60.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .border(0.75.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(12.dp))
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (otpMatch != null) {
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .height(34.dp)
-                                    .clip(CircleShape)
-                                    .background(accentColor)
-                                    .clickable {
+                                    .size(58.dp)
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            listOf(musicAccent.copy(alpha = 0.40f), Color(0xFF151923))
+                                        )
+                                    )
+                                    .border(
+                                        width = 1.dp,
+                                        brush = Brush.linearGradient(
+                                            listOf(Color.White.copy(alpha = 0.45f), musicAccent.copy(alpha = 0.78f))
+                                        ),
+                                        shape = RoundedCornerShape(15.dp)
+                                    )
+                            ) {
+                                if (mediaState.albumArt != null) {
+                                    Image(
+                                        bitmap = mediaState.albumArt.asImageBitmap(),
+                                        contentDescription = "Album art",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Icon(Icons.Filled.MusicNote, contentDescription = null, tint = Color.White, modifier = Modifier.size(26.dp))
+                                }
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = mediaState.title.ifBlank { "No track playing" },
+                                    color = Color.White,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    lineHeight = 19.sp,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = mediaState.artist.ifBlank { "Tap to open music" },
+                                    color = Color.White.copy(alpha = 0.74f),
+                                    fontSize = 12.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                LiquidGlassOrbButton(
+                                    onClick = { onRequestHaptic(); app.mediaHub.skipPrevious() },
+                                    sizeDp = 34f,
+                                    accentColor = musicAccent,
+                                    solidDark = solidDark
+                                ) {
+                                    Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(19.dp))
+                                }
+                                LiquidGlassOrbButton(
+                                    onClick = {
+                                        onRequestHaptic()
+                                        if (mediaState.isPlaying) app.soundManager.playMusicPause() else app.soundManager.playMusicPlay()
+                                        app.mediaHub.togglePlayPause()
+                                    },
+                                    sizeDp = 44f,
+                                    accentColor = musicAccent,
+                                    highlighted = true,
+                                    solidDark = solidDark
+                                ) {
+                                    Icon(
+                                        imageVector = if (mediaState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                        contentDescription = "Play or pause",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                                LiquidGlassOrbButton(
+                                    onClick = { onRequestHaptic(); app.mediaHub.skipNext() },
+                                    sizeDp = 34f,
+                                    accentColor = musicAccent,
+                                    solidDark = solidDark
+                                ) {
+                                    Icon(Icons.Filled.SkipNext, contentDescription = "Next", tint = Color.White, modifier = Modifier.size(19.dp))
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (solidDark) Color(0xFF1A1D24) else Color(0x1CFFFFFF))
+                                .border(0.65.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = TimerEngine.formatDuration(mediaState.positionMs),
+                                style = TextStyle(color = Color.White.copy(alpha = 0.80f), fontSize = 11.sp, fontFeatureSettings = "tnum")
+                            )
+                            WavyProgressBar(
+                                progress = trackFraction,
+                                isActiveWave = mediaState.isPlaying,
+                                accentColor = musicAccent,
+                                height = 14.dp,
+                                interactive = mediaState.durationMs > 0L,
+                                onSeekFraction = { frac ->
+                                    if (mediaState.durationMs > 0L) app.mediaHub.seekTo((mediaState.durationMs * frac).toLong())
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = TimerEngine.formatDuration(mediaState.durationMs),
+                                style = TextStyle(color = Color.White.copy(alpha = 0.72f), fontSize = 11.sp, fontFeatureSettings = "tnum")
+                            )
+                        }
+                    }
+                }
+
+                is IslandActivity.NotificationPreview -> {
+                    val hideTextOnLock = state.isDeviceLocked && settings.lockScreenPreset == LockScreenPreset.PRIVACY_HIDE_TEXT
+                    val appIconBmp = remember(primary.packageName) {
+                        runCatching { context.packageManager.getApplicationIcon(primary.packageName).toBitmap(64, 64) }.getOrNull()
+                    }
+                    val richBitmap = remember(primary.id, primary.hasPicture) {
+                        if (primary.hasPicture) NotificationMediaCache.getPicture(primary.id)?.takeIf { !it.isRecycled } else null
+                    }
+                    val otpMatch = remember(primary.title, primary.text, hideTextOnLock) {
+                        if (hideTextOnLock) null else OtpExtractor.extract(primary.title, primary.text)
+                    }
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(
+                                    if (solidDark) Brush.verticalGradient(listOf(Color(0xFF1F222A), Color(0xFF171920)))
+                                    else Brush.verticalGradient(listOf(Color(0x24FFFFFF), Color(0x16121622)))
+                                )
+                                .border(
+                                    width = 0.85.dp,
+                                    brush = Brush.linearGradient(listOf(accentColor.copy(alpha = 0.55f), Color.White.copy(alpha = 0.16f))),
+                                    shape = RoundedCornerShape(16.dp)
+                                )
+                                .padding(horizontal = 11.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(11.dp)
+                        ) {
+                            if (appIconBmp != null) {
+                                Image(
+                                    bitmap = appIconBmp.asImageBitmap(),
+                                    contentDescription = primary.appName,
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .border(0.85.dp, Color.White.copy(alpha = 0.30f), RoundedCornerShape(12.dp))
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(accentColor.copy(alpha = 0.28f))
+                                        .border(0.85.dp, accentColor.copy(alpha = 0.55f), RoundedCornerShape(12.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Filled.Notifications, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
+                                }
+                            }
+
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = if (hideTextOnLock) primary.appName else primary.title.ifBlank { primary.appName },
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (hideTextOnLock) "Content hidden on lock screen" else primary.text.ifBlank { "New notification" },
+                                    color = Color.White.copy(alpha = 0.82f),
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp,
+                                    maxLines = if (richBitmap != null) 2 else 3,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        if (richBitmap != null && !hideTextOnLock) {
+                            Image(
+                                bitmap = richBitmap.asImageBitmap(),
+                                contentDescription = "Notification banner attachment",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(60.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .border(0.85.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (otpMatch != null) {
+                                LiquidGlassActionCapsule(
+                                    label = "Copy $otpMatch",
+                                    accentColor = accentColor,
+                                    highlighted = true,
+                                    solidDark = solidDark,
+                                    onClick = {
                                         onRequestHaptic()
                                         app.clipboardMonitor.copyToClipboard(otpMatch)
                                         app.islandController.showTransientBanner("Copied $otpMatch")
                                     }
-                                    .padding(horizontal = 12.dp)
-                            ) {
-                                Text("Copy $otpMatch", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                )
                             }
-                        }
-                        if (!hideTextOnLock) {
-                            primary.actions.take(2).forEach { act ->
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .height(34.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.White.copy(alpha = 0.14f))
-                                        .clickable {
+                            if (!hideTextOnLock) {
+                                primary.actions.take(2).forEach { act ->
+                                    LiquidGlassActionCapsule(
+                                        label = act.title,
+                                        accentColor = accentColor,
+                                        solidDark = solidDark,
+                                        onClick = {
                                             onRequestHaptic()
                                             runCatching { act.pendingIntent?.send() }
                                             app.islandController.collapse()
                                         }
-                                        .padding(horizontal = 12.dp)
-                                ) {
-                                    Text(act.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                                    )
                                 }
                             }
-                        }
-                        Spacer(Modifier.weight(1f))
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .height(34.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.12f))
-                                .clickable {
+                            Spacer(Modifier.weight(1f))
+                            LiquidGlassActionCapsule(
+                                label = "Clear",
+                                accentColor = accentColor,
+                                solidDark = solidDark,
+                                onClick = {
                                     onRequestHaptic()
                                     app.islandController.dismissNotificationById(primary.id)
                                 }
-                                .padding(horizontal = 12.dp)
-                        ) {
-                            Text("Clear", color = Color.White.copy(alpha = 0.90f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                        }
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .height(34.dp)
-                                .clip(CircleShape)
-                                .background(accentColor.copy(alpha = 0.28f))
-                                .border(0.75.dp, accentColor.copy(alpha = 0.6f), CircleShape)
-                                .clickable {
+                            )
+                            LiquidGlassActionCapsule(
+                                label = "Open",
+                                accentColor = accentColor,
+                                highlighted = true,
+                                solidDark = solidDark,
+                                onClick = {
                                     onRequestHaptic()
                                     val pi = NotificationMediaCache.getContentIntent(primary.id)
                                     if (pi != null) {
@@ -2534,280 +2868,342 @@ fun MediumPillView(
                                     }
                                     app.islandController.collapse()
                                 }
-                                .padding(horizontal = 14.dp)
-                        ) {
-                            Text("Open", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            )
                         }
                     }
                 }
-            }
 
-            is IslandActivity.Timer -> {
-                val frac = if (timerState.totalMs > 0L) {
-                    (timerState.remainingMs.toFloat() / timerState.totalMs.toFloat()).coerceIn(0f, 1f)
-                } else 0f
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
+                is IslandActivity.Timer -> {
+                    // Matches youtubers742-island-timer & new-14-timer: glowing ring left + frosted orbs right
+                    val frac = if (timerState.totalMs > 0L) {
+                        (timerState.remainingMs.toFloat() / timerState.totalMs.toFloat()).coerceIn(0f, 1f)
+                    } else 0f
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = primary.label.ifBlank { "Countdown" },
-                                color = Color.White.copy(alpha = 0.72f),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = TimerEngine.formatDuration(timerState.remainingMs),
-                                style = TextStyle(color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.Light, fontFeatureSettings = "tnum")
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            IconButton(
-                                onClick = {
-                                    onRequestHaptic()
-                                    if (timerState.isRunning) app.timerEngine.pauseTimer() else app.timerEngine.resumeTimer()
-                                },
-                                modifier = Modifier.size(44.dp).clip(CircleShape).background(accentColor)
-                            ) {
-                                Icon(
-                                    imageVector = if (timerState.isRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                    contentDescription = "Toggle timer",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(22.dp)
+                        LiquidGlassGaugeRing(
+                            progress = frac,
+                            accentColor = accentColor,
+                            centerPrimary = TimerEngine.formatDuration(timerState.remainingMs),
+                            centerCaption = primary.label.ifBlank { "TIMER" }.uppercase(),
+                            sizeDp = 92f,
+                            strokeDp = 6f
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(62.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(Color.Transparent, Color.White.copy(alpha = 0.24f), Color.Transparent)
+                                    )
+                                )
+                        )
+
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                LiquidGlassOrbButton(
+                                    onClick = {
+                                        onRequestHaptic()
+                                        if (timerState.isRunning) app.timerEngine.pauseTimer() else app.timerEngine.resumeTimer()
+                                    },
+                                    sizeDp = 50f,
+                                    accentColor = accentColor,
+                                    highlighted = true,
+                                    solidDark = solidDark
+                                ) {
+                                    Icon(
+                                        imageVector = if (timerState.isRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                        contentDescription = "Toggle timer",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                                Text(
+                                    text = if (timerState.isRunning) "Pause" else "Resume",
+                                    color = Color.White.copy(alpha = 0.84f),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
                             }
-                            IconButton(
-                                onClick = { onRequestHaptic(); app.timerEngine.cancelTimer() },
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                LiquidGlassOrbButton(
+                                    onClick = { onRequestHaptic(); app.timerEngine.cancelTimer() },
+                                    sizeDp = 50f,
+                                    accentColor = accentColor,
+                                    solidDark = solidDark
+                                ) {
+                                    Icon(Icons.Filled.Close, contentDescription = "Cancel timer", tint = Color.White, modifier = Modifier.size(22.dp))
+                                }
+                                Text(
+                                    text = "Cancel",
+                                    color = Color.White.copy(alpha = 0.80f),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is IslandActivity.Charging -> {
+                    val chargeColor = if (primary.levelPercent <= 15) IslandColors.AccentRed else IslandColors.AccentGreen
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        LiquidGlassGaugeRing(
+                            progress = primary.levelPercent / 100f,
+                            accentColor = chargeColor,
+                            centerPrimary = "${primary.levelPercent}%",
+                            centerCaption = primary.pluggedLabel.uppercase(),
+                            sizeDp = 82f,
+                            strokeDp = 5.5f
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Icon(Icons.Filled.Bolt, contentDescription = null, tint = chargeColor, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        text = if (primary.isFull) "Battery Full" else "Power Active",
+                                        color = Color.White,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                if (primary.wattageWatts != null && primary.wattageWatts > 0.5f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(chargeColor.copy(alpha = 0.24f))
+                                            .border(0.75.dp, chargeColor.copy(alpha = 0.60f), CircleShape)
+                                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    ) {
+                                        Text("${primary.wattageWatts.roundToInt()} W", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                            Box(
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .fillMaxWidth()
+                                    .height(7.dp)
                                     .clip(CircleShape)
                                     .background(Color.White.copy(alpha = 0.14f))
-                                    .border(0.75.dp, Color.White.copy(alpha = 0.24f), CircleShape)
                             ) {
-                                Icon(Icons.Filled.Close, contentDescription = "Cancel timer", tint = Color.White, modifier = Modifier.size(20.dp))
-                            }
-                        }
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.14f))
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(frac.coerceAtLeast(0.03f))
-                                .height(5.dp)
-                                .clip(CircleShape)
-                                .background(accentColor)
-                        )
-                    }
-                }
-            }
-
-            is IslandActivity.Charging -> {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.BatteryChargingFull, contentDescription = null, tint = IslandColors.AccentGreen, modifier = Modifier.size(28.dp))
-                            Spacer(Modifier.width(10.dp))
-                            Column {
-                                Text(
-                                    text = "${primary.levelPercent}% · ${primary.pluggedLabel}",
-                                    color = Color.White,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = if (primary.isFull) "Battery full" else "Power connected",
-                                    color = Color.White.copy(alpha = 0.72f),
-                                    fontSize = 13.sp
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth((primary.levelPercent / 100f).coerceIn(0.05f, 1f))
+                                        .height(7.dp)
+                                        .clip(CircleShape)
+                                        .background(Brush.horizontalGradient(listOf(chargeColor.copy(alpha = 0.72f), chargeColor)))
                                 )
                             }
                         }
-                        if (primary.wattageWatts != null && primary.wattageWatts > 0.5f) {
-                            Text("${primary.wattageWatts.roundToInt()} W", color = IslandColors.AccentGreen, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.14f))
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth((primary.levelPercent / 100f).coerceIn(0.04f, 1f))
-                                .height(6.dp)
-                                .clip(CircleShape)
-                                .background(IslandColors.AccentGreen)
-                        )
                     }
                 }
-            }
 
-            is IslandActivity.DownloadProgress -> {
-                val pct = if (primary.max > 0) ((primary.progress * 100) / primary.max).coerceIn(0, 100) else 0
-                val frac = if (primary.max > 0) (primary.progress.toFloat() / primary.max.toFloat()).coerceIn(0.04f, 1f) else 0.5f
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+                is IslandActivity.DownloadProgress -> {
+                    val pct = if (primary.max > 0) ((primary.progress * 100) / primary.max).coerceIn(0, 100) else 0
+                    val frac = if (primary.max > 0) (primary.progress.toFloat() / primary.max.toFloat()).coerceIn(0.04f, 1f) else 0.5f
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        LiquidGlassGaugeRing(
+                            progress = frac,
+                            accentColor = IslandColors.AccentCyan,
+                            centerPrimary = if (primary.indeterminate) "..." else "$pct%",
+                            centerCaption = "FILE",
+                            sizeDp = 78f,
+                            strokeDp = 5.5f
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             Text(
                                 text = primary.title.ifBlank { primary.appName },
                                 color = Color.White,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = listOf(primary.appName, primary.speedText, primary.etaText).filter { it.isNotBlank() }.joinToString(" · "),
-                                color = IslandColors.TextSecondary,
-                                fontSize = 13.sp,
-                                maxLines = 1
+                                color = Color.White.copy(alpha = 0.76f),
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.14f))
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(frac)
+                                        .height(6.dp)
+                                        .clip(CircleShape)
+                                        .background(Brush.horizontalGradient(listOf(IslandColors.AccentCyan.copy(alpha = 0.65f), IslandColors.AccentCyan)))
+                                )
+                            }
                         }
-                        Text(
-                            text = if (primary.indeterminate) "..." else "$pct%",
-                            color = IslandColors.AccentCyan,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.14f))
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(frac)
-                                .height(6.dp)
-                                .clip(CircleShape)
-                                .background(IslandColors.AccentCyan)
-                        )
                     }
                 }
-            }
 
-            is IslandActivity.ScreenRecording -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Icon(Icons.Filled.FiberManualRecord, contentDescription = null, tint = IslandColors.AccentRed, modifier = Modifier.size(22.dp))
-                        Column {
-                            Text("Screen Recording", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                text = if (primary.isCountdown) "Starting in ${primary.countdownSec}..." else TimerEngine.formatDuration(primary.elapsedMs),
-                                color = IslandColors.AccentRed,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-                    Box(
-                        contentAlignment = Alignment.Center,
+                is IslandActivity.ScreenRecording -> {
+                    Row(
                         modifier = Modifier
-                            .height(44.dp)
-                            .clip(CircleShape)
-                            .background(IslandColors.AccentRed)
-                            .clickable {
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(if (solidDark) Color(0xFF1E1A20) else Color(0x20FF3B30))
+                            .border(0.85.dp, IslandColors.AccentRed.copy(alpha = 0.52f), RoundedCornerShape(18.dp))
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(IslandColors.AccentRed.copy(alpha = 0.24f))
+                                    .border(1.dp, IslandColors.AccentRed, CircleShape)
+                            ) {
+                                Icon(Icons.Filled.FiberManualRecord, contentDescription = null, tint = IslandColors.AccentRed, modifier = Modifier.size(18.dp))
+                            }
+                            Column {
+                                Text("Screen Recording", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = if (primary.isCountdown) "Starting in ${primary.countdownSec}..." else TimerEngine.formatDuration(primary.elapsedMs),
+                                    style = TextStyle(color = IslandColors.AccentRed, fontSize = 15.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum")
+                                )
+                            }
+                        }
+                        LiquidGlassActionCapsule(
+                            label = "Stop REC",
+                            accentColor = IslandColors.AccentRed,
+                            highlighted = true,
+                            solidDark = solidDark,
+                            onClick = {
                                 onRequestHaptic()
                                 app.soundManager.playToggle(isOn = false)
                                 ScreenRecorderManager.stopRecording(context)
                                 app.islandController.collapse()
                             }
-                            .padding(horizontal = 16.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Icon(Icons.Filled.Stop, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                            Text("Stop", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        }
+                        )
                     }
                 }
-            }
 
-            else -> {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = (primary as? IslandActivity.Alert)?.subtitle?.ifBlank { "Tap a module or Full for controls" }
-                            ?: "Quick Modules",
-                        color = Color.White.copy(alpha = 0.78f),
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Row(
+                else -> {
+                    // Quick Modules Grid in batch-3 frosted liquid squircles (matching new-08-tools style)
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        settings.enabledTabs.filter { settings.isTabMasterEnabled(it) }.take(5).forEach { tab ->
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier
-                                    .widthIn(min = 52.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable {
-                                        onRequestHaptic()
-                                        app.islandController.expand(tab)
-                                    }
-                                    .padding(vertical = 4.dp)
-                            ) {
-                                Box(
+                        Text(
+                            text = (primary as? IslandActivity.Alert)?.subtitle?.ifBlank { "Tap a module or Full for controls" }
+                                ?: "Quick Modules",
+                            color = Color.White.copy(alpha = 0.84f),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            settings.enabledTabs.filter { settings.isTabMasterEnabled(it) }.take(5).forEach { tab ->
+                                val selectedTab = tab == state.activeTab
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
                                     modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(CircleShape)
-                                        .background(if (tab == state.activeTab) accentColor.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.10f)),
-                                    contentAlignment = Alignment.Center
+                                        .widthIn(min = 54.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .clickable {
+                                            onRequestHaptic()
+                                            app.islandController.expand(tab)
+                                        }
+                                        .padding(vertical = 3.dp)
                                 ) {
-                                    Icon(tabIcon(tab), contentDescription = tab.title, tint = if (tab == state.activeTab) accentColor else Color.White, modifier = Modifier.size(20.dp))
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(46.dp)
+                                            .clip(RoundedCornerShape(15.dp))
+                                            .background(
+                                                when {
+                                                    selectedTab -> Brush.linearGradient(listOf(accentColor.copy(alpha = 0.88f), accentColor.copy(alpha = 0.44f)))
+                                                    solidDark -> Brush.verticalGradient(listOf(Color(0xFF252832), Color(0xFF191B22)))
+                                                    else -> Brush.verticalGradient(listOf(Color(0x2CFFFFFF), Color(0x16121622)))
+                                                }
+                                            )
+                                            .border(
+                                                width = 0.9.dp,
+                                                brush = Brush.linearGradient(
+                                                    colors = if (selectedTab) listOf(Color.White.copy(alpha = 0.56f), accentColor.copy(alpha = 0.85f))
+                                                    else listOf(Color.White.copy(alpha = 0.34f), accentColor.copy(alpha = 0.24f))
+                                                ),
+                                                shape = RoundedCornerShape(15.dp)
+                                            )
+                                    ) {
+                                        Icon(tabIcon(tab), contentDescription = tab.title, tint = Color.White, modifier = Modifier.size(20.dp))
+                                    }
+                                    Text(
+                                        text = tab.title,
+                                        color = if (selectedTab) Color.White else Color.White.copy(alpha = 0.80f),
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selectedTab) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1
+                                    )
                                 }
-                                Text(tab.title, color = Color.White.copy(alpha = 0.80f), fontSize = 11.sp, maxLines = 1)
                             }
                         }
                     }
                 }
             }
         }
-        }
     }
 }
 
 private fun maxPanelHeightForTab(tab: IslandTab) =
-    if (tab == IslandTab.TOOLS) 240.dp else 234.dp
+    if (tab == IslandTab.TOOLS) 236.dp else 230.dp
 
+/**
+ * Rebuilt Stage-2 Expanded Dynamic Island Card in Batch-3 Liquid Glass UI language:
+ * - Camera-clear frosted bevel header with collapse orb, active tab badge, live pill, and settings orb
+ * - Recessed translucent frosted inner viewport framing every module panel
+ * - Luminous liquid-glass BottomChooserBar dock below
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ExpandedIslandCard(
@@ -2836,7 +3232,9 @@ fun ExpandedIslandCard(
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
     val outerShape = RoundedCornerShape(IslandColors.ExpandedOuterRadius)
+    val innerStageShape = RoundedCornerShape(IslandColors.ExpandedInnerSheetRadius)
     val useGlass = effectivePillStyle != PillStyle.BLACK
+    val solidDark = !useGlass
     val boundedMaxW = remember(exclusionZone.screenWidthPx, exclusionZone.density) {
         DeadZoneGeometry.boundedCardWidthDp(
             screenWidthPx = exclusionZone.screenWidthPx,
@@ -2868,6 +3266,28 @@ fun ExpandedIslandCard(
             .widthIn(max = boundedMaxW.dp)
             .heightIn(max = DeadZoneGeometry.FULL_MAX_HEIGHT_DP.dp)
             .then(chromeMod)
+            .drawBehind {
+                if (!solidDark) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(accentColor.copy(alpha = 0.18f), Color.Transparent),
+                            center = Offset(size.width * 0.16f, size.height * 0.18f),
+                            radius = size.width * 0.50f
+                        ),
+                        center = Offset(size.width * 0.16f, size.height * 0.18f),
+                        radius = size.width * 0.50f
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(musicAccent.copy(alpha = 0.14f), Color.Transparent),
+                            center = Offset(size.width * 0.88f, size.height * 0.84f),
+                            radius = size.width * 0.45f
+                        ),
+                        center = Offset(size.width * 0.88f, size.height * 0.84f),
+                        radius = size.width * 0.45f
+                    )
+                }
+            }
             .combinedClickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -2882,10 +3302,10 @@ fun ExpandedIslandCard(
                     }
                 }
             )
-            .padding(bottom = 3.dp)
+            .padding(bottom = 4.dp)
             .testTag("expanded_island_card")
     ) {
-        // Camera-aware Top Header Row (43dp at 33dp cutout height, strictly clears exclusionRectDp.bottom = 41dp)
+        // Rebuilt Camera-Aware Top Glass Header Row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2901,36 +3321,55 @@ fun ExpandedIslandCard(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
                 modifier = Modifier
-                    .widthIn(max = 104.dp)
+                    .widthIn(max = 114.dp)
                     .debugCameraDeadZoneGuard(exclusionZone, "expanded_header_left")
             ) {
-                IconButton(
+                LiquidGlassOrbButton(
                     onClick = {
                         onRequestHaptic()
                         app.islandController.collapse()
                     },
-                    modifier = Modifier.size(30.dp)
+                    sizeDp = 28f,
+                    accentColor = accentColor,
+                    solidDark = solidDark
                 ) {
-                    Icon(Icons.Filled.Close, contentDescription = "Collapse island", tint = IslandColors.TextSecondary, modifier = Modifier.size(16.dp))
+                    Icon(
+                        imageVector = Icons.Filled.KeyboardArrowUp,
+                        contentDescription = "Collapse island",
+                        tint = Color.White,
+                        modifier = Modifier.size(17.dp)
+                    )
                 }
-                Text(
-                    text = state.activeTab.title,
-                    color = IslandColors.TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (solidDark) Color(0xFF1F222B) else Color(0x1EFFFFFF))
+                        .border(0.75.dp, accentColor.copy(alpha = 0.44f), CircleShape)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Icon(tabIcon(state.activeTab), contentDescription = null, tint = accentColor, modifier = Modifier.size(12.dp))
+                    Text(
+                        text = state.activeTab.title,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
             Spacer(Modifier.width((holeW + 16f).dp))
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                 modifier = Modifier
-                    .widthIn(max = 148.dp)
+                    .widthIn(max = 152.dp)
                     .debugCameraDeadZoneGuard(exclusionZone, "expanded_header_right")
             ) {
                 val primaryLive = state.primaryActivity
@@ -2959,18 +3398,19 @@ fun ExpandedIslandCard(
                         modifier = Modifier
                             .widthIn(max = 114.dp)
                             .clip(CircleShape)
-                            .background(liveColor.copy(alpha = 0.22f))
+                            .background(if (solidDark) Color(0xFF1F222B) else liveColor.copy(alpha = 0.22f))
+                            .border(0.75.dp, liveColor.copy(alpha = 0.56f), CircleShape)
                             .clickable {
                                 onRequestHaptic()
                                 app.islandController.selectTab(liveTab)
                             }
-                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         Box(Modifier.size(5.dp).clip(CircleShape).background(liveColor))
                         Spacer(Modifier.width(4.dp))
                         Text(
                             text = liveText,
-                            color = IslandColors.TextPrimary,
+                            color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -2978,18 +3418,19 @@ fun ExpandedIslandCard(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Spacer(Modifier.width(2.dp))
                 }
-                IconButton(
+                LiquidGlassOrbButton(
                     onClick = {
                         onRequestHaptic()
                         app.soundManager.playTap()
                         app.islandController.collapse()
                         onOpenAppSettings()
                     },
-                    modifier = Modifier.size(32.dp)
+                    sizeDp = 28f,
+                    accentColor = accentColor,
+                    solidDark = solidDark
                 ) {
-                    Icon(Icons.Filled.Settings, contentDescription = "Open Settings", tint = IslandColors.TextSecondary, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Filled.Settings, contentDescription = "Open Settings", tint = Color.White.copy(alpha = 0.90f), modifier = Modifier.size(15.dp))
                 }
             }
         }
@@ -3028,12 +3469,29 @@ fun ExpandedIslandCard(
             Modifier
         }
 
-        // Compact content slot (hard-capped at 78dp so full card never exceeds 160dp, static blur kept)
+        val stageBg = if (solidDark) {
+            Brush.verticalGradient(colors = listOf(Color(0xFF191B22), Color(0xFF13151B)))
+        } else {
+            Brush.verticalGradient(colors = listOf(Color(0x1EFFFFFF), Color(0x2810141F)))
+        }
+        val stageBorder = Brush.linearGradient(
+            colors = if (solidDark) {
+                listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.06f))
+            } else {
+                listOf(Color.White.copy(alpha = 0.30f), accentColor.copy(alpha = 0.32f), Color.White.copy(alpha = 0.10f))
+            }
+        )
+
+        // Recessed Frosted Liquid-Glass Inner Stage framing active tab content
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
+                .padding(horizontal = 10.dp, vertical = 2.dp)
                 .heightIn(max = maxPanelHeightForTab(state.activeTab))
+                .clip(innerStageShape)
+                .background(stageBg)
+                .border(0.85.dp, stageBorder, innerStageShape)
                 .graphicsLayer {
                     val a = contentAlphaProvider()
                     val s = 0.96f + 0.04f * a
@@ -3165,9 +3623,9 @@ fun ExpandedIslandCard(
             }
         }
 
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(4.dp))
 
-        // Locked Single-Row Bottom Chooser strictly honoring user-ordered settings.enabledTabs
+        // Luminous Liquid Glass Single-Row Bottom Chooser Dock
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -3210,14 +3668,14 @@ fun BottomChooserBar(
     val mainTabs = orderedActive.take(5)
     val moreTabs = orderedActive.drop(5)
 
-    // Translucent frosted glass chooser capsule matching bar-v2-01 + sb-02 dock styling
+    // Translucent frosted glass chooser capsule matching bar-v2-01 + sb-02 frame 6 dock styling
     val dockShape = RoundedCornerShape(IslandColors.ExpandedInnerSheetRadius)
     val dockBackdrop = LocalAppBackdrop.current
     val dockBackdropMod = if (useLightGlass && dockBackdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         Modifier.drawBackdrop(
             backdrop = dockBackdrop,
             shape = { dockShape },
-            effects = { backdropBlur(radius = 14.dp.toPx()) }
+            effects = { backdropBlur(radius = 16.dp.toPx()) }
         )
     } else {
         Modifier
@@ -3225,14 +3683,14 @@ fun BottomChooserBar(
     val chooserBg = if (!useLightGlass) {
         Brush.verticalGradient(colors = listOf(Color(0xFF1A1B20), Color(0xFF121317)))
     } else {
-        Brush.verticalGradient(colors = listOf(Color(0x30FFFFFF), Color(0x52121620)))
+        Brush.verticalGradient(colors = listOf(Color(0x2EFFFFFF), Color(0x48121622)))
     }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 44.dp, max = 50.dp)
-            .padding(horizontal = 12.dp)
+            .padding(horizontal = 10.dp)
             .clip(dockShape)
             .then(dockBackdropMod)
             .background(chooserBg)
@@ -3240,8 +3698,8 @@ fun BottomChooserBar(
                 width = 1.dp,
                 brush = Brush.linearGradient(
                     colors = listOf(
-                        Color.White.copy(alpha = 0.42f),
-                        accentColor.copy(alpha = 0.58f),
+                        Color.White.copy(alpha = 0.48f),
+                        accentColor.copy(alpha = 0.62f),
                         Color.White.copy(alpha = 0.18f)
                     )
                 ),
@@ -3280,7 +3738,10 @@ fun BottomChooserBar(
                             .widthIn(min = 44.dp)
                             .heightIn(min = 36.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(if (morePage) accentColor.copy(alpha = 0.22f) else Color.Transparent)
+                            .background(
+                                if (morePage) Brush.verticalGradient(listOf(accentColor.copy(alpha = 0.34f), accentColor.copy(alpha = 0.14f)))
+                                else SolidColor(Color.Transparent)
+                            )
                             .clickable(onClick = onToggleMore)
                             .padding(horizontal = 6.dp, vertical = 2.dp)
                             .testTag("chooser_more_button")
@@ -3288,14 +3749,14 @@ fun BottomChooserBar(
                         Icon(
                             imageVector = Icons.Filled.MoreHoriz,
                             contentDescription = if (morePage) "Main tabs" else "More tabs",
-                            tint = if (morePage) accentColor else IslandColors.TextSecondary,
+                            tint = if (morePage) Color.White else IslandColors.TextSecondary,
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
                             text = if (morePage) "Back" else "More",
                             fontSize = 11.sp,
                             lineHeight = 12.sp,
-                            color = if (morePage) accentColor else IslandColors.TextSecondary
+                            color = if (morePage) Color.White else IslandColors.TextSecondary
                         )
                     }
                 }
@@ -3316,7 +3777,7 @@ private fun ChooserChip(
     val scaleState = animateFloatAsState(
         targetValue = when {
             pressed -> MotionTokens.TAP_SQUISH_SCALE
-            selected -> 1.03f
+            selected -> 1.04f
             else -> 1.0f
         },
         animationSpec = MotionTokens.spatialFast(),
@@ -3326,15 +3787,36 @@ private fun ChooserChip(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
         modifier = Modifier
-            .widthIn(min = 44.dp)
-            .heightIn(min = 36.dp)
+            .widthIn(min = 46.dp)
+            .heightIn(min = 38.dp)
             .graphicsLayer {
                 val s = scaleState.value
                 scaleX = s
                 scaleY = s
             }
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (selected) accentColor.copy(alpha = 0.26f) else Color.Transparent)
+            .then(
+                if (selected) {
+                    Modifier.drawBehind {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(accentColor.copy(alpha = 0.32f), Color.Transparent)
+                            ),
+                            radius = size.maxDimension * 0.65f
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            )
+            .clip(RoundedCornerShape(13.dp))
+            .background(
+                if (selected) Brush.verticalGradient(listOf(accentColor.copy(alpha = 0.34f), accentColor.copy(alpha = 0.14f)))
+                else SolidColor(Color.Transparent)
+            )
+            .then(
+                if (selected) Modifier.border(0.75.dp, accentColor.copy(alpha = 0.56f), RoundedCornerShape(13.dp))
+                else Modifier
+            )
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -3346,7 +3828,7 @@ private fun ChooserChip(
         Icon(
             imageVector = tabIcon(tab),
             contentDescription = tab.title,
-            tint = if (selected) accentColor else IslandColors.TextSecondary,
+            tint = if (selected) Color.White else IslandColors.TextSecondary,
             modifier = Modifier.size(16.dp)
         )
         Text(
@@ -3354,14 +3836,14 @@ private fun ChooserChip(
             fontSize = 11.sp,
             lineHeight = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) accentColor else IslandColors.TextSecondary,
+            color = if (selected) Color.White else IslandColors.TextSecondary,
             maxLines = 1
         )
         Box(
             modifier = Modifier
                 .padding(top = 1.dp)
-                .width(if (selected) 16.dp else 0.dp)
-                .height(2.dp)
+                .width(if (selected) 18.dp else 0.dp)
+                .height(2.5.dp)
                 .clip(CircleShape)
                 .background(if (selected) accentColor else Color.Transparent)
         )
