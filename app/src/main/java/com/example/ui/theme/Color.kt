@@ -127,8 +127,8 @@ object IslandColors {
                 top to bot
             }
             PillStyle.LIQUID_GLASS -> {
-                val top = (0.58f + d * 0.24f).coerceIn(0.58f, 0.82f)
-                val bot = (top + 0.08f).coerceAtMost(0.88f)
+                val top = (0.16f + d * 0.16f).coerceIn(0.16f, 0.32f)
+                val bot = (top + 0.04f).coerceAtMost(0.36f)
                 top to bot
             }
             PillStyle.BLACK -> 1f to 1f
@@ -145,10 +145,10 @@ object IslandColors {
             return Brush.verticalGradient(colors = listOf(Color(0xFF141416), Color(0xFF101012)))
         }
         val (alphaTop, alphaBot) = glassAlphaRange(pillStyle, density, reduceGlass)
-        val tintStrengthTop = if (pillStyle == PillStyle.LIQUID_GLASS) 0.14f else 0.08f
-        val tintStrengthBot = if (pillStyle == PillStyle.LIQUID_GLASS) 0.06f else 0.03f
-        val baseTopArgb = if (pillStyle == PillStyle.LIQUID_GLASS) 0xFF161B24.toInt() else 0xFF18181C.toInt()
-        val baseBotArgb = if (pillStyle == PillStyle.LIQUID_GLASS) 0xFF101218.toInt() else 0xFF121215.toInt()
+        val tintStrengthTop = if (pillStyle == PillStyle.LIQUID_GLASS) 0.18f else 0.08f
+        val tintStrengthBot = if (pillStyle == PillStyle.LIQUID_GLASS) 0.10f else 0.03f
+        val baseTopArgb = if (pillStyle == PillStyle.LIQUID_GLASS) 0xFF1F2735.toInt() else 0xFF18181C.toInt()
+        val baseBotArgb = if (pillStyle == PillStyle.LIQUID_GLASS) 0xFF141923.toInt() else 0xFF121215.toInt()
         val tintedTop = Color(
             ColorUtils.blendARGB(baseTopArgb, materialYouColor.toArgb(), tintStrengthTop)
         ).copy(alpha = alphaTop)

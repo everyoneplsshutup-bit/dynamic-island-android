@@ -553,7 +553,7 @@ fun SettingsHomeScreen(
                         }
                     }
 
-                    // 7 Grouped Settings Sections (Look, Motion, Music/Lyrics/Mochi, Pill, Features, Privacy, About)
+                    // 7 Grouped Settings Sections (Look, Motion, Music/Lyrics, Pill, Features, Privacy, About)
                     items(SettingsGroup.entries) { group ->
                         ObsidianGlassCard(
                             highlighted = group == SettingsGroup.ABOUT,

@@ -132,6 +132,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -387,11 +388,23 @@ fun SearchIslandPanel(
                             .clip(CircleShape)
                             .background(Color.White.copy(alpha = 0.12f))
                             .border(0.75.dp, accentColor.copy(alpha = 0.55f), CircleShape)
-                            .clickable {
-                                app.soundManager.playTap()
-                                app.searchEngine.launchApp(pinned.packageName)
-                                onCollapse()
-                            }
+                            .combinedClickable(
+                                onClick = {
+                                    app.soundManager.playTap()
+                                    if (settings.floatingEnabled && pinned.packageName in settings.floatingAppPackages) {
+                                        app.floatingWindowManager.launchAppInFloatingWindow(pinned.packageName)
+                                    } else {
+                                        app.searchEngine.launchApp(pinned.packageName)
+                                    }
+                                    onCollapse()
+                                },
+                                onLongClick = {
+                                    app.soundManager.playExpand()
+                                    val res = app.floatingWindowManager.launchAppInFloatingWindow(pinned.packageName)
+                                    app.islandController.showTransientBanner("Floating: ${res.pathUsed.title}")
+                                    onCollapse()
+                                }
+                            )
                             .padding(horizontal = 8.dp)
                             .testTag("search_pinned_chip_${pinned.packageName}")
                     ) {
@@ -513,11 +526,19 @@ fun SearchIslandPanel(
                                     .fillMaxWidth()
                                     .heightIn(min = 44.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        app.soundManager.playTap()
-                                        app.searchEngine.launchApp(launchApp.packageName)
-                                        onCollapse()
-                                    }
+                                    .combinedClickable(
+                                        onClick = {
+                                            app.soundManager.playTap()
+                                            app.searchEngine.launchApp(launchApp.packageName)
+                                            onCollapse()
+                                        },
+                                        onLongClick = {
+                                            app.soundManager.playExpand()
+                                            val res = app.floatingWindowManager.launchAppInFloatingWindow(launchApp.packageName)
+                                            app.islandController.showTransientBanner("Floating: ${res.pathUsed.title}")
+                                            onCollapse()
+                                        }
+                                    )
                                     .padding(horizontal = 6.dp, vertical = 4.dp)
                                     .testTag("search_app_row_${launchApp.packageName}")
                             ) {
@@ -536,6 +557,28 @@ fun SearchIslandPanel(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
+                                if (settings.floatingEnabled) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                app.soundManager.playExpand()
+                                                val res = app.floatingWindowManager.launchAppInFloatingWindow(launchApp.packageName)
+                                                app.islandController.showTransientBanner("Floating: ${res.pathUsed.title}")
+                                                onCollapse()
+                                            }
+                                            .testTag("search_float_${launchApp.packageName}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                            contentDescription = "Open ${launchApp.label} in floating window",
+                                            tint = accentColor.copy(alpha = 0.88f),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
@@ -2838,11 +2881,12 @@ fun AlertsIslandPanel(
                                     Spacer(Modifier.height(4.dp))
                                     itemsForApp.forEach { n ->
                                         val otp = OtpExtractor.extract(n.title, n.text)
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
+                                        val bigPic = remember(n.id, n.hasPicture) {
+                                            if (n.hasPicture) NotificationMediaCache.getPicture(n.id)?.takeIf { !it.isRecycled } else null
+                                        }
+                                        Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .heightIn(min = 38.dp)
                                                 .clip(RoundedCornerShape(8.dp))
                                                 .pointerInput(n.id) {
                                                     var dx = 0f
@@ -2860,27 +2904,45 @@ fun AlertsIslandPanel(
                                                 }
                                                 .padding(horizontal = 6.dp, vertical = 4.dp)
                                         ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(n.title, color = IslandColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                if (n.text.isNotBlank()) {
-                                                    Text(n.text, color = IslandColors.TextSecondary, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.fillMaxWidth().heightIn(min = 38.dp)
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(n.title, color = IslandColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    if (n.text.isNotBlank()) {
+                                                        Text(n.text, color = IslandColors.TextSecondary, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                    }
+                                                }
+                                                if (otp != null) {
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(CircleShape)
+                                                            .background(accentColor.copy(alpha = 0.24f))
+                                                            .clickable {
+                                                                app.soundManager.playCopy()
+                                                                app.clipboardMonitor.copyToClipboard(otp)
+                                                                app.islandController.showTransientBanner("Copied OTP")
+                                                            }
+                                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    ) {
+                                                        Text("Copy $otp", color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                                    }
                                                 }
                                             }
-                                            if (otp != null) {
-                                                Spacer(Modifier.width(6.dp))
-                                                Box(
+                                            if (bigPic != null) {
+                                                Spacer(Modifier.height(4.dp))
+                                                Image(
+                                                    bitmap = bigPic.asImageBitmap(),
+                                                    contentDescription = "Notification attachment",
+                                                    contentScale = ContentScale.Crop,
                                                     modifier = Modifier
-                                                        .clip(CircleShape)
-                                                        .background(accentColor.copy(alpha = 0.24f))
-                                                        .clickable {
-                                                            app.soundManager.playCopy()
-                                                            app.clipboardMonitor.copyToClipboard(otp)
-                                                            app.islandController.showTransientBanner("Copied OTP")
-                                                        }
-                                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                                ) {
-                                                    Text("Copy $otp", color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                                }
+                                                        .fillMaxWidth()
+                                                        .height(68.dp)
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .border(0.75.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(8.dp))
+                                                )
                                             }
                                         }
                                     }
@@ -2891,11 +2953,12 @@ fun AlertsIslandPanel(
                 } else {
                     items(filteredNotifs, key = { "flat_${it.id}" }) { n ->
                         val otp = OtpExtractor.extract(n.title, n.text)
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
+                        val bigPic = remember(n.id, n.hasPicture) {
+                            if (n.hasPicture) NotificationMediaCache.getPicture(n.id)?.takeIf { !it.isRecycled } else null
+                        }
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 42.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(Color.White.copy(alpha = 0.06f))
                                 .pointerInput(n.id) {
@@ -2914,30 +2977,48 @@ fun AlertsIslandPanel(
                                 }
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
-                            Icon(Icons.Filled.Notifications, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(n.appName.ifBlank { n.packageName }, color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                Text(n.title, color = IslandColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (n.text.isNotBlank()) {
-                                    Text(n.text, color = IslandColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 38.dp)
+                            ) {
+                                Icon(Icons.Filled.Notifications, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(n.appName.ifBlank { n.packageName }, color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                    Text(n.title, color = IslandColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (n.text.isNotBlank()) {
+                                        Text(n.text, color = IslandColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                if (otp != null) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(accentColor.copy(alpha = 0.24f))
+                                            .clickable {
+                                                app.soundManager.playCopy()
+                                                app.clipboardMonitor.copyToClipboard(otp)
+                                                app.islandController.showTransientBanner("Copied OTP")
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("Copy $otp", color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
                                 }
                             }
-                            if (otp != null) {
-                                Spacer(Modifier.width(6.dp))
-                                Box(
+                            if (bigPic != null) {
+                                Spacer(Modifier.height(5.dp))
+                                Image(
+                                    bitmap = bigPic.asImageBitmap(),
+                                    contentDescription = "Notification attachment",
+                                    contentScale = ContentScale.Crop,
                                     modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(accentColor.copy(alpha = 0.24f))
-                                        .clickable {
-                                            app.soundManager.playCopy()
-                                            app.clipboardMonitor.copyToClipboard(otp)
-                                            app.islandController.showTransientBanner("Copied OTP")
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    Text("Copy $otp", color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                }
+                                        .fillMaxWidth()
+                                        .height(68.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .border(0.75.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(8.dp))
+                                )
                             }
                         }
                     }

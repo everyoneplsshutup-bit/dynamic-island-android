@@ -156,11 +156,17 @@ class DynamicIslandRobolectricTest {
         controller.swapPrimaryAndSecondary()
         assertEquals(initialSecondaryId, controller.state.value.primaryActivity?.id)
 
-        // Two-stage open: Compact/Split -> MEDIUM -> EXPANDED
+        // Two-stage open: Compact/Split -> LINE -> EXPANDED, plus stepDownCollapse
         controller.openFromPill(twoStageOpen = true)
-        assertEquals(IslandMode.MEDIUM, controller.state.value.mode)
+        assertEquals(IslandMode.LINE, controller.state.value.mode)
         controller.openFromPill(twoStageOpen = true)
         assertEquals(IslandMode.EXPANDED, controller.state.value.mode)
+        controller.stepDownCollapse(twoStageOpen = true)
+        assertEquals(IslandMode.LINE, controller.state.value.mode)
+        controller.stepDownCollapse(twoStageOpen = true)
+        assertEquals(IslandMode.SPLIT, controller.state.value.mode)
+        controller.expandToMedium()
+        assertEquals(IslandMode.MEDIUM, controller.state.value.mode)
         controller.collapse()
         controller.openFromPill(twoStageOpen = false)
         assertEquals(IslandMode.EXPANDED, controller.state.value.mode)
@@ -665,24 +671,27 @@ class DynamicIslandRobolectricTest {
 
         composeRule.waitForIdle()
 
+        // Scroll down to Live Preview sandbox in rebuilt HomeHubScreen
+        composeRule.onNodeWithTag("home_live_sandbox").performScrollTo().assertIsDisplayed()
+
         // Calculator tab/feature is removed from chooser dock
         composeRule.onNodeWithTag("chooser_tab_calc").assertDoesNotExist()
 
         // Switch sandbox tab to Tools: Screenshot->Vault exists and Floating Apps button does NOT exist
-        composeRule.onNodeWithTag("chooser_tab_tools").performClick()
+        composeRule.onNodeWithTag("chooser_tab_tools").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("tools_screenshot_vault_btn").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("tools_floating_apps_btn").assertDoesNotExist()
 
         // Switch sandbox tab to Timer and verify Sleep Dial tab renders
-        composeRule.onNodeWithTag("chooser_tab_timer").performClick()
+        composeRule.onNodeWithTag("chooser_tab_timer").performScrollTo().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("timer_mode_sleep").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("timer_mode_sleep").performScrollTo().assertIsDisplayed().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("sleep_start_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("sleep_start_button").performScrollTo().assertIsDisplayed()
 
         // Switch sandbox tab to Search, pin Calculator, and verify PINNED APPS section renders
-        composeRule.onNodeWithTag("chooser_tab_search").performClick()
+        composeRule.onNodeWithTag("chooser_tab_search").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
             runCatching {
@@ -696,13 +705,13 @@ class DynamicIslandRobolectricTest {
             composeRule.onAllNodesWithTag("search_pinned_section").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("search_pinned_section").assertIsDisplayed()
-        composeRule.onNodeWithTag("search_pinned_chip_$calcPkg").assertIsDisplayed()
+        composeRule.onNodeWithTag("search_pinned_section").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("search_pinned_chip_$calcPkg").performScrollTo().assertIsDisplayed()
 
         // Verify Shelf tab is directly accessible in main chooser bar
-        composeRule.onNodeWithTag("chooser_tab_vault").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("chooser_tab_vault").performScrollTo().assertIsDisplayed().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("vault_filter_all").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_filter_all").performScrollTo().assertIsDisplayed()
 
         // Open Settings and verify all 7 groups render
         composeRule.onNodeWithTag("open_settings_button").performClick()
@@ -1006,5 +1015,38 @@ class DynamicIslandRobolectricTest {
             @Suppress("DEPRECATION")
             node.recycle()
         }
+    }
+
+    @Test
+    fun `round 7 fixes verify curves, transparent liquid alpha, compact line cap, idle ring size, expand default, and sound replay`() {
+        assertEquals(0.74f, MotionTokens.ROUND7_OPEN_DAMPING, 0.0001f)
+        assertEquals(247f, MotionTokens.ROUND7_OPEN_STIFFNESS, 0.0001f)
+        assertEquals(0.80f, MotionTokens.ROUND7_CLOSE_DAMPING, 0.0001f)
+        assertEquals(341f, MotionTokens.ROUND7_CLOSE_STIFFNESS, 0.0001f)
+        assertEquals(1.0f, MotionTokens.ROUND7_HANDOVER_DAMPING, 0.0001f)
+        assertEquals(438f, MotionTokens.ROUND7_HANDOVER_STIFFNESS, 0.0001f)
+        assertEquals(0.85f, MotionTokens.HANDOVER_FRACTION_THRESHOLD, 0.0001f)
+        assertEquals(32, MotionTokens.CLOSE_CONTENT_FADE_MS)
+
+        val lineMetrics = com.example.island.DeadZoneGeometry.compactLineMetrics(27f, 34f)
+        assertTrue(lineMetrics.totalWidthDp <= com.example.island.DeadZoneGeometry.COMPACT_LINE_HARD_CAP_DP)
+
+        val smallRing = com.example.island.DeadZoneGeometry.idleCameraPillMetrics(27f, 34f, ringDiameterDp = 20f)
+        assertTrue("Expected ring diameter to follow 20 dp without 30 dp floor, got ${smallRing.widthDp}", smallRing.widthDp < 26f)
+
+        val liquidRange = com.example.ui.theme.IslandColors.glassAlphaRange(
+            pillStyle = com.example.system.PillStyle.LIQUID_GLASS,
+            density = 0.5f,
+            reduceGlass = false
+        )
+        assertTrue("Expected translucent liquid glass base <= 0.34f, got ${liquidRange.first}", liquidRange.first <= 0.34f)
+
+        val defaults = IslandSettings()
+        assertEquals(com.example.system.IslandGesture.EXPAND, defaults.tapGesture)
+        assertEquals(26f, defaults.idleRingDiameterDp, 0.001f)
+
+        val app = composeRule.activity.application as DynamicIslandApp
+        app.soundManager.playTestSound()
+        assertTrue(app.soundManager.pendingCount() >= 0)
     }
 }

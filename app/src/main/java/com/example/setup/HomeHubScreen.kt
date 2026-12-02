@@ -8,10 +8,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,8 +61,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -71,6 +74,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -131,6 +135,7 @@ fun HomeHubScreen(
     val effectiveStyle = if (settings.reducedMotion) AnimationStyle.SMOOTH else settings.animationStyle
     val outerShape = RoundedCornerShape(IslandColors.ExpandedOuterRadius)
     val metrics = context.resources.displayMetrics
+    val heroAccent = MaterialTheme.colorScheme.primary
 
     ObsidianCrimsonBackground(showHorizonPlanet = true) {
         Column(
@@ -139,7 +144,7 @@ fun HomeHubScreen(
                 .widthIn(max = 600.dp)
                 .align(Alignment.TopCenter)
         ) {
-            // Mockup Header Bar (App squircle emblem + "Dynamic Island" + circular gear button)
+            // Sticky Header matching youtubers742-home-hub.png
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -154,10 +159,10 @@ fun HomeHubScreen(
                         .clip(RoundedCornerShape(13.dp))
                         .background(
                             Brush.radialGradient(
-                                colors = listOf(accentColor.copy(alpha = 0.30f), IslandColors.ObsidianCard)
+                                colors = listOf(heroAccent.copy(alpha = 0.30f), IslandColors.ObsidianCard)
                             )
                         )
-                        .border(1.dp, accentColor.copy(alpha = 0.50f), RoundedCornerShape(13.dp))
+                        .border(1.dp, heroAccent.copy(alpha = 0.52f), RoundedCornerShape(13.dp))
                 ) {
                     Box(
                         modifier = Modifier
@@ -165,7 +170,7 @@ fun HomeHubScreen(
                             .height(11.dp)
                             .clip(CircleShape)
                             .background(Color.Black)
-                            .border(1.8.dp, accentColor, CircleShape)
+                            .border(1.8.dp, heroAccent, CircleShape)
                     )
                 }
                 Spacer(Modifier.width(12.dp))
@@ -199,10 +204,387 @@ fun HomeHubScreen(
                 modifier = Modifier
                     .weight(1f)
                     .verticalScroll(rememberScrollState())
-                    .padding(start = 16.dp, end = 16.dp, bottom = 104.dp),
+                    .padding(start = 16.dp, end = 16.dp, bottom = 104.dp)
+                    .testTag("home_hub_scroll"),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Live Interactive Island Sandbox (Top of scroll viewport so chooser_tab_* & panel controls are immediately visible)
+                // Unobstructed Crimson Horizon Planet Hero Zone (~148 dp matching youtubers742-home-hub.png)
+                Spacer(modifier = Modifier.height(148.dp))
+
+                // Active / Inactive Overlay Status Banner Card matching youtubers742-home-hub.png
+                ObsidianGlassCard(
+                    highlighted = !overlayActive,
+                    cornerRadius = 20.dp,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                    onClick = onOpenWizard
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.radialGradient(
+                                        colors = listOf(
+                                            (if (overlayActive) IslandColors.AccentGreen else IslandColors.AccentOrange).copy(alpha = 0.36f),
+                                            IslandColors.ObsidianCard
+                                        )
+                                    )
+                                )
+                                .border(
+                                    1.3.dp,
+                                    if (overlayActive) IslandColors.AccentGreen else IslandColors.AccentOrange,
+                                    CircleShape
+                                )
+                        ) {
+                            Icon(
+                                imageVector = if (overlayActive) Icons.Filled.Check else Icons.Filled.Warning,
+                                contentDescription = null,
+                                tint = if (overlayActive) IslandColors.AccentGreen else IslandColors.AccentOrange
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = buildAnnotatedString {
+                                    append("Dynamic Island is ")
+                                    withStyle(
+                                        SpanStyle(
+                                            color = if (overlayActive) IslandColors.AccentGreen else IslandColors.AccentOrange,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    ) {
+                                        append(if (overlayActive) "Active" else "Inactive")
+                                    }
+                                },
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (overlayActive) {
+                                    when {
+                                        isAccHosting -> "Accessibility overlay live on top"
+                                        isFallbackHosting -> "Window overlay fallback live on top"
+                                        else -> "Ready to enhance your experience!"
+                                    }
+                                } else {
+                                    "Tap here to grant Accessibility & Overlay access"
+                                },
+                                color = IslandColors.TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = IslandColors.TextSecondary)
+                    }
+                }
+
+                if (settings.accessibilityWasEnabled && !isServiceRunning) {
+                    ObsidianGlassCard(highlighted = true) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Warning, contentDescription = null, tint = IslandColors.AccentOrange)
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Accessibility was switched off", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                Text("MIUI stopped Accessibility. Re-enable for lock-screen & OCR.", color = IslandColors.TextSecondary, fontSize = 11.sp)
+                            }
+                            Button(
+                                onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } },
+                                colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                                shape = CircleShape
+                            ) { Text("Enable", fontSize = 12.sp) }
+                        }
+                    }
+                }
+
+                // Quick Access 3x3 Bento Grid matching youtubers742-home-hub.png (Customise Island spans cols 2-3; ZERO upsell cards)
+                ObsidianGlassCard(cornerRadius = 24.dp, contentPadding = PaddingValues(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CrimsonSquircleIcon(icon = Icons.Filled.Home, size = 38.dp, iconSize = 20.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text("Quick Access", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Text("Open features instantly", color = IslandColors.TextSecondary, fontSize = 11.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        BentoQuickTile("Notes", Icons.Filled.Description, onClick = { onSelectDockTab(MainDockTab.NOTES) }, modifier = Modifier.weight(1f))
+                        BentoQuickTile(
+                            title = "Alerts",
+                            icon = Icons.Filled.Notifications,
+                            badgeCount = alertsCount,
+                            onClick = { onSelectDockTab(MainDockTab.ALERTS) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        BentoQuickTile("Shelf", Icons.Filled.Layers, onClick = { onSelectDockTab(MainDockTab.SHELF) }, modifier = Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(10.dp))
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        BentoQuickTile("Tools", Icons.Filled.Build, onClick = { onSelectDockTab(MainDockTab.TOOLS) }, modifier = Modifier.weight(1f))
+                        BentoQuickTile("Music", Icons.Filled.MusicNote, onClick = { onSelectDockTab(MainDockTab.MUSIC) }, modifier = Modifier.weight(1f))
+                        BentoQuickTile("Timer", Icons.Filled.Timer, onClick = { onSelectDockTab(MainDockTab.TIMER) }, modifier = Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(10.dp))
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        BentoQuickTile("Search /\nApp Opener", Icons.Filled.Search, onClick = { onSelectDockTab(MainDockTab.SEARCH) }, modifier = Modifier.weight(1f))
+                        Box(
+                            modifier = Modifier
+                                .weight(2.08f)
+                                .height(108.dp)
+                        ) {
+                            ObsidianGlassCard(
+                                highlighted = true,
+                                cornerRadius = 18.dp,
+                                contentPadding = PaddingValues(0.dp),
+                                onClick = onOpenFeaturePicker,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("open_feature_picker_button")
+                            ) {
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    // Sweeping crimson horizon ribbon matching mockup wide tile highlight
+                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                        val w = size.width
+                                        val h = size.height
+                                        val wave = Path().apply {
+                                            moveTo(0f, h * 0.85f)
+                                            cubicTo(w * 0.38f, h * 0.62f, w * 0.68f, h * 0.94f, w, h * 0.42f)
+                                        }
+                                        drawPath(
+                                            path = wave,
+                                            brush = Brush.horizontalGradient(
+                                                colors = listOf(Color.Transparent, heroAccent.copy(alpha = 0.55f), Color.White.copy(alpha = 0.35f))
+                                            ),
+                                            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+                                        )
+                                        drawCircle(
+                                            brush = Brush.radialGradient(
+                                                colors = listOf(heroAccent.copy(alpha = 0.22f), Color.Transparent),
+                                                center = Offset(w * 0.85f, h * 0.72f),
+                                                radius = w * 0.55f
+                                            ),
+                                            radius = w * 0.55f,
+                                            center = Offset(w * 0.85f, h * 0.72f)
+                                        )
+                                    }
+                                    Column(
+                                        verticalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(14.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            CrimsonSquircleIcon(icon = Icons.Filled.DashboardCustomize, size = 30.dp, iconSize = 16.dp)
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Customise Island", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                "${settings.enabledTabs.size} / 8 dock slots active",
+                                                color = IslandColors.TextSecondary,
+                                                fontSize = 11.sp
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(heroAccent.copy(alpha = 0.24f))
+                                                    .border(1.dp, heroAccent.copy(alpha = 0.74f), CircleShape)
+                                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                            ) {
+                                                Text("Reorder >", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Setup Wizard + Calibration + Notification Inbox rows
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    ObsidianGlassCard(
+                        cornerRadius = 18.dp,
+                        onClick = onOpenWizard,
+                        modifier = Modifier.weight(1f).testTag("open_wizard_button")
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CrimsonSquircleIcon(icon = Icons.Filled.RocketLaunch, size = 34.dp, iconSize = 17.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Column {
+                                Text("Setup Wizard", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1)
+                                Text(
+                                    if (settings.wizardCompleted) "Checklist ready" else "Required",
+                                    color = IslandColors.TextSecondary,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                    ObsidianGlassCard(
+                        cornerRadius = 18.dp,
+                        onClick = onOpenCalibration,
+                        modifier = Modifier.weight(1f).testTag("open_calibration_button")
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CrimsonSquircleIcon(icon = Icons.Filled.CenterFocusStrong, size = 34.dp, iconSize = 17.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Column {
+                                Text("Calibration", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1)
+                                Text("Align cutout", color = IslandColors.TextSecondary, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+
+                ObsidianGlassCard(
+                    cornerRadius = 18.dp,
+                    onClick = onOpenNotifications,
+                    modifier = Modifier.fillMaxWidth().testTag("open_notifications_button")
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        CrimsonSquircleIcon(icon = Icons.Filled.Notifications, size = 34.dp, iconSize = 17.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Notification Inbox & App Rules", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text("Manage per-app island previews", color = IslandColors.TextSecondary, fontSize = 11.sp)
+                        }
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = IslandColors.TextSecondary)
+                    }
+                }
+
+                // System Status Telemetry Card matching youtubers742-home-hub.png
+                ObsidianGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(14.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CrimsonSquircleIcon(icon = Icons.Filled.Memory, size = 34.dp, iconSize = 17.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text("System Status", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                Text("Everything is running smoothly", color = IslandColors.TextSecondary, fontSize = 11.sp)
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(IslandColors.AccentGreen.copy(alpha = 0.16f))
+                                .border(1.dp, IslandColors.AccentGreen.copy(alpha = 0.45f), CircleShape)
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Box(Modifier.size(7.dp).clip(CircleShape).background(IslandColors.AccentGreen))
+                            Spacer(Modifier.width(5.dp))
+                            Text(if (overlayActive) "Online" else "Standby", color = IslandColors.AccentGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    Row(horizontalArrangement = Arrangement.SpaceEvenly, modifier = Modifier.fillMaxWidth()) {
+                        StatusCell(
+                            icon = Icons.Filled.Memory,
+                            primary = "Android ${Build.VERSION.RELEASE}",
+                            secondary = Build.MODEL.take(16),
+                            modifier = Modifier.weight(1f)
+                        )
+                        StatusCell(
+                            icon = Icons.Filled.PhoneAndroid,
+                            primary = "${metrics.widthPixels} × ${metrics.heightPixels}",
+                            secondary = "Resolution",
+                            modifier = Modifier.weight(1f)
+                        )
+                        StatusCell(
+                            icon = Icons.Filled.BatteryChargingFull,
+                            primary = "${islandState.batteryLevelPercent}%",
+                            secondary = if (islandState.isBatteryCharging) "Charging" else "Battery",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                // Live Diagnostics & Quick Pill Test Card
+                val overlayPermissionOk = Settings.canDrawOverlays(context)
+                val diag = islandState.diagnostics
+                val crossBlurSupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching {
+                        val wm = context.getSystemService(android.view.WindowManager::class.java)
+                        wm?.isCrossWindowBlurEnabled == true
+                    }.getOrDefault(false)
+                } else {
+                    false
+                }
+                ObsidianGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(14.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Live Diagnostics", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text(
+                                "Overlay: ${if (overlayPermissionOk) "OK" else "Off"} · Accessibility: ${if (isAccHosting) "Live" else if (isServiceRunning) "On" else "Off"}",
+                                color = IslandColors.TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                app.soundManager.playNotification()
+                                app.islandController.upsertActivity(
+                                    com.example.island.IslandActivity.NotificationPreview(
+                                        id = "test_diag_${System.currentTimeMillis()}",
+                                        packageName = context.packageName,
+                                        appName = "Dynamic Island",
+                                        title = "Preview Alert",
+                                        text = "Liquid glass capsule & cutout alignment check"
+                                    ),
+                                    autoShowCompact = true,
+                                    autoDismissMs = settings.alertsDwellMs
+                                )
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.height(36.dp).testTag("home_test_pill_btn")
+                        ) {
+                            Text("Test Pill", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Status: ${diag.hiddenReason} · Service alive: ${diag.serviceAlive}",
+                        color = IslandColors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        "Cross-Window Blur: ${if (crossBlurSupported) "Supported" else "Layer Fallback"} · Collisions: ${diag.deadZoneCollisionCount}",
+                        color = IslandColors.TextSecondary,
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        "Last Notif: ${diag.lastNotificationApp} · Suppressed: ${diag.lastSuppressionReason}",
+                        color = IslandColors.TextTertiary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                // Live Interactive Island Sandbox placed cleanly at bottom so top reveals Crimson Horizon Planet Hero
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -218,6 +600,7 @@ fun HomeHubScreen(
                             accentColor = accentColor,
                             backdrop = LocalAppBackdrop.current
                         )
+                        .testTag("home_live_sandbox")
                 ) {
                     Column(
                         modifier = Modifier
@@ -377,343 +760,6 @@ fun HomeHubScreen(
                         )
                     }
                 }
-
-                // Active / Inactive Overlay Status Card matching youtubers742-home-hub.png
-                ObsidianGlassCard(
-                    highlighted = !overlayActive,
-                    onClick = onOpenWizard
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    Brush.radialGradient(
-                                        colors = listOf(
-                                            (if (overlayActive) IslandColors.AccentGreen else IslandColors.AccentOrange).copy(alpha = 0.34f),
-                                            IslandColors.ObsidianCard
-                                        )
-                                    )
-                                )
-                                .border(
-                                    1.2.dp,
-                                    if (overlayActive) IslandColors.AccentGreen else IslandColors.AccentOrange,
-                                    CircleShape
-                                )
-                        ) {
-                            Icon(
-                                imageVector = if (overlayActive) Icons.Filled.Check else Icons.Filled.Warning,
-                                contentDescription = null,
-                                tint = if (overlayActive) IslandColors.AccentGreen else IslandColors.AccentOrange
-                            )
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = buildAnnotatedString {
-                                    append("Dynamic Island is ")
-                                    withStyle(
-                                        SpanStyle(
-                                            color = if (overlayActive) IslandColors.AccentGreen else IslandColors.AccentOrange,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    ) {
-                                        append(if (overlayActive) "Active" else "Inactive")
-                                    }
-                                },
-                                color = Color.White,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = if (overlayActive) {
-                                    when {
-                                        isAccHosting -> "Accessibility overlay live on top"
-                                        isFallbackHosting -> "Window overlay fallback live on top"
-                                        else -> "Ready to enhance your experience"
-                                    }
-                                } else {
-                                    "Tap here to grant Accessibility & Overlay access"
-                                },
-                                color = IslandColors.TextSecondary,
-                                fontSize = 12.sp
-                            )
-                        }
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = IslandColors.TextSecondary)
-                    }
-                }
-
-                if (settings.accessibilityWasEnabled && !isServiceRunning) {
-                    ObsidianGlassCard(highlighted = true) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.Warning, contentDescription = null, tint = IslandColors.AccentOrange)
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Accessibility was switched off", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                                Text("MIUI stopped Accessibility. Re-enable for lock-screen & OCR.", color = IslandColors.TextSecondary, fontSize = 11.sp)
-                            }
-                            Button(
-                                onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } },
-                                colors = ButtonDefaults.buttonColors(containerColor = accentColor),
-                                shape = CircleShape
-                            ) { Text("Enable", fontSize = 12.sp) }
-                        }
-                    }
-                }
-
-                // Quick Access 3-column Bento Card matching youtubers742-home-hub.png
-                ObsidianGlassCard(cornerRadius = 24.dp, contentPadding = PaddingValues(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CrimsonSquircleIcon(icon = Icons.Filled.Home, size = 38.dp, iconSize = 20.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Column {
-                            Text("Quick Access", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            Text("Open features instantly", color = IslandColors.TextSecondary, fontSize = 11.sp)
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        BentoQuickTile("Notes", Icons.Filled.Description, onClick = { onSelectDockTab(MainDockTab.NOTES) }, modifier = Modifier.weight(1f))
-                        BentoQuickTile(
-                            title = "Alerts",
-                            icon = Icons.Filled.Notifications,
-                            badgeCount = alertsCount,
-                            onClick = { onSelectDockTab(MainDockTab.ALERTS) },
-                            modifier = Modifier.weight(1f)
-                        )
-                        BentoQuickTile("Shelf", Icons.Filled.Layers, onClick = { onSelectDockTab(MainDockTab.SHELF) }, modifier = Modifier.weight(1f))
-                    }
-                    Spacer(Modifier.height(10.dp))
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        BentoQuickTile("Tools", Icons.Filled.Build, onClick = { onSelectDockTab(MainDockTab.TOOLS) }, modifier = Modifier.weight(1f))
-                        BentoQuickTile("Music", Icons.Filled.MusicNote, onClick = { onSelectDockTab(MainDockTab.MUSIC) }, modifier = Modifier.weight(1f))
-                        BentoQuickTile("Timer", Icons.Filled.Timer, onClick = { onSelectDockTab(MainDockTab.TIMER) }, modifier = Modifier.weight(1f))
-                    }
-                    Spacer(Modifier.height(10.dp))
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        BentoQuickTile("Search /\nApp Opener", Icons.Filled.Search, onClick = { onSelectDockTab(MainDockTab.SEARCH) }, modifier = Modifier.weight(1f))
-                        ObsidianGlassCard(
-                            highlighted = true,
-                            cornerRadius = 18.dp,
-                            contentPadding = PaddingValues(14.dp),
-                            onClick = onOpenFeaturePicker,
-                            modifier = Modifier
-                                .weight(2.08f)
-                                .height(108.dp)
-                                .testTag("open_feature_picker_button")
-                        ) {
-                            Column(
-                                verticalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CrimsonSquircleIcon(icon = Icons.Filled.DashboardCustomize, size = 30.dp, iconSize = 16.dp)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("Customise Island", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                                }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        "${settings.enabledTabs.size} / 8 dock slots active",
-                                        color = IslandColors.TextSecondary,
-                                        fontSize = 11.sp
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(accentColor.copy(alpha = 0.24f))
-                                            .border(1.dp, accentColor.copy(alpha = 0.72f), CircleShape)
-                                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                                    ) {
-                                        Text("Reorder >", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Setup Wizard + Calibration + Alerts History utility row (preserves all existing testTags)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    ObsidianGlassCard(
-                        cornerRadius = 18.dp,
-                        onClick = onOpenWizard,
-                        modifier = Modifier.weight(1f).testTag("open_wizard_button")
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CrimsonSquircleIcon(icon = Icons.Filled.RocketLaunch, size = 34.dp, iconSize = 17.dp)
-                            Spacer(Modifier.width(8.dp))
-                            Column {
-                                Text("Setup Wizard", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1)
-                                Text(
-                                    if (settings.wizardCompleted) "Checklist ready" else "Required",
-                                    color = IslandColors.TextSecondary,
-                                    fontSize = 11.sp
-                                )
-                            }
-                        }
-                    }
-                    ObsidianGlassCard(
-                        cornerRadius = 18.dp,
-                        onClick = onOpenCalibration,
-                        modifier = Modifier.weight(1f).testTag("open_calibration_button")
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CrimsonSquircleIcon(icon = Icons.Filled.CenterFocusStrong, size = 34.dp, iconSize = 17.dp)
-                            Spacer(Modifier.width(8.dp))
-                            Column {
-                                Text("Calibration", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1)
-                                Text("Align cutout", color = IslandColors.TextSecondary, fontSize = 11.sp)
-                            }
-                        }
-                    }
-                }
-
-                ObsidianGlassCard(
-                    cornerRadius = 18.dp,
-                    onClick = onOpenNotifications,
-                    modifier = Modifier.fillMaxWidth().testTag("open_notifications_button")
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        CrimsonSquircleIcon(icon = Icons.Filled.Notifications, size = 34.dp, iconSize = 17.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Notification Inbox & App Rules", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                            Text("Manage per-app island previews", color = IslandColors.TextSecondary, fontSize = 11.sp)
-                        }
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = IslandColors.TextSecondary)
-                    }
-                }
-
-                // Real System Status Telemetry Card matching youtubers742-home-hub.png
-                ObsidianGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(14.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CrimsonSquircleIcon(icon = Icons.Filled.Memory, size = 34.dp, iconSize = 17.dp)
-                            Spacer(Modifier.width(10.dp))
-                            Column {
-                                Text("System Status", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                Text("Live device telemetry", color = IslandColors.TextSecondary, fontSize = 11.sp)
-                            }
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(IslandColors.AccentGreen.copy(alpha = 0.16f))
-                                .border(1.dp, IslandColors.AccentGreen.copy(alpha = 0.45f), CircleShape)
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Box(Modifier.size(7.dp).clip(CircleShape).background(IslandColors.AccentGreen))
-                            Spacer(Modifier.width(5.dp))
-                            Text(if (overlayActive) "Active" else "Standby", color = IslandColors.AccentGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-
-                    Spacer(Modifier.height(12.dp))
-
-                    Row(horizontalArrangement = Arrangement.SpaceEvenly, modifier = Modifier.fillMaxWidth()) {
-                        StatusCell(
-                            icon = Icons.Filled.Memory,
-                            primary = "Android ${Build.VERSION.RELEASE}",
-                            secondary = Build.MODEL.take(16),
-                            modifier = Modifier.weight(1f)
-                        )
-                        StatusCell(
-                            icon = Icons.Filled.PhoneAndroid,
-                            primary = "${metrics.widthPixels} × ${metrics.heightPixels}",
-                            secondary = "Resolution",
-                            modifier = Modifier.weight(1f)
-                        )
-                        StatusCell(
-                            icon = Icons.Filled.BatteryChargingFull,
-                            primary = "${islandState.batteryLevelPercent}%",
-                            secondary = if (islandState.isBatteryCharging) "Charging" else "Battery",
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                // Live Diagnostics & Quick Pill Test Card
-                val overlayPermissionOk = Settings.canDrawOverlays(context)
-                val diag = islandState.diagnostics
-                val crossBlurSupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    runCatching {
-                        val wm = context.getSystemService(android.view.WindowManager::class.java)
-                        wm?.isCrossWindowBlurEnabled == true
-                    }.getOrDefault(false)
-                } else {
-                    false
-                }
-                ObsidianGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(14.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Live Diagnostics", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                            Text(
-                                "Overlay: ${if (overlayPermissionOk) "OK" else "Off"} · Accessibility: ${if (isAccHosting) "Live" else if (isServiceRunning) "On" else "Off"}",
-                                color = IslandColors.TextSecondary,
-                                fontSize = 11.sp
-                            )
-                        }
-                        Button(
-                            onClick = {
-                                app.soundManager.playNotification()
-                                app.islandController.upsertActivity(
-                                    com.example.island.IslandActivity.NotificationPreview(
-                                        id = "test_diag_${System.currentTimeMillis()}",
-                                        packageName = context.packageName,
-                                        appName = "Dynamic Island",
-                                        title = "Preview Alert",
-                                        text = "Liquid glass capsule & cutout alignment check"
-                                    ),
-                                    autoShowCompact = true,
-                                    autoDismissMs = settings.alertsDwellMs
-                                )
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = accentColor),
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.height(36.dp).testTag("home_test_pill_btn")
-                        ) {
-                            Text("Test Pill", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "Status: ${diag.hiddenReason} · Service alive: ${diag.serviceAlive}",
-                        color = IslandColors.TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        "Cross-Window Blur: ${if (crossBlurSupported) "Supported" else "Layer Fallback"} · Collisions: ${diag.deadZoneCollisionCount}",
-                        color = IslandColors.TextSecondary,
-                        fontSize = 11.sp
-                    )
-                    Text(
-                        "Last Notif: ${diag.lastNotificationApp} · Suppressed: ${diag.lastSuppressionReason}",
-                        color = IslandColors.TextTertiary,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
             }
         }
     }
@@ -747,6 +793,7 @@ private fun BentoQuickTile(
                     color = Color.White,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     lineHeight = 14.sp

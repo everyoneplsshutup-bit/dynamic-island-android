@@ -111,7 +111,10 @@ import com.example.ui.theme.MockupScreenHeader
 import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.ObsidianCrimsonBackground
 import com.example.ui.theme.ObsidianGlassCard
+import com.example.ui.theme.ObsidianPillButton
 import com.example.ui.theme.islandGlassChrome
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.launch
 
 @Composable
@@ -199,23 +202,34 @@ fun SettingsGroupDetailScreen(
                                 }
                                 Spacer(Modifier.height(10.dp))
                                 // Live mini-island preview over a luminous wallpaper strip so glass translucency is clearly visible
+                                val previewStripBackdrop = rememberLayerBackdrop()
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(18.dp))
-                                        .background(
-                                            Brush.horizontalGradient(
-                                                colors = listOf(
-                                                    lookAccent.copy(alpha = 0.45f),
-                                                    Color(0xFF1B2336),
-                                                    lookAccent.copy(alpha = 0.60f),
-                                                    Color(0xFF171E2E)
+                                        .padding(0.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .matchParentSize()
+                                            .layerBackdrop(previewStripBackdrop)
+                                            .background(
+                                                Brush.horizontalGradient(
+                                                    colors = listOf(
+                                                        lookAccent.copy(alpha = 0.62f),
+                                                        Color(0xFF1F2B44),
+                                                        lookAccent.copy(alpha = 0.72f),
+                                                        Color(0xFF182236)
+                                                    )
                                                 )
                                             )
-                                        )
-                                        .padding(8.dp)
-                                ) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(8.dp)
+                                    ) {
                                         PillStyle.entries.forEach { style ->
                                             val selected = settings.pillStyle == style
                                             Box(
@@ -230,7 +244,7 @@ fun SettingsGroupDetailScreen(
                                                         solidFallback = false,
                                                         accentColor = lookAccent,
                                                         isHighlighted = selected,
-                                                        backdrop = LocalAppBackdrop.current
+                                                        backdrop = previewStripBackdrop
                                                     )
                                                     .clickable {
                                                         app.soundManager.playTap()
@@ -400,6 +414,25 @@ fun SettingsGroupDetailScreen(
                                 checked = settings.energyRingEnabled,
                                 onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(energyRingEnabled = c) } } }
                             )
+                        }
+                        item {
+                            ObsidianGlassCard(accentColor = lookAccent) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Idle Ring Size", color = Color.White, fontWeight = FontWeight.Medium)
+                                    Text("${settings.idleRingDiameterDp.toInt()} dp", color = lookAccent, fontWeight = FontWeight.Bold)
+                                }
+                                Slider(
+                                    value = settings.idleRingDiameterDp.coerceIn(18f, 44f),
+                                    onValueChange = { v -> scope.launch { app.settingsRepository.update { it.copy(idleRingDiameterDp = v) } } },
+                                    valueRange = 18f..44f,
+                                    enabled = !settings.appleWidthIdlePill,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = lookAccent,
+                                        activeTrackColor = lookAccent
+                                    ),
+                                    modifier = Modifier.testTag("look_idle_ring_slider")
+                                )
+                            }
                         }
                         item {
                             SwitchRow(
@@ -780,6 +813,18 @@ fun SettingsGroupDetailScreen(
                                     modifier = Modifier.testTag("motion_sound_volume_slider")
                                 )
                             }
+                        }
+                        item {
+                            ObsidianPillButton(
+                                text = "Play test sound",
+                                icon = Icons.Filled.PlayArrow,
+                                enabled = settings.soundEnabled,
+                                onClick = {
+                                    app.soundManager.playTestSound()
+                                    Toast.makeText(context, "Playing test UI chime over media stream", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.fillMaxWidth().testTag("motion_test_sound_btn")
+                            )
                         }
                         item {
                             SwitchRow(

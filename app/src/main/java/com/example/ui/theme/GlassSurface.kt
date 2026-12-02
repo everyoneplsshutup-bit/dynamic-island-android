@@ -63,18 +63,18 @@ private const val LIQUID_EDGE_AGSL = """
         float edgeMask = smoothstep(-22.0, 0.0, dist);
         float2 dir = normalize(p + float2(0.001));
         float2 disp = dir * edgeMask * iRefractStrength;
-        float2 bendOffset = p * edgeMask * (iBendScale * 0.0005);
+        float2 bendOffset = p * edgeMask * (iBendScale * 0.00065);
 
-        // Subtle RGB dispersion along curved glass boundary with curved dome bend
+        // Optical RGB dispersion along curved glass boundary with curved dome bend
         half4 baseCol = content.eval(fragCoord - disp + bendOffset);
-        half4 redCol = content.eval(fragCoord - disp * 1.18 + bendOffset);
-        half4 blueCol = content.eval(fragCoord - disp * 0.82 + bendOffset);
+        half4 redCol = content.eval(fragCoord - disp * 1.32 + bendOffset);
+        half4 blueCol = content.eval(fragCoord - disp * 0.68 + bendOffset);
         half3 refracted = half3(redCol.r, baseCol.g, blueCol.b);
 
-        // Soft specular caustic rim oriented toward light position
+        // Crisp specular caustic rim oriented toward light position
         float2 lightDir = normalize(iLightPos - center + float2(0.001));
         float rimDot = clamp(dot(dir, lightDir) * 0.5 + 0.5, 0.0, 1.0);
-        float fresnel = smoothstep(-14.0, -1.0, dist) * (0.14 + 0.24 * rimDot);
+        float fresnel = smoothstep(-16.0, -1.0, dist) * (0.18 + 0.30 * rimDot);
 
         return half4(clamp(refracted + half3(fresnel), 0.0, 1.0), baseCol.a);
     }
@@ -186,8 +186,8 @@ fun Modifier.islandGlassChrome(
                     runCatching {
                         shader.setFloatUniform("iResolution", size.width, size.height)
                         shader.setFloatUniform("iLightPos", size.width * 0.25f, size.height * 0.12f)
-                        shader.setFloatUniform("iRefractStrength", 5.5f)
-                        shader.setFloatUniform("iBendScale", -112f)
+                        shader.setFloatUniform("iRefractStrength", 10.5f)
+                        shader.setFloatUniform("iBendScale", -145f)
                         renderEffect = AndroidRenderEffect
                             .createRuntimeShaderEffect(shader, "content")
                             .asComposeRenderEffect()

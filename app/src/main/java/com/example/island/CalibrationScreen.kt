@@ -384,7 +384,8 @@ fun CalibrationScreen(
                                                     cutoutYOffsetDp = 0f,
                                                     cutoutWidthDp = 27f,
                                                     cutoutHeightDp = 34f,
-                                                    cutoutCornerRadiusDp = 17f
+                                                    cutoutCornerRadiusDp = 17f,
+                                                    idleRingDiameterDp = 26f
                                                 )
                                             }
                                         }
@@ -423,6 +424,15 @@ fun CalibrationScreen(
                 }
 
                 // Crimson Glass Slider Cards
+                CrimsonSliderCard(
+                    title = "Idle Ring Diameter",
+                    subtitle = "Tight circle diameter around camera lens when idle.",
+                    value = settings.idleRingDiameterDp,
+                    range = 18f..44f,
+                    unit = "dp",
+                    modifier = Modifier.testTag("calibration_ring_diameter_slider")
+                ) { v -> scope.launch { app.settingsRepository.update { it.copy(idleRingDiameterDp = v) } } }
+
                 CrimsonSliderCard(
                     title = "Horizontal X Offset",
                     subtitle = "Center or shift left/right of punch-hole.",
@@ -523,10 +533,11 @@ private fun CrimsonSliderCard(
     value: Float,
     range: ClosedFloatingPointRange<Float>,
     unit: String,
+    modifier: Modifier = Modifier,
     onValueChange: (Float) -> Unit
 ) {
     val accent = MaterialTheme.colorScheme.primary
-    ObsidianGlassCard(contentPadding = PaddingValues(14.dp), modifier = Modifier.fillMaxWidth()) {
+    ObsidianGlassCard(contentPadding = PaddingValues(14.dp), modifier = modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             CrimsonSquircleIcon(icon = Icons.Filled.Tune, size = 38.dp, iconSize = 19.dp)
             Spacer(Modifier.width(12.dp))

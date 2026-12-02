@@ -88,6 +88,11 @@ object DeadZoneGeometry {
     const val FULL_MAX_WIDTH_DP = 380f
     const val FULL_MAX_HEIGHT_DP = 340f
 
+    // Round 7 Stage 1 Compact Line Expansion (§8)
+    const val LINE_WIDTH_DP = 204f
+    const val LINE_HEIGHT_DP = 42f
+    const val COMPACT_LINE_HARD_CAP_DP = 208f
+
     fun isCompactExpansionWithinCap(widthDp: Float, heightDp: Float, isExpanded: Boolean): Boolean {
         val maxW = if (isExpanded) FULL_MAX_WIDTH_DP else MEDIUM_MAX_WIDTH_DP
         val maxH = if (isExpanded) FULL_MAX_HEIGHT_DP else MEDIUM_MAX_HEIGHT_DP
@@ -95,14 +100,14 @@ object DeadZoneGeometry {
     }
 
     /**
-     * Idle camera-only circle tightly hugs the front camera punch-hole (~30–36 dp)
-     * or optional Apple-width (125 dp x 36 dp) when [appleWidth] is enabled.
-     * Pure black #000000, zero shadow/border, never stretches into a wide full-top line while idle.
+     * Idle camera-only circle hugging the front camera punch-hole.
+     * Transparent center, thin stroke ring sized by [ringDiameterDp] (18..44 dp), no hardcoded 30f floor.
      */
     fun idleCameraPillMetrics(
-        holeWidthDp: Float,
-        holeHeightDp: Float,
-        appleWidth: Boolean = false
+        @Suppress("UNUSED_PARAMETER") holeWidthDp: Float,
+        @Suppress("UNUSED_PARAMETER") holeHeightDp: Float,
+        appleWidth: Boolean = false,
+        ringDiameterDp: Float = 26f
     ): IdleCameraPillMetrics {
         if (appleWidth) {
             return IdleCameraPillMetrics(
@@ -111,12 +116,43 @@ object DeadZoneGeometry {
                 cornerRadiusDp = 18f
             )
         }
-        val w = (holeWidthDp.coerceAtLeast(18f) + 6f).coerceIn(30f, 36f)
-        val h = (holeHeightDp.coerceAtLeast(24f) + 2f).coerceIn(30f, 37f)
+        val d = ringDiameterDp.coerceIn(18f, 44f)
         return IdleCameraPillMetrics(
-            widthDp = w,
-            heightDp = h,
-            cornerRadiusDp = minOf(w, h) / 2f
+            widthDp = d,
+            heightDp = d,
+            cornerRadiusDp = d / 2f
+        )
+    }
+
+    /**
+     * Compact line pill metrics strictly capped at <= 204 dp for standard cutouts (§8).
+     */
+    fun compactLineMetrics(
+        holeWidthDp: Float,
+        holeHeightDp: Float,
+        isLandscape: Boolean = false,
+        slotWidthDp: Float = DEFAULT_SLOT_WIDTH_DP
+    ): CompactSlotMetrics {
+        if (isLandscape) {
+            return compactSlotMetrics(holeWidthDp, holeHeightDp, isLandscape = true, slotWidthDp = 44f)
+        }
+        val safeHoleW = holeWidthDp.coerceAtLeast(14f)
+        val safeHoleH = holeHeightDp.coerceAtLeast(14f)
+        val spacer = safeHoleW + REQUIRED_MARGIN_DP * 2f
+        val maxSlotForCap = ((204f - spacer - OUTER_PAD_DP * 2f) / 2f).coerceAtLeast(52f)
+        val slot = slotWidthDp.coerceIn(52f, maxSlotForCap)
+        val rawTotal = slot + spacer + slot + OUTER_PAD_DP * 2f
+        val totalW = if (safeHoleW <= 40f) rawTotal.coerceAtMost(COMPACT_LINE_HARD_CAP_DP) else rawTotal
+        val pillH = (safeHoleH + 3f).coerceIn(36f, 38f)
+        return CompactSlotMetrics(
+            leftSlotDp = slot,
+            centerSpacerDp = spacer,
+            rightSlotDp = slot,
+            outerPadDp = OUTER_PAD_DP,
+            innerSafetyInsetDp = INNER_SAFETY_INSET_DP,
+            totalWidthDp = totalW,
+            pillHeightDp = pillH,
+            isVerticalLandscape = false
         )
     }
 
@@ -355,14 +391,20 @@ object DeadZoneGeometry {
         val marginPx = (REQUIRED_MARGIN_DP * density).toInt()
 
         val cutoutPx: Rect = if (bounding != null) {
-            // Apply tiny user fine-tuning calibration offset while preserving real measured dimensions
+            // Apply user fine-tuning calibration offset AND custom width/height overrides around centerX (§10)
             val userDx = (settings.cutoutXOffsetDp * density).toInt()
             val userDy = if (!isLandscape) (settings.cutoutYOffsetDp * density).toInt() else 0
+            val customW = abs(settings.cutoutWidthDp - 27f) > 0.5f
+            val customH = abs(settings.cutoutHeightDp - 34f) > 0.5f
+            val targetW = if (customW) (settings.cutoutWidthDp * density).toInt().coerceAtLeast((14 * density).toInt()) else bounding.width()
+            val targetH = if (customH) (settings.cutoutHeightDp * density).toInt().coerceAtLeast((14 * density).toInt()) else bounding.height()
+            val cx = bounding.centerX() + userDx
+            val top = bounding.top + userDy
             Rect(
-                bounding.left + userDx,
-                bounding.top + userDy,
-                bounding.right + userDx,
-                bounding.bottom + userDy
+                cx - targetW / 2,
+                top,
+                cx + targetW / 2,
+                top + targetH
             )
         } else {
             val wPx = (settings.cutoutWidthDp * density).toInt().coerceAtLeast((24 * density).toInt())

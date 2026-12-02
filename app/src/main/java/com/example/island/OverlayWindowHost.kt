@@ -21,9 +21,15 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -49,6 +55,9 @@ import com.example.system.PillStyle
 import com.example.system.PillSwipeAction
 import com.example.system.WhenIdleMode
 import com.example.ui.theme.DynamicIslandTheme
+import com.example.ui.theme.LocalAppBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -237,20 +246,31 @@ class OverlayWindowHost(
                 val liveZone by liveExclusionZone.collectAsState()
                 val blurSupported by crossWindowBlurSupported.collectAsState()
                 DynamicIslandTheme(darkTheme = true, dynamicColor = false) {
-                    IslandOverlayRoot(
-                        app = app,
-                        exclusionZone = liveZone ?: DeadZoneGeometry.measureLive(uiCtx, latestSettings),
-                        crossWindowBlurSupported = blurSupported,
-                        pullDownProgressProvider = { pullDownFractionState.floatValue },
-                        isPillPressedProvider = { pillPressedState.value },
-                        onRequestHaptic = { performSelectionHaptic() },
-                        onOpenAppSettings = {
-                            val i = Intent(serviceContext, MainActivity::class.java).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            runCatching { serviceContext.startActivity(i) }
+                    val overlayBackdrop = rememberLayerBackdrop()
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .layerBackdrop(overlayBackdrop)
+                                .background(ComposeColor.Transparent)
+                        )
+                        CompositionLocalProvider(LocalAppBackdrop provides overlayBackdrop) {
+                            IslandOverlayRoot(
+                                app = app,
+                                exclusionZone = liveZone ?: DeadZoneGeometry.measureLive(uiCtx, latestSettings),
+                                crossWindowBlurSupported = blurSupported,
+                                pullDownProgressProvider = { pullDownFractionState.floatValue },
+                                isPillPressedProvider = { pillPressedState.value },
+                                onRequestHaptic = { performSelectionHaptic() },
+                                onOpenAppSettings = {
+                                    val i = Intent(serviceContext, MainActivity::class.java).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    runCatching { serviceContext.startActivity(i) }
+                                }
+                            )
                         }
-                    )
+                    }
                 }
             }
         }
@@ -306,8 +326,8 @@ class OverlayWindowHost(
                 val absX = kotlin.math.abs(velocityX)
                 val absY = kotlin.math.abs(velocityY)
                 val sensitivity = latestSettings.gestureSensitivity.coerceIn(0.5f, 1.5f)
-                val xThreshold = (420f / sensitivity)
-                val yThreshold = (500f / sensitivity)
+                val xThreshold = (190f / sensitivity)
+                val yThreshold = (210f / sensitivity)
                 if (absX > absY && absX > xThreshold) {
                     performSelectionHaptic()
                     val isLeft = velocityX < 0f
@@ -329,17 +349,25 @@ class OverlayWindowHost(
             }
         })
 
+        var downRawX = 0f
         var downRawY = 0f
+        var lastVolStepX = 0f
+        var handledHorizontalDrag = false
         var isPullingDown = false
-        val pullThresholdPx = 46f * density
+        val pullThresholdPx = 38f * density
+        val horizSwipeThresholdPx = 32f * density
+        val volStepPx = 22f * density
         val invisibleTouch = View(uiCtx).apply {
             setBackgroundColor(android.graphics.Color.TRANSPARENT)
             setOnTouchListener { _, event ->
-                gestureDetector.onTouchEvent(event)
+                val detectorHandled = gestureDetector.onTouchEvent(event)
                 if (!latestState.isSelectModeActive) {
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
+                            downRawX = event.rawX
                             downRawY = event.rawY
+                            lastVolStepX = event.rawX
+                            handledHorizontalDrag = false
                             isPullingDown = false
                             pillPressedState.value = true
                             performSelectionHaptic(lightPress = true)
@@ -347,11 +375,22 @@ class OverlayWindowHost(
                             app.islandController.setDwellPaused(DwellPauseReason.TOUCH, true)
                         }
                         MotionEvent.ACTION_MOVE -> {
-                            val dy = (event.rawY - downRawY).coerceAtLeast(0f)
-                            if (dy > 14f * density) {
+                            val dxFromDown = event.rawX - downRawX
+                            val dyFromDown = (event.rawY - downRawY).coerceAtLeast(0f)
+                            val horizontalDragVolume = latestSettings.pillSwipeLeftGesture == PillSwipeAction.VOLUME ||
+                                latestSettings.pillSwipeRightGesture == PillSwipeAction.VOLUME
+                            if (horizontalDragVolume && kotlin.math.abs(dxFromDown) > kotlin.math.abs(event.rawY - downRawY) &&
+                                kotlin.math.abs(event.rawX - lastVolStepX) >= volStepPx
+                            ) {
+                                handledHorizontalDrag = true
+                                pillPressedState.value = false
+                                val stepLeft = event.rawX < lastVolStepX
+                                lastVolStepX = event.rawX
+                                executePillSwipeAction(app, PillSwipeAction.VOLUME, isLeft = stepLeft)
+                            } else if (dyFromDown > 12f * density && dyFromDown >= kotlin.math.abs(dxFromDown)) {
                                 isPullingDown = true
                                 pillPressedState.value = false
-                                pullDownFractionState.floatValue = (dy / (110f * density)).coerceIn(0f, 1f)
+                                pullDownFractionState.floatValue = (dyFromDown / (96f * density)).coerceIn(0f, 1f)
                             }
                         }
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -364,6 +403,15 @@ class OverlayWindowHost(
                                 if (dy >= pullThresholdPx) {
                                     performSelectionHaptic()
                                     app.islandController.openFromPill(latestSettings.twoStageOpen)
+                                }
+                            } else if (!detectorHandled && !handledHorizontalDrag) {
+                                val dx = event.rawX - downRawX
+                                val dy = event.rawY - downRawY
+                                if (kotlin.math.abs(dx) >= horizSwipeThresholdPx && kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                                    performSelectionHaptic()
+                                    val isLeft = dx < 0f
+                                    val action = if (isLeft) latestSettings.pillSwipeLeftGesture else latestSettings.pillSwipeRightGesture
+                                    executePillSwipeAction(app, action, isLeft = isLeft)
                                 }
                             }
                         }
@@ -473,18 +521,23 @@ class OverlayWindowHost(
 
         val isInteractive = state.mode == IslandMode.EXPANDED ||
             state.mode == IslandMode.MEDIUM ||
+            state.mode == IslandMode.LINE ||
             state.ocrSelection != null ||
             state.isFlashlightCardOpen ||
             state.approvalPrompt != null
         val needsIme = isInteractive && state.needsKeyboardFocus
 
-        // Apply hardware cross-window blur strictly behind active translucent MEDIUM / EXPANDED glass cards
-        // so the home screen stays 100% sharp in IDLE/COMPACT/SPLIT status bar modes.
-        val isGlassCard = (state.mode == IslandMode.MEDIUM || state.mode == IslandMode.EXPANDED) &&
-            !settings.solidFallback &&
+        // §1 & §9: Enable hardware cross-window blur across active translucent glass states,
+        // keeping CAMERA_ONLY idle and Alert / NotificationPreview crisp and sharp.
+        val isAlertOrNotifPrimary = state.primaryActivity is IslandActivity.Alert ||
+            state.primaryActivity is IslandActivity.NotificationPreview
+        val isIdleNonInfo = state.mode == IslandMode.IDLE && settings.whenIdleMode != WhenIdleMode.INFO_PILL
+        val useCrossBlur = !settings.solidFallback &&
             !settings.reduceGlass &&
-            settings.pillStyle != PillStyle.BLACK
-        val useCrossBlur = isGlassCard
+            settings.pillStyle != PillStyle.BLACK &&
+            !isIdleNonInfo &&
+            !(state.mode == IslandMode.IDLE && settings.whenIdleMode == WhenIdleMode.HIDDEN) &&
+            !isAlertOrNotifPrimary
 
         var flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
@@ -504,7 +557,9 @@ class OverlayWindowHost(
             flags = flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
         }
 
-        val blurRadius = if (useCrossBlur) 28 else 0
+        val blurRadius = if (useCrossBlur) {
+            if (settings.pillStyle == PillStyle.APPLE_GLASS) 26 else 22
+        } else 0
 
         val sig = "$flags:$blurRadius"
         if (lastDrawingSignature != sig) {
@@ -558,6 +613,7 @@ class OverlayWindowHost(
 
         val hideTouchWindow = state.mode == IslandMode.EXPANDED ||
             state.mode == IslandMode.MEDIUM ||
+            state.mode == IslandMode.LINE ||
             state.ocrSelection != null ||
             state.isFlashlightCardOpen ||
             state.approvalPrompt != null
@@ -575,7 +631,7 @@ class OverlayWindowHost(
         val metrics = if (isMusicPrimary) {
             DeadZoneGeometry.musicCompactPillMetrics(zone.holeWidthDp, zone.holeHeightDp, zone.isLandscape)
         } else {
-            DeadZoneGeometry.compactSlotMetrics(
+            DeadZoneGeometry.compactLineMetrics(
                 holeWidthDp = zone.holeWidthDp,
                 holeHeightDp = zone.holeHeightDp,
                 isLandscape = zone.isLandscape,
@@ -585,7 +641,8 @@ class OverlayWindowHost(
         val idleCameraMetrics = DeadZoneGeometry.idleCameraPillMetrics(
             holeWidthDp = zone.holeWidthDp,
             holeHeightDp = zone.holeHeightDp,
-            appleWidth = settings.appleWidthIdlePill
+            appleWidth = settings.appleWidthIdlePill,
+            ringDiameterDp = settings.idleRingDiameterDp
         )
 
         if (!zone.isLandscape) {
@@ -597,6 +654,7 @@ class OverlayWindowHost(
             val pillWidthDp = when (state.mode) {
                 IslandMode.IDLE -> idleWidthDp
                 IslandMode.COMPACT -> metrics.totalWidthDp
+                IslandMode.LINE -> DeadZoneGeometry.LINE_WIDTH_DP
                 IslandMode.SPLIT -> metrics.totalWidthDp + 48f
                 IslandMode.MEDIUM -> DeadZoneGeometry.MEDIUM_MAX_WIDTH_DP
                 IslandMode.EXPANDED -> DeadZoneGeometry.FULL_MAX_WIDTH_DP

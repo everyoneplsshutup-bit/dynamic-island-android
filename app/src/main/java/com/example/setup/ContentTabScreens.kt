@@ -41,14 +41,17 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notifications
@@ -59,6 +62,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -92,6 +96,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -134,6 +141,7 @@ fun NotesTabScreen(
     val memoState by app.voiceMemoManager.uiState.collectAsState()
 
     var filterMode by remember { mutableIntStateOf(0) } // 0=Notes, 1=Clips, 2=Memos
+    var pinnedOnly by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var editingNote by remember { mutableStateOf<NoteEntity?>(null) }
     var showNoteDialog by remember { mutableStateOf(false) }
@@ -147,10 +155,11 @@ fun NotesTabScreen(
         }
     }
 
-    val filteredNotes = remember(notes, searchQuery) {
+    val filteredNotes = remember(notes, searchQuery, pinnedOnly) {
         val q = searchQuery.trim()
-        if (q.isEmpty()) notes else notes.filter {
-            it.title.contains(q, ignoreCase = true) || it.content.contains(q, ignoreCase = true)
+        notes.filter { n ->
+            (!pinnedOnly || n.isPinned) &&
+                (q.isEmpty() || n.title.contains(q, ignoreCase = true) || n.content.contains(q, ignoreCase = true))
         }
     }
     val filteredClips = remember(clips, searchQuery) {
@@ -158,7 +167,36 @@ fun NotesTabScreen(
         if (q.isEmpty()) clips else clips.filter { it.content.contains(q, ignoreCase = true) }
     }
 
+    val notesAccent = MaterialTheme.colorScheme.primary
     ObsidianCrimsonBackground(modifier = modifier) {
+        // Subtle sweeping crimson energy waves behind header & bottom-right FAB matching youtubers742-notes.png
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val topWave = Path().apply {
+                moveTo(0f, h * 0.145f)
+                cubicTo(w * 0.35f, h * 0.185f, w * 0.68f, h * 0.115f, w, h * 0.155f)
+            }
+            drawPath(
+                path = topWave,
+                brush = Brush.horizontalGradient(
+                    colors = listOf(notesAccent.copy(alpha = 0.08f), notesAccent.copy(alpha = 0.72f), Color.White.copy(alpha = 0.65f), notesAccent.copy(alpha = 0.15f))
+                ),
+                style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round)
+            )
+            val botWave = Path().apply {
+                moveTo(w * 0.35f, h * 0.90f)
+                cubicTo(w * 0.62f, h * 0.87f, w * 0.82f, h * 0.78f, w, h * 0.74f)
+            }
+            drawPath(
+                path = botWave,
+                brush = Brush.horizontalGradient(
+                    colors = listOf(Color.Transparent, notesAccent.copy(alpha = 0.45f), Color.White.copy(alpha = 0.40f))
+                ),
+                style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+            )
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -212,18 +250,34 @@ fun NotesTabScreen(
                 }
             )
 
-            // Search bar matching mockup
+            // Search bar matching youtubers742-notes.png ("Search notes" + filter toggle)
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Search notes & clips", color = IslandColors.TextSecondary) },
+                placeholder = { Text("Search notes", color = IslandColors.TextSecondary) },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = IslandColors.TextSecondary) },
+                trailingIcon = {
+                    IconButton(onClick = {
+                        pinnedOnly = !pinnedOnly
+                        Toast.makeText(
+                            context,
+                            if (pinnedOnly) "Showing pinned notes only" else "Showing all notes",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }) {
+                        Icon(
+                            imageVector = Icons.Filled.FilterList,
+                            contentDescription = "Filter pinned notes",
+                            tint = if (pinnedOnly) notesAccent else IslandColors.TextSecondary
+                        )
+                    }
+                },
                 singleLine = true,
                 shape = CircleShape,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedContainerColor = IslandColors.ObsidianCardElevated,
-                    unfocusedContainerColor = IslandColors.ObsidianCard,
-                    focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f),
+                    unfocusedContainerColor = IslandColors.ObsidianCard.copy(alpha = 0.90f),
+                    focusedBorderColor = notesAccent.copy(alpha = 0.72f),
                     unfocusedBorderColor = Color.White.copy(alpha = 0.16f),
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White
@@ -235,8 +289,7 @@ fun NotesTabScreen(
 
             Spacer(Modifier.height(10.dp))
 
-            // 3-mode glass segmented pill bar (Notes / Clips / Memos)
-            val notesAccent = MaterialTheme.colorScheme.primary
+            // Compact Notes / Clips / Memos selector pill
             ObsidianGlassCard(
                 cornerRadius = 28.dp,
                 contentPadding = PaddingValues(4.dp),
@@ -258,7 +311,7 @@ fun NotesTabScreen(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .weight(1f)
-                                .height(40.dp)
+                                .height(38.dp)
                                 .clip(CircleShape)
                                 .background(
                                     if (active) Brush.horizontalGradient(listOf(notesAccent.copy(alpha = 0.28f), notesAccent.copy(alpha = 0.16f)))
@@ -291,7 +344,7 @@ fun NotesTabScreen(
                             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
                                 CrimsonSquircleIcon(icon = Icons.Filled.Description, size = 56.dp, iconSize = 28.dp)
                                 Spacer(Modifier.height(12.dp))
-                                Text("No notes yet", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                                Text(if (pinnedOnly) "No pinned notes" else "No notes yet", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                                 Spacer(Modifier.height(4.dp))
                                 Text("Tap + to write your first note on-device.", color = IslandColors.TextSecondary, fontSize = 13.sp)
                             }
@@ -304,7 +357,16 @@ fun NotesTabScreen(
                         ) {
                             items(filteredNotes, key = { it.id }) { note ->
                                 var itemMenu by remember { mutableStateOf(false) }
+                                val noteIcon = when {
+                                    note.isPinned -> Icons.Filled.PushPin
+                                    note.title.contains("idea", ignoreCase = true) -> Icons.Filled.Lightbulb
+                                    note.title.contains("goal", ignoreCase = true) || note.title.contains("list", ignoreCase = true) -> Icons.Filled.Checklist
+                                    note.title.contains("remind", ignoreCase = true) -> Icons.Filled.Star
+                                    else -> Icons.Filled.Description
+                                }
                                 ObsidianGlassCard(
+                                    cornerRadius = 20.dp,
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                                     highlighted = note.isPinned,
                                     onClick = {
                                         editingNote = note
@@ -313,8 +375,9 @@ fun NotesTabScreen(
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         CrimsonSquircleIcon(
-                                            icon = if (note.isPinned) Icons.Filled.PushPin else Icons.Filled.Description,
-                                            size = 44.dp
+                                            icon = noteIcon,
+                                            size = 46.dp,
+                                            iconSize = 22.dp
                                         )
                                         Spacer(Modifier.width(12.dp))
                                         Column(modifier = Modifier.weight(1f)) {

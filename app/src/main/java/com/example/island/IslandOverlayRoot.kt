@@ -160,6 +160,9 @@ import com.example.ui.theme.MotionTokens
 import com.example.ui.theme.WavyProgressBar
 import com.example.ui.theme.islandGlassChrome
 import com.example.ui.theme.metaballParentLayer
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur as backdropBlur
+import com.kyant.backdrop.effects.lens
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -237,20 +240,21 @@ private fun DrawScope.drawMorphCapsuleChrome(
 
     val isLiquid = effectiveStyle == PillStyle.LIQUID_GLASS
     val d = glassDensity.coerceIn(0f, 1f)
-    val targetBaseAlpha = if (isLiquid) (0.58f + d * 0.24f).coerceIn(0.58f, 0.82f) else (0.68f + d * 0.20f).coerceIn(0.68f, 0.88f)
-    val obsidianUnderlayAlpha = 0.96f * (1f - g) + targetBaseAlpha * g
+    val targetBaseAlpha = if (isLiquid) (0.16f + d * 0.16f).coerceIn(0.16f, 0.34f) else (0.68f + d * 0.20f).coerceIn(0.68f, 0.88f)
+    val obsidianUnderlayAlpha = if (isLiquid) (0.72f * (1f - g) + targetBaseAlpha * g) else (0.94f * (1f - g) + targetBaseAlpha * g)
+    val underlayColor = if (isLiquid) Color(0xFF1A2230) else IslandColors.PillBlack
 
-    // Continuous obsidian core smoothly liquefies into translucent glass so card never vanishes mid-morph
+    // Continuous core smoothly liquefies into translucent glass so background/blur shines through
     drawRoundRect(
-        color = IslandColors.PillBlack.copy(alpha = obsidianUnderlayAlpha),
+        color = underlayColor.copy(alpha = obsidianUnderlayAlpha),
         topLeft = Offset(left, 0f),
         size = Size(w, h),
         cornerRadius = corner
     )
 
     if (g > 0.01f) {
-        val topTintAlpha = if (isLiquid) (0.16f + d * 0.08f) else 0.12f
-        val botTintAlpha = if (isLiquid) (0.12f + d * 0.06f) else 0.07f
+        val topTintAlpha = if (isLiquid) (0.12f + d * 0.08f) else 0.12f
+        val botTintAlpha = if (isLiquid) (0.08f + d * 0.06f) else 0.07f
         drawRoundRect(
             brush = Brush.verticalGradient(
                 colors = listOf(
@@ -408,13 +412,7 @@ fun IslandOverlayRoot(
                 holeHeightDp = holeH,
                 isLandscape = exclusionZone.isLandscape
             )
-            is IslandActivity.Alert -> DeadZoneGeometry.compactSlotMetrics(
-                holeWidthDp = holeW,
-                holeHeightDp = holeH,
-                isLandscape = exclusionZone.isLandscape,
-                slotWidthDp = maxOf(settings.pillSizePreset.slotWidthDp, 112f)
-            )
-            else -> DeadZoneGeometry.compactSlotMetrics(
+            else -> DeadZoneGeometry.compactLineMetrics(
                 holeWidthDp = holeW,
                 holeHeightDp = holeH,
                 isLandscape = exclusionZone.isLandscape,
@@ -422,8 +420,13 @@ fun IslandOverlayRoot(
             )
         }
     }
-    val idleMetrics = remember(holeW, holeH, settings.appleWidthIdlePill) {
-        DeadZoneGeometry.idleCameraPillMetrics(holeW, holeH, appleWidth = settings.appleWidthIdlePill)
+    val idleMetrics = remember(holeW, holeH, settings.appleWidthIdlePill, settings.idleRingDiameterDp) {
+        DeadZoneGeometry.idleCameraPillMetrics(
+            holeWidthDp = holeW,
+            holeHeightDp = holeH,
+            appleWidth = settings.appleWidthIdlePill,
+            ringDiameterDp = settings.idleRingDiameterDp
+        )
     }
     val idleWidthDp = remember(settings.whenIdleMode, compactMetrics.totalWidthDp, idleMetrics.widthDp) {
         when (settings.whenIdleMode) {
@@ -436,6 +439,13 @@ fun IslandOverlayRoot(
             WhenIdleMode.INFO_PILL -> compactMetrics.pillHeightDp
             WhenIdleMode.CAMERA_ONLY, WhenIdleMode.HIDDEN -> idleMetrics.heightDp
         }
+    }
+    val lineTargetWidthDp = remember(exclusionZone.screenWidthPx, exclusionZone.density, holeW) {
+        DeadZoneGeometry.boundedCardWidthDp(
+            screenWidthPx = exclusionZone.screenWidthPx,
+            density = exclusionZone.density,
+            desiredMaxDp = maxOf(DeadZoneGeometry.LINE_WIDTH_DP, holeW + 148f)
+        )
     }
     val mediumTargetWidthDp = remember(exclusionZone.screenWidthPx, exclusionZone.density) {
         DeadZoneGeometry.boundedCardWidthDp(
@@ -463,23 +473,34 @@ fun IslandOverlayRoot(
         when {
             effectiveStyle == AnimationStyle.NONE -> snap()
             targetState == IslandMode.IDLE || targetState == IslandMode.COMPACT || targetState == IslandMode.SPLIT -> {
-                if (initialState == IslandMode.EXPANDED || initialState == IslandMode.MEDIUM) {
-                    MotionTokens.collapseSpec(effectiveStyle, durationScale)
+                if (initialState == IslandMode.EXPANDED || initialState == IslandMode.MEDIUM || initialState == IslandMode.LINE) {
+                    MotionTokens.round7CloseSpec(effectiveStyle, durationScale)
                 } else {
                     MotionTokens.pillMorphSpec(effectiveStyle, durationScale)
                 }
             }
+            targetState == IslandMode.LINE -> {
+                if (initialState == IslandMode.EXPANDED || initialState == IslandMode.MEDIUM) {
+                    MotionTokens.round7CloseSpec(effectiveStyle, durationScale)
+                } else {
+                    MotionTokens.round7OpenSpec(effectiveStyle, durationScale)
+                }
+            }
             targetState == IslandMode.MEDIUM -> {
                 if (initialState == IslandMode.EXPANDED) {
-                    MotionTokens.collapseSpec(effectiveStyle, durationScale)
+                    MotionTokens.round7CloseSpec(effectiveStyle, durationScale)
                 } else {
-                    MotionTokens.idleToMediumSpec(effectiveStyle, elasticity, durationScale)
+                    MotionTokens.round7OpenSpec(effectiveStyle, durationScale)
                 }
             }
             targetState == IslandMode.EXPANDED -> {
-                MotionTokens.openingEffectSpec(settings.openingEffect, effectiveStyle, elasticity, durationScale)
+                if (settings.openingEffect == com.example.system.OpeningEffect.SPRING) {
+                    MotionTokens.round7OpenSpec(effectiveStyle, durationScale)
+                } else {
+                    MotionTokens.openingEffectSpec(settings.openingEffect, effectiveStyle, elasticity, durationScale)
+                }
             }
-            else -> MotionTokens.spatialDefault(effectiveStyle, elasticity, durationScale)
+            else -> MotionTokens.round7OpenSpec(effectiveStyle, durationScale)
         }
     }
 
@@ -491,6 +512,7 @@ fun IslandOverlayRoot(
             IslandMode.IDLE -> idleWidthDp
             IslandMode.COMPACT -> compactMetrics.totalWidthDp
             IslandMode.SPLIT -> compactMetrics.totalWidthDp + 44f
+            IslandMode.LINE -> lineTargetWidthDp
             IslandMode.MEDIUM -> mediumTargetWidthDp
             IslandMode.EXPANDED -> fullTargetWidthDp
         }
@@ -502,6 +524,7 @@ fun IslandOverlayRoot(
         when (mode) {
             IslandMode.IDLE -> idleHeightDp
             IslandMode.COMPACT, IslandMode.SPLIT -> compactMetrics.pillHeightDp
+            IslandMode.LINE -> DeadZoneGeometry.LINE_HEIGHT_DP
             IslandMode.MEDIUM -> measuredMediumHeightDp.coerceIn(DeadZoneGeometry.MEDIUM_MIN_HEIGHT_DP, DeadZoneGeometry.MEDIUM_MAX_HEIGHT_DP)
             IslandMode.EXPANDED -> measuredExpandedHeightDp.coerceIn(220f, DeadZoneGeometry.FULL_MAX_HEIGHT_DP)
         }
@@ -513,6 +536,7 @@ fun IslandOverlayRoot(
         when (mode) {
             IslandMode.IDLE -> idleHeightDp * 0.5f
             IslandMode.COMPACT, IslandMode.SPLIT -> compactMetrics.pillHeightDp * 0.5f
+            IslandMode.LINE -> DeadZoneGeometry.LINE_HEIGHT_DP * 0.5f
             IslandMode.MEDIUM -> IslandColors.MediumOuterRadius.value
             IslandMode.EXPANDED -> IslandColors.ExpandedOuterRadius.value
         }
@@ -522,7 +546,7 @@ fun IslandOverlayRoot(
         label = "morph_pos_y"
     ) { mode ->
         when (mode) {
-            IslandMode.IDLE, IslandMode.COMPACT, IslandMode.SPLIT -> 0f
+            IslandMode.IDLE, IslandMode.COMPACT, IslandMode.SPLIT, IslandMode.LINE -> 0f
             IslandMode.MEDIUM, IslandMode.EXPANDED -> if (exclusionZone.isLandscape) cardTopClearanceDp else 0f
         }
     }
@@ -533,49 +557,56 @@ fun IslandOverlayRoot(
         },
         label = "glass_alpha"
     ) { mode ->
-        if (mode == IslandMode.MEDIUM || mode == IslandMode.EXPANDED) 1f else 0f
+        if (mode == IslandMode.LINE || mode == IslandMode.MEDIUM || mode == IslandMode.EXPANDED) 1f else 0f
     }
 
-    // Staggered Apple choreography: Header -> Body -> Bottom Chooser (fast clear on collapse)
-    val headerRevealState = morphTransition.animateFloat(
-        transitionSpec = {
-            when {
-                effectiveStyle == AnimationStyle.NONE -> snap()
-                targetState == IslandMode.EXPANDED || targetState == IslandMode.MEDIUM ->
-                    tween(durationMillis = (200 / durationScale).toInt().coerceIn(80, 320), delayMillis = 70, easing = FastOutSlowInEasing)
-                else -> tween(durationMillis = (95 / durationScale).toInt().coerceIn(40, 140), easing = FastOutLinearInEasing)
-            }
+    // Round 7 Content Handover (>=85% container morph progress) & ultra-crisp <=32ms collapse exit
+    val targetContainerHeightDp = when (state.mode) {
+        IslandMode.LINE -> DeadZoneGeometry.LINE_HEIGHT_DP
+        IslandMode.MEDIUM -> measuredMediumHeightDp.coerceIn(DeadZoneGeometry.MEDIUM_MIN_HEIGHT_DP, DeadZoneGeometry.MEDIUM_MAX_HEIGHT_DP)
+        IslandMode.EXPANDED -> measuredExpandedHeightDp.coerceIn(220f, DeadZoneGeometry.FULL_MAX_HEIGHT_DP)
+        else -> 1f
+    }
+    val targetContainerWidthDp = when (state.mode) {
+        IslandMode.LINE -> lineTargetWidthDp
+        IslandMode.MEDIUM -> mediumTargetWidthDp
+        IslandMode.EXPANDED -> fullTargetWidthDp
+        else -> 1f
+    }
+    val isOpenContainerTarget = state.mode == IslandMode.LINE || state.mode == IslandMode.MEDIUM || state.mode == IslandMode.EXPANDED
+    val handoverReached = !isOpenContainerTarget ||
+        state.mode == IslandMode.LINE ||
+        effectiveStyle == AnimationStyle.NONE ||
+        (morphHeightDpState.value / targetContainerHeightDp.coerceAtLeast(1f)) >= MotionTokens.HANDOVER_FRACTION_THRESHOLD ||
+        (morphWidthDpState.value / targetContainerWidthDp.coerceAtLeast(1f)) >= MotionTokens.HANDOVER_FRACTION_THRESHOLD
+
+    val headerRevealState = animateFloatAsState(
+        targetValue = if (isOpenContainerTarget && handoverReached) 1f else 0f,
+        animationSpec = when {
+            effectiveStyle == AnimationStyle.NONE -> snap()
+            isOpenContainerTarget -> MotionTokens.round7HandoverSpec(effectiveStyle, durationScale)
+            else -> tween(durationMillis = MotionTokens.CLOSE_CONTENT_FADE_MS, easing = FastOutLinearInEasing)
         },
         label = "header_reveal"
-    ) { mode ->
-        if (mode == IslandMode.MEDIUM || mode == IslandMode.EXPANDED) 1f else 0f
-    }
-    val bodyRevealState = morphTransition.animateFloat(
-        transitionSpec = {
-            when {
-                effectiveStyle == AnimationStyle.NONE -> snap()
-                targetState == IslandMode.EXPANDED || targetState == IslandMode.MEDIUM ->
-                    tween(durationMillis = (260 / durationScale).toInt().coerceIn(100, 380), delayMillis = 140, easing = MotionTokens.ContentCrossfadeEasing)
-                else -> tween(durationMillis = (85 / durationScale).toInt().coerceIn(40, 130), easing = FastOutLinearInEasing)
-            }
+    )
+    val bodyRevealState = animateFloatAsState(
+        targetValue = if (isOpenContainerTarget && handoverReached) 1f else 0f,
+        animationSpec = when {
+            effectiveStyle == AnimationStyle.NONE -> snap()
+            isOpenContainerTarget -> MotionTokens.round7HandoverSpec(effectiveStyle, durationScale)
+            else -> tween(durationMillis = MotionTokens.CLOSE_CONTENT_FADE_MS, easing = FastOutLinearInEasing)
         },
         label = "body_reveal"
-    ) { mode ->
-        if (mode == IslandMode.MEDIUM || mode == IslandMode.EXPANDED) 1f else 0f
-    }
-    val chooserRevealState = morphTransition.animateFloat(
-        transitionSpec = {
-            when {
-                effectiveStyle == AnimationStyle.NONE -> snap()
-                targetState == IslandMode.EXPANDED ->
-                    tween(durationMillis = (240 / durationScale).toInt().coerceIn(90, 360), delayMillis = 200, easing = MotionTokens.ContentCrossfadeEasing)
-                else -> tween(durationMillis = (75 / durationScale).toInt().coerceIn(35, 110), easing = FastOutLinearInEasing)
-            }
+    )
+    val chooserRevealState = animateFloatAsState(
+        targetValue = if (state.mode == IslandMode.EXPANDED && handoverReached) 1f else 0f,
+        animationSpec = when {
+            effectiveStyle == AnimationStyle.NONE -> snap()
+            state.mode == IslandMode.EXPANDED -> MotionTokens.round7HandoverSpec(effectiveStyle, durationScale)
+            else -> tween(durationMillis = MotionTokens.CLOSE_CONTENT_FADE_MS, easing = FastOutLinearInEasing)
         },
         label = "chooser_reveal"
-    ) { mode ->
-        if (mode == IslandMode.EXPANDED) 1f else 0f
-    }
+    )
 
     val isPressedNow = isPillPressedProvider()
     val pressScaleState = animateFloatAsState(
@@ -603,10 +634,14 @@ fun IslandOverlayRoot(
 
     val isCalibratedOrPreview = settings.calibrationConfirmed || state.isCalibrationPreview
     val showExpandedCard = state.mode == IslandMode.EXPANDED ||
-        (effectiveStyle != AnimationStyle.NONE && morphTransition.currentState == IslandMode.EXPANDED && state.mode != IslandMode.MEDIUM)
+        (effectiveStyle != AnimationStyle.NONE && morphTransition.currentState == IslandMode.EXPANDED && state.mode != IslandMode.MEDIUM && state.mode != IslandMode.LINE)
     val showMediumStage = !showExpandedCard && (
         state.mode == IslandMode.MEDIUM ||
-            (effectiveStyle != AnimationStyle.NONE && morphTransition.currentState == IslandMode.MEDIUM)
+            (effectiveStyle != AnimationStyle.NONE && morphTransition.currentState == IslandMode.MEDIUM && state.mode != IslandMode.LINE)
+        )
+    val showLineStage = !showExpandedCard && !showMediumStage && (
+        state.mode == IslandMode.LINE ||
+            (effectiveStyle != AnimationStyle.NONE && morphTransition.currentState == IslandMode.LINE)
         )
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -634,7 +669,7 @@ fun IslandOverlayRoot(
             }
         }
 
-        if (state.mode == IslandMode.EXPANDED || state.mode == IslandMode.MEDIUM) {
+        if (state.mode == IslandMode.EXPANDED || state.mode == IslandMode.MEDIUM || state.mode == IslandMode.LINE) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -675,7 +710,7 @@ fun IslandOverlayRoot(
                         if (dragY < -44f) {
                             onRequestHaptic()
                             when (state.mode) {
-                                IslandMode.EXPANDED, IslandMode.MEDIUM -> app.islandController.collapse()
+                                IslandMode.EXPANDED, IslandMode.MEDIUM, IslandMode.LINE -> app.islandController.collapse()
                                 IslandMode.COMPACT, IslandMode.SPLIT -> {
                                     val p = state.primaryActivity
                                     if (p is IslandActivity.NotificationPreview || p is IslandActivity.Alert) {
@@ -694,6 +729,29 @@ fun IslandOverlayRoot(
             Modifier
         }
 
+        val morphBackdrop = LocalAppBackdrop.current
+        val morphBackdropMod = if (
+            morphBackdrop != null &&
+            effectivePillStyle == PillStyle.LIQUID_GLASS &&
+            !settings.reduceGlass &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        ) {
+            Modifier.drawBackdrop(
+                backdrop = morphBackdrop,
+                shape = { morphCapsuleShape },
+                effects = {
+                    backdropBlur(radius = 12.dp.toPx())
+                    lens(
+                        refractionHeight = 18.dp.toPx(),
+                        refractionAmount = 32.dp.toPx(),
+                        depthEffect = true
+                    )
+                }
+            )
+        } else {
+            Modifier
+        }
+
         Box(
             modifier = Modifier
                 .align(anchorAlign)
@@ -702,7 +760,7 @@ fun IslandOverlayRoot(
             contentAlignment = anchorAlign
         ) {
             when {
-                !isCalibratedOrPreview && state.mode != IslandMode.EXPANDED && state.mode != IslandMode.MEDIUM -> {
+                !isCalibratedOrPreview && state.mode != IslandMode.EXPANDED && state.mode != IslandMode.MEDIUM && state.mode != IslandMode.LINE -> {
                     IdlePillView(
                         settings = settings,
                         state = state,
@@ -729,6 +787,7 @@ fun IslandOverlayRoot(
                                 clip = true
                                 translationY = pull * 16f
                             }
+                            .then(morphBackdropMod)
                             .drawBehind {
                                 drawMorphCapsuleChrome(
                                     widthDp = morphWidthDpState.value,
@@ -788,6 +847,7 @@ fun IslandOverlayRoot(
                                 clip = true
                                 translationY = pull * 16f
                             }
+                            .then(morphBackdropMod)
                             .drawBehind {
                                 drawMorphCapsuleChrome(
                                     widthDp = morphWidthDpState.value,
@@ -823,6 +883,53 @@ fun IslandOverlayRoot(
                             drawOwnChrome = false,
                             headerAlphaProvider = { headerRevealState.value.coerceIn(0f, 1f) },
                             bodyAlphaProvider = { bodyRevealState.value.coerceIn(0f, 1f) },
+                            onRequestHaptic = onRequestHaptic
+                        )
+                    }
+                }
+
+                showLineStage -> {
+                    Box(
+                        modifier = Modifier
+                            .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
+                            .graphicsLayer {
+                                val pull = pullDownProgressProvider()
+                                val press = pressScaleState.value
+                                val uniformPull = 1f + pull * 0.04f
+                                transformOrigin = TransformOrigin(0.5f, 0f)
+                                scaleX = press * uniformPull
+                                scaleY = press * uniformPull
+                                shape = morphCapsuleShape
+                                clip = true
+                                translationY = pull * 16f
+                            }
+                            .then(morphBackdropMod)
+                            .drawBehind {
+                                drawMorphCapsuleChrome(
+                                    widthDp = morphWidthDpState.value,
+                                    heightDp = morphHeightDpState.value,
+                                    radiusDp = morphRadiusDpState.value,
+                                    glassAlpha = glassAlphaState.value,
+                                    pillStyle = effectivePillStyle,
+                                    glassDensity = settings.glassDensity,
+                                    reduceGlass = settings.reduceGlass,
+                                    solidFallback = settings.solidFallback,
+                                    accentColor = accentColor,
+                                    isHighlighted = state.isDragOverIsland
+                                )
+                            }
+                    ) {
+                        LineExpandedPillView(
+                            app = app,
+                            state = state,
+                            settings = settings,
+                            exclusionZone = exclusionZone,
+                            targetWidthDp = lineTargetWidthDp,
+                            accentColor = accentColor,
+                            musicAccent = musicAccent,
+                            mediaState = mediaState,
+                            timerState = timerState,
+                            contentAlphaProvider = { bodyRevealState.value.coerceIn(0f, 1f) },
                             onRequestHaptic = onRequestHaptic
                         )
                     }
@@ -1219,14 +1326,19 @@ fun IdlePillView(
         return
     }
 
-    val idleMetrics = remember(holeW, holeH, settings.appleWidthIdlePill) {
-        DeadZoneGeometry.idleCameraPillMetrics(holeW, holeH, appleWidth = settings.appleWidthIdlePill)
+    val idleMetrics = remember(holeW, holeH, settings.appleWidthIdlePill, settings.idleRingDiameterDp) {
+        DeadZoneGeometry.idleCameraPillMetrics(
+            holeWidthDp = holeW,
+            holeHeightDp = holeH,
+            appleWidth = settings.appleWidthIdlePill,
+            ringDiameterDp = settings.idleRingDiameterDp
+        )
     }
     val hasExplicitBorder = isCalibrationPreview || isDragOverIsland || isLowBatteryWarning
     val idleBorder = when {
         isCalibrationPreview || isLowBatteryWarning -> IslandColors.AccentRed.copy(alpha = 0.90f)
         isDragOverIsland -> accentColor
-        else -> Color.Transparent
+        else -> Color.White.copy(alpha = 0.24f)
     }
     val energyRingColor = when {
         state.batteryLevelPercent <= 15 -> IslandColors.AccentRed
@@ -1234,32 +1346,52 @@ fun IdlePillView(
         else -> IslandColors.AccentGreen
     }
 
-    // Idle CAMERA_ONLY state: thin tight circle hugging only the camera lens (~33-36 dp)
-    // with a continuous full 360° Energy Ring around the cutout (or 125 dp optional Apple-width).
+    // Idle CAMERA_ONLY state: transparent-center thin circle hugging only the front camera lens (§10).
     val idleShape = RoundedCornerShape(idleMetrics.cornerRadiusDp.dp)
     Box(
         modifier = Modifier
             .width(idleMetrics.widthDp.dp)
             .height(idleMetrics.heightDp.dp)
             .clip(idleShape)
-            .background(IslandColors.PillBlack)
             .then(
-                if (hasExplicitBorder) {
-                    Modifier.border(width = 1.4.dp, color = idleBorder, shape = idleShape)
+                if (settings.appleWidthIdlePill) {
+                    Modifier.background(IslandColors.PillBlack)
                 } else {
                     Modifier
                 }
             )
             .drawBehind {
-                if (settings.energyRingEnabled && !isCalibrationPreview && !isDragOverIsland) {
-                    val strokeW = 2.dp.toPx()
-                    val inset = strokeW * 0.65f
-                    drawOval(
-                        color = energyRingColor.copy(alpha = 0.92f),
-                        topLeft = Offset(inset, inset),
-                        size = Size((size.width - inset * 2f).coerceAtLeast(1f), (size.height - inset * 2f).coerceAtLeast(1f)),
-                        style = Stroke(width = strokeW)
-                    )
+                when {
+                    hasExplicitBorder -> {
+                        val strokeW = 1.6.dp.toPx()
+                        val inset = strokeW * 0.55f
+                        drawOval(
+                            color = idleBorder,
+                            topLeft = Offset(inset, inset),
+                            size = Size((size.width - inset * 2f).coerceAtLeast(1f), (size.height - inset * 2f).coerceAtLeast(1f)),
+                            style = Stroke(width = strokeW)
+                        )
+                    }
+                    settings.energyRingEnabled -> {
+                        val strokeW = 2.dp.toPx()
+                        val inset = strokeW * 0.65f
+                        drawOval(
+                            color = energyRingColor.copy(alpha = 0.92f),
+                            topLeft = Offset(inset, inset),
+                            size = Size((size.width - inset * 2f).coerceAtLeast(1f), (size.height - inset * 2f).coerceAtLeast(1f)),
+                            style = Stroke(width = strokeW)
+                        )
+                    }
+                    !settings.appleWidthIdlePill -> {
+                        val strokeW = 1.dp.toPx()
+                        val inset = strokeW * 0.65f
+                        drawOval(
+                            color = Color.White.copy(alpha = 0.24f),
+                            topLeft = Offset(inset, inset),
+                            size = Size((size.width - inset * 2f).coerceAtLeast(1f), (size.height - inset * 2f).coerceAtLeast(1f)),
+                            style = Stroke(width = strokeW)
+                        )
+                    }
                 }
             }
             .testTag("idle_camera_ring")
@@ -1389,13 +1521,7 @@ fun CompactPillView(
             holeHeightDp = holeH,
             isLandscape = exclusionZone.isLandscape
         )
-        is IslandActivity.Alert -> DeadZoneGeometry.compactSlotMetrics(
-            holeWidthDp = holeW,
-            holeHeightDp = holeH,
-            isLandscape = exclusionZone.isLandscape,
-            slotWidthDp = maxOf(settings.pillSizePreset.slotWidthDp, 112f)
-        )
-        else -> DeadZoneGeometry.compactSlotMetrics(
+        else -> DeadZoneGeometry.compactLineMetrics(
             holeWidthDp = holeW,
             holeHeightDp = holeH,
             isLandscape = exclusionZone.isLandscape,
@@ -1414,37 +1540,40 @@ fun CompactPillView(
     val isLowBattery = (activity is IslandActivity.Alert && activity.kind == AlertKind.LOW_BATTERY) ||
         (state.isLowBatteryWarning && activity is IslandActivity.Charging)
 
-    // Per-feature animation signatures (§2): Alert top-bounce + glow pulse, Music stretch-X lead
-    val alertBounceY = remember(activity?.id) { Animatable(if (activity is IslandActivity.Alert) -10f else 0f) }
-    val alertGlowAlpha = remember(activity?.id) { Animatable(0f) }
+    // Per-feature signature animations (§5 + §9): zero scale wobble or blur tint on Alert;
+    // crisp Music stretch-X lead; one-shot Charging energy sweep when Charging arrives/updates.
     val musicScaleX = remember(activity?.id) { Animatable(if (activity is IslandActivity.Music) 0.90f else 1f) }
+    val chargeSweepFrac = remember(activity?.id) { Animatable(if (activity is IslandActivity.Charging) 0f else 1f) }
     LaunchedEffect(activity?.id) {
-        if (activity is IslandActivity.Alert) {
-            alertBounceY.snapTo(-10f)
-            alertBounceY.animateTo(0f, animationSpec = MotionTokens.alertBounceSpring())
-            alertGlowAlpha.snapTo(0.35f)
-            alertGlowAlpha.animateTo(0f, animationSpec = tween(550))
-        } else {
-            alertBounceY.snapTo(0f)
-            alertGlowAlpha.snapTo(0f)
-        }
         if (activity is IslandActivity.Music) {
-            musicScaleX.snapTo(0.88f)
-            musicScaleX.animateTo(1f, animationSpec = MotionTokens.appleSpring())
+            musicScaleX.snapTo(0.90f)
+            musicScaleX.animateTo(1f, animationSpec = MotionTokens.round7OpenSpec())
         } else {
             musicScaleX.snapTo(1f)
+        }
+        if (activity is IslandActivity.Charging) {
+            chargeSweepFrac.snapTo(0f)
+            chargeSweepFrac.animateTo(1f, animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing))
         }
     }
 
     val pillModifier = Modifier
         .graphicsLayer {
-            translationY = alertBounceY.value * density
             scaleX = musicScaleX.value
         }
         .drawBehind {
-            if (alertGlowAlpha.value > 0.01f) {
+            if (activity is IslandActivity.Charging && chargeSweepFrac.value in 0.01f..0.98f) {
+                val sweepX = size.width * chargeSweepFrac.value
                 drawRoundRect(
-                    color = accentColor.copy(alpha = alertGlowAlpha.value),
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            IslandColors.AccentGreen.copy(alpha = 0.28f),
+                            Color.Transparent
+                        ),
+                        startX = (sweepX - size.width * 0.28f).coerceAtLeast(0f),
+                        endX = (sweepX + size.width * 0.12f).coerceAtLeast(1f)
+                    ),
                     cornerRadius = CornerRadius(size.height / 2f, size.height / 2f)
                 )
             }
@@ -1724,10 +1853,15 @@ private fun CompactLeftGlyph(
         }
         is IslandActivity.Timer -> {
             val frac = if (activity.totalMs > 0L) (activity.remainingMs.toFloat() / activity.totalMs.toFloat()).coerceIn(0f, 1f) else 0f
+            val pulseAlpha by animateFloatAsState(
+                targetValue = if ((activity.remainingMs / 1000L) % 2L == 0L) 1.0f else 0.72f,
+                animationSpec = tween(durationMillis = 280),
+                label = "timer_ring_pulse"
+            )
             Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
                 Canvas(modifier = Modifier.matchParentSize()) {
                     drawArc(color = Color.White.copy(alpha = 0.2f), startAngle = -90f, sweepAngle = 360f, useCenter = false, style = Stroke(2.2.dp.toPx()))
-                    drawArc(color = IslandColors.AccentRed, startAngle = -90f, sweepAngle = 360f * frac, useCenter = false, style = Stroke(2.2.dp.toPx(), cap = StrokeCap.Round))
+                    drawArc(color = IslandColors.AccentRed.copy(alpha = pulseAlpha), startAngle = -90f, sweepAngle = 360f * frac, useCenter = false, style = Stroke(2.2.dp.toPx(), cap = StrokeCap.Round))
                 }
                 Icon(Icons.Filled.Timer, contentDescription = "Timer", tint = accentColor, modifier = Modifier.size(13.dp))
             }
@@ -1832,6 +1966,174 @@ private fun SplitSecondaryBubble(
                     color = Color.Black,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.ExtraBold
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Stage 1 Compact Line Expansion (§8): 204x42 dp horizontal strip hugging the camera cutout,
+ * with inline primary action on one side and quick "Full" expansion on the other.
+ */
+@Composable
+fun LineExpandedPillView(
+    app: DynamicIslandApp,
+    state: IslandState,
+    settings: IslandSettings,
+    exclusionZone: ExclusionZone,
+    targetWidthDp: Float = DeadZoneGeometry.LINE_WIDTH_DP,
+    accentColor: Color,
+    musicAccent: Color,
+    mediaState: MediaUiState,
+    timerState: TimerUiState,
+    contentAlphaProvider: () -> Float = { 1f },
+    onRequestHaptic: () -> Unit
+) {
+    val activity = state.primaryActivity
+    val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
+    val spacerDp = (holeW + DeadZoneGeometry.REQUIRED_MARGIN_DP * 2f).coerceAtLeast(36f)
+    val sideWidthDp = ((targetWidthDp - spacerDp - 20f) / 2f).coerceAtLeast(56f)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .width(targetWidthDp.dp)
+            .height(DeadZoneGeometry.LINE_HEIGHT_DP.dp)
+            .padding(horizontal = 10.dp)
+            .graphicsLayer { alpha = contentAlphaProvider() }
+            .testTag("line_stage1_pill")
+    ) {
+        // Left of camera cutout: active glyph + compact status/inline trigger
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier
+                .width(sideWidthDp.dp)
+                .debugCameraDeadZoneGuard(exclusionZone, "line_left")
+        ) {
+            when (activity) {
+                is IslandActivity.Music -> {
+                    if (mediaState.albumArt != null) {
+                        Image(
+                            bitmap = mediaState.albumArt.asImageBitmap(),
+                            contentDescription = "Album art",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.size(26.dp).clip(RoundedCornerShape(8.dp))
+                        )
+                    } else {
+                        Icon(Icons.Filled.MusicNote, contentDescription = null, tint = musicAccent, modifier = Modifier.size(18.dp))
+                    }
+                    Text(
+                        text = mediaState.title.ifBlank { "Music" },
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                is IslandActivity.Timer -> {
+                    Icon(Icons.Filled.Timer, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = TimerEngine.formatDuration(timerState.remainingMs),
+                        style = TextStyle(color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                is IslandActivity.NotificationPreview -> {
+                    Icon(Icons.Filled.Notifications, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = activity.title.ifBlank { activity.appName },
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                else -> {
+                    Icon(tabIcon(state.activeTab), contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = state.activeTab.title,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.width(spacerDp.dp))
+
+        // Right of camera cutout: inline toggle/skip + Full expand pill
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+            modifier = Modifier
+                .width(sideWidthDp.dp)
+                .debugCameraDeadZoneGuard(exclusionZone, "line_right")
+        ) {
+            when (activity) {
+                is IslandActivity.Music -> {
+                    IconButton(
+                        onClick = {
+                            onRequestHaptic()
+                            if (mediaState.isPlaying) app.soundManager.playMusicPause() else app.soundManager.playMusicPlay()
+                            app.mediaHub.togglePlayPause()
+                        },
+                        modifier = Modifier.size(26.dp).clip(CircleShape).background(musicAccent.copy(alpha = 0.28f))
+                    ) {
+                        Icon(
+                            imageVector = if (mediaState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = "Play pause",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+                is IslandActivity.Timer -> {
+                    IconButton(
+                        onClick = {
+                            onRequestHaptic()
+                            if (timerState.isRunning) app.timerEngine.pauseTimer() else app.timerEngine.resumeTimer()
+                        },
+                        modifier = Modifier.size(26.dp).clip(CircleShape).background(accentColor.copy(alpha = 0.28f))
+                    ) {
+                        Icon(
+                            imageVector = if (timerState.isRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = "Timer toggle",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+                else -> Unit
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .height(26.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.16f))
+                    .border(0.75.dp, accentColor.copy(alpha = 0.52f), CircleShape)
+                    .clickable {
+                        onRequestHaptic()
+                        app.islandController.openFromPill(twoStageOpen = true)
+                    }
+                    .padding(horizontal = 8.dp)
+                    .testTag("line_expand_btn")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.KeyboardArrowDown,
+                    contentDescription = "Open full card",
+                    tint = Color.White,
+                    modifier = Modifier.size(15.dp)
                 )
             }
         }
@@ -2125,7 +2427,7 @@ fun MediumPillView(
                             Text(
                                 text = if (hideTextOnLock) primary.appName else primary.title.ifBlank { primary.appName },
                                 color = Color.White,
-                                fontSize = 16.sp,
+                                fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -2133,24 +2435,25 @@ fun MediumPillView(
                             Text(
                                 text = if (hideTextOnLock) "Content hidden on lock screen" else primary.text.ifBlank { "New notification" },
                                 color = Color.White.copy(alpha = 0.78f),
-                                fontSize = 13.sp,
-                                lineHeight = 17.sp,
-                                maxLines = 3,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                maxLines = if (richBitmap != null) 2 else 3,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                    }
 
-                        if (richBitmap != null && !hideTextOnLock) {
-                            Image(
-                                bitmap = richBitmap.asImageBitmap(),
-                                contentDescription = "Notification preview image",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(56.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .border(0.75.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(10.dp))
-                            )
-                        }
+                    if (richBitmap != null && !hideTextOnLock) {
+                        Image(
+                            bitmap = richBitmap.asImageBitmap(),
+                            contentDescription = "Notification banner attachment",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(60.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .border(0.75.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(12.dp))
+                        )
                     }
 
                     Row(
@@ -2908,10 +3211,21 @@ fun BottomChooserBar(
     val moreTabs = orderedActive.drop(5)
 
     // Translucent frosted glass chooser capsule matching bar-v2-01 + sb-02 dock styling
+    val dockShape = RoundedCornerShape(IslandColors.ExpandedInnerSheetRadius)
+    val dockBackdrop = LocalAppBackdrop.current
+    val dockBackdropMod = if (useLightGlass && dockBackdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        Modifier.drawBackdrop(
+            backdrop = dockBackdrop,
+            shape = { dockShape },
+            effects = { backdropBlur(radius = 14.dp.toPx()) }
+        )
+    } else {
+        Modifier
+    }
     val chooserBg = if (!useLightGlass) {
         Brush.verticalGradient(colors = listOf(Color(0xFF1A1B20), Color(0xFF121317)))
     } else {
-        Brush.verticalGradient(colors = listOf(Color(0xD8202430), Color(0xEC13161E)))
+        Brush.verticalGradient(colors = listOf(Color(0x30FFFFFF), Color(0x52121620)))
     }
 
     Box(
@@ -2919,18 +3233,19 @@ fun BottomChooserBar(
             .fillMaxWidth()
             .heightIn(min = 44.dp, max = 50.dp)
             .padding(horizontal = 12.dp)
-            .clip(RoundedCornerShape(IslandColors.ExpandedInnerSheetRadius))
+            .clip(dockShape)
+            .then(dockBackdropMod)
             .background(chooserBg)
             .border(
                 width = 1.dp,
                 brush = Brush.linearGradient(
                     colors = listOf(
-                        Color.White.copy(alpha = 0.36f),
-                        accentColor.copy(alpha = 0.55f),
-                        Color.White.copy(alpha = 0.16f)
+                        Color.White.copy(alpha = 0.42f),
+                        accentColor.copy(alpha = 0.58f),
+                        Color.White.copy(alpha = 0.18f)
                     )
                 ),
-                shape = RoundedCornerShape(IslandColors.ExpandedInnerSheetRadius)
+                shape = dockShape
             )
             .padding(horizontal = 4.dp, vertical = 3.dp)
     ) {

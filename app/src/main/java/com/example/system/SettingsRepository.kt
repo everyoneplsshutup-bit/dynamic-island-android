@@ -213,6 +213,7 @@ data class IslandSettings(
     val cutoutWidthDp: Float = 27f,
     val cutoutHeightDp: Float = 34f,
     val cutoutCornerRadiusDp: Float = 17f,
+    val idleRingDiameterDp: Float = 26f,
     val calibrationConfirmed: Boolean = true,
     val compactPreference: CompactPreference = CompactPreference.AUTO,
     val companionPosition: CompanionPosition = CompanionPosition.RIGHT,
@@ -268,7 +269,7 @@ data class IslandSettings(
     val allowedMusicPackages: Set<String> = setOf("com.unshoo.pixelmusic"),
     val pinnedAppPackages: List<String> = emptyList(),
     val floatingAppPackages: List<String> = emptyList(),
-    val tapGesture: IslandGesture = IslandGesture.OPEN_APP,
+    val tapGesture: IslandGesture = IslandGesture.EXPAND,
     val longPressGesture: IslandGesture = IslandGesture.EXPAND,
 
     // 6. Privacy (HARD CONSTRAINT: screenReadingEnabled defaults to false)
@@ -360,6 +361,7 @@ class SettingsRepository(private val context: Context) {
         val CUTOUT_W = floatPreferencesKey("cutout_w_dp")
         val CUTOUT_H = floatPreferencesKey("cutout_h_dp")
         val CUTOUT_RADIUS = floatPreferencesKey("cutout_corner_radius_dp")
+        val IDLE_RING_DIAMETER_DP = floatPreferencesKey("idle_ring_diameter_dp")
         val CALIBRATION_CONFIRMED = booleanPreferencesKey("calibration_confirmed")
         val COMPACT_PREF = stringPreferencesKey("compact_pref")
         val COMPANION_POSITION = stringPreferencesKey("companion_position")
@@ -471,6 +473,7 @@ class SettingsRepository(private val context: Context) {
             cutoutWidthDp = prefs[Keys.CUTOUT_W] ?: default.cutoutWidthDp,
             cutoutHeightDp = prefs[Keys.CUTOUT_H] ?: default.cutoutHeightDp,
             cutoutCornerRadiusDp = prefs[Keys.CUTOUT_RADIUS] ?: default.cutoutCornerRadiusDp,
+            idleRingDiameterDp = (prefs[Keys.IDLE_RING_DIAMETER_DP] ?: default.idleRingDiameterDp).coerceIn(18f, 44f),
             calibrationConfirmed = prefs[Keys.CALIBRATION_CONFIRMED] ?: default.calibrationConfirmed,
             compactPreference = prefs[Keys.COMPACT_PREF]?.let { runCatching { CompactPreference.valueOf(it) }.getOrNull() } ?: default.compactPreference,
             companionPosition = prefs[Keys.COMPANION_POSITION]?.let { runCatching { CompanionPosition.valueOf(it) }.getOrNull() } ?: default.companionPosition,
@@ -590,6 +593,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.CUTOUT_W] = s.cutoutWidthDp.coerceIn(14f, 80f)
             prefs[Keys.CUTOUT_H] = s.cutoutHeightDp.coerceIn(14f, 60f)
             prefs[Keys.CUTOUT_RADIUS] = s.cutoutCornerRadiusDp.coerceIn(6f, 28f)
+            prefs[Keys.IDLE_RING_DIAMETER_DP] = s.idleRingDiameterDp.coerceIn(18f, 44f)
             prefs[Keys.CALIBRATION_CONFIRMED] = s.calibrationConfirmed
             prefs[Keys.COMPACT_PREF] = s.compactPreference.name
             prefs[Keys.COMPANION_POSITION] = s.companionPosition.name

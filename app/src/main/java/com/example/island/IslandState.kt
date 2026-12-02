@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap
 enum class IslandMode {
     IDLE,
     COMPACT,
+    LINE,
     MEDIUM,
     SPLIT,
     EXPANDED

@@ -98,6 +98,7 @@ class IslandController(
                 }
                 current.mode == IslandMode.EXPANDED -> IslandMode.EXPANDED
                 current.mode == IslandMode.MEDIUM -> IslandMode.MEDIUM
+                current.mode == IslandMode.LINE -> IslandMode.LINE
                 !autoShowCompact || isExistingUpdate -> current.mode
                 updatedQueue.size >= 2 -> IslandMode.SPLIT
                 updatedQueue.isNotEmpty() -> IslandMode.COMPACT
@@ -116,7 +117,7 @@ class IslandController(
                 current.notificationsHistory
             }
 
-            if (newMode == IslandMode.MEDIUM || newMode == IslandMode.EXPANDED) {
+            if (newMode == IslandMode.LINE || newMode == IslandMode.MEDIUM || newMode == IslandMode.EXPANDED) {
                 dwellPauseReasons.add(DwellPauseReason.EXPANDED)
             } else {
                 dwellPauseReasons.remove(DwellPauseReason.EXPANDED)
@@ -224,6 +225,7 @@ class IslandController(
             val nextMode = when {
                 current.mode == IslandMode.EXPANDED -> IslandMode.EXPANDED
                 current.mode == IslandMode.MEDIUM && remaining.isNotEmpty() -> IslandMode.MEDIUM
+                current.mode == IslandMode.LINE && remaining.isNotEmpty() -> IslandMode.LINE
                 remaining.size >= 2 -> IslandMode.SPLIT
                 remaining.size == 1 -> IslandMode.COMPACT
                 else -> IslandMode.IDLE
@@ -240,9 +242,26 @@ class IslandController(
     fun openFromPill(twoStageOpen: Boolean, tab: IslandTab? = null) {
         val currentMode = _state.value.mode
         if (twoStageOpen && (currentMode == IslandMode.IDLE || currentMode == IslandMode.COMPACT || currentMode == IslandMode.SPLIT)) {
-            expandToMedium(tab)
+            expandToLine(tab)
         } else {
             expand(tab)
+        }
+    }
+
+    fun expandToLine(tab: IslandTab? = null) {
+        val wasOpen = _state.value.mode == IslandMode.LINE || _state.value.mode == IslandMode.MEDIUM || _state.value.mode == IslandMode.EXPANDED
+        setDwellPaused(DwellPauseReason.EXPANDED, true)
+        _state.update { current ->
+            val resolvedTab = tab ?: defaultTabForPrimary(current.primaryActivity, current.activeTab)
+            current.copy(
+                mode = IslandMode.LINE,
+                activeTab = resolvedTab,
+                isMoreRowOpen = !resolvedTab.isMainRow,
+                pullDownProgress = 0f
+            )
+        }
+        if (!wasOpen) {
+            onSoundEvent(IslandSoundEvent.EXPAND)
         }
     }
 
@@ -282,12 +301,12 @@ class IslandController(
     }
 
     /**
-     * Staged collapse for interactive swipe-down / Back (Full -> Medium -> Compact/Idle).
+     * Staged collapse for interactive swipe-down / Back (Full -> Line -> Compact/Idle).
      */
     fun stepDownCollapse(twoStageOpen: Boolean) {
         val current = _state.value
         if (twoStageOpen && current.mode == IslandMode.EXPANDED) {
-            expandToMedium(current.activeTab)
+            expandToLine(current.activeTab)
             onSoundEvent(IslandSoundEvent.COLLAPSE)
         } else {
             collapse()
@@ -295,7 +314,9 @@ class IslandController(
     }
 
     fun collapse() {
-        val wasExpandedOrMedium = _state.value.mode == IslandMode.EXPANDED || _state.value.mode == IslandMode.MEDIUM
+        val wasOpen = _state.value.mode == IslandMode.EXPANDED ||
+            _state.value.mode == IslandMode.MEDIUM ||
+            _state.value.mode == IslandMode.LINE
         setDwellPaused(DwellPauseReason.EXPANDED, false)
         _state.update { current ->
             val nextMode = when {
@@ -311,7 +332,7 @@ class IslandController(
                 needsKeyboardFocus = false
             )
         }
-        if (wasExpandedOrMedium) {
+        if (wasOpen) {
             onSoundEvent(IslandSoundEvent.COLLAPSE)
         }
     }
@@ -377,6 +398,7 @@ class IslandController(
             val nextMode = when {
                 current.mode == IslandMode.EXPANDED -> IslandMode.EXPANDED
                 current.mode == IslandMode.MEDIUM && remainingQueue.isNotEmpty() -> IslandMode.MEDIUM
+                current.mode == IslandMode.LINE && remainingQueue.isNotEmpty() -> IslandMode.LINE
                 remainingQueue.size >= 2 -> IslandMode.SPLIT
                 remainingQueue.size == 1 -> IslandMode.COMPACT
                 else -> IslandMode.IDLE
@@ -456,6 +478,7 @@ class IslandController(
             val nextMode = when {
                 current.mode == IslandMode.EXPANDED -> IslandMode.EXPANDED
                 current.mode == IslandMode.MEDIUM && remaining.isNotEmpty() -> IslandMode.MEDIUM
+                current.mode == IslandMode.LINE && remaining.isNotEmpty() -> IslandMode.LINE
                 remaining.size >= 2 -> IslandMode.SPLIT
                 remaining.size == 1 -> IslandMode.COMPACT
                 else -> IslandMode.IDLE

@@ -70,6 +70,51 @@ object MotionTokens {
     const val TILE_POP_DAMPING = 0.6f
     const val TILE_POP_STIFFNESS = 800f
 
+    // Round 7 Dynamic Island Signature Springs (§5)
+    const val ROUND7_OPEN_DAMPING = 0.74f
+    const val ROUND7_OPEN_STIFFNESS = 247f
+    const val ROUND7_CLOSE_DAMPING = 0.80f
+    const val ROUND7_CLOSE_STIFFNESS = 341f
+    const val ROUND7_HANDOVER_DAMPING = Spring.DampingRatioNoBouncy // 1.0f
+    const val ROUND7_HANDOVER_STIFFNESS = 438f
+    const val HANDOVER_FRACTION_THRESHOLD = 0.85f
+    const val CLOSE_CONTENT_FADE_MS = 32
+
+    fun <T> round7OpenSpec(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): FiniteAnimationSpec<T> {
+        if (style == AnimationStyle.NONE) return snap()
+        val damping = if (style == AnimationStyle.SMOOTH) Spring.DampingRatioNoBouncy else ROUND7_OPEN_DAMPING
+        return spring(
+            dampingRatio = damping,
+            stiffness = ROUND7_OPEN_STIFFNESS * durationScale.coerceIn(0.5f, 1.8f)
+        )
+    }
+
+    fun <T> round7CloseSpec(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): FiniteAnimationSpec<T> {
+        if (style == AnimationStyle.NONE) return snap()
+        val damping = if (style == AnimationStyle.SMOOTH) Spring.DampingRatioNoBouncy else ROUND7_CLOSE_DAMPING
+        return spring(
+            dampingRatio = damping,
+            stiffness = ROUND7_CLOSE_STIFFNESS * durationScale.coerceIn(0.5f, 1.8f)
+        )
+    }
+
+    fun <T> round7HandoverSpec(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): FiniteAnimationSpec<T> {
+        if (style == AnimationStyle.NONE) return snap()
+        return spring(
+            dampingRatio = ROUND7_HANDOVER_DAMPING,
+            stiffness = ROUND7_HANDOVER_STIFFNESS * durationScale.coerceIn(0.5f, 1.8f)
+        )
+    }
+
     fun <T> appleSpring(durationScale: Float = 1.0f): SpringSpec<T> = spring(
         dampingRatio = APPLE_EXPAND_DAMPING,
         stiffness = APPLE_EXPAND_STIFFNESS * durationScale.coerceIn(0.5f, 1.8f)

@@ -59,6 +59,7 @@ class IslandSoundManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val loadedSampleIds = ConcurrentHashMap.newKeySet<Int>()
+    private val pendingEventsOnLoad = ConcurrentHashMap<Int, IslandSoundEvent>()
     private val soundIds = ConcurrentHashMap<IslandSoundEvent, Int>()
     private val activeStreams = ConcurrentHashMap<IslandSoundEvent, Int>()
     private val lastPlayedMs = ConcurrentHashMap<IslandSoundEvent, Long>()
@@ -84,9 +85,10 @@ class IslandSoundManager(
 
     private fun initSoundPool() {
         runCatching {
+            // Use USAGE_MEDIA / CONTENT_TYPE_MUSIC so MIUI muted-ringer / silent mode does NOT silence island earcons (§4)
             val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build()
 
             val pool = SoundPool.Builder()
@@ -97,6 +99,11 @@ class IslandSoundManager(
             pool.setOnLoadCompleteListener { _, sampleId, status ->
                 if (status == 0 && sampleId > 0) {
                     loadedSampleIds.add(sampleId)
+                    pendingEventsOnLoad.remove(sampleId)?.let { queuedEvent ->
+                        scope.launch {
+                            play(queuedEvent)
+                        }
+                    }
                 }
             }
 
@@ -161,8 +168,10 @@ class IslandSoundManager(
         if (sampleId == 0) return false
 
         if (!loadedSampleIds.contains(sampleId)) {
+            pendingEventsOnLoad[sampleId] = event
             return false
         }
+        pendingEventsOnLoad.remove(sampleId)
 
         // 45 ms retrigger cooldown on rapid ticks & micro-feedback
         val nowMs = android.os.SystemClock.uptimeMillis()
@@ -361,10 +370,24 @@ class IslandSoundManager(
         if (sfxMorphEnabled) playWithHaptic(IslandSoundEvent.MORPH, view)
     }
 
+    fun playTestSound(view: View? = null): Boolean {
+        val played = playWithHaptic(IslandSoundEvent.EXPAND, view)
+        if (!played) {
+            scope.launch {
+                delay(180L)
+                play(IslandSoundEvent.SUCCESS)
+            }
+        }
+        return played
+    }
+
+    fun pendingCount(): Int = pendingEventsOnLoad.size
+
     fun release() {
         runCatching { soundPool?.release() }
         soundPool = null
         loadedSampleIds.clear()
+        pendingEventsOnLoad.clear()
         soundIds.clear()
         activeStreams.clear()
         lastPlayedMs.clear()
