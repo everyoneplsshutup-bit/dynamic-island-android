@@ -96,6 +96,152 @@ object IslandColors {
         AccentTheme.DYNAMIC -> extractMaterialYouAccent(context, fallback = ElectricBlue)
     }
 
+    private val appAccentCache = android.util.LruCache<String, Int>(100)
+
+    fun getAppCacheKey(context: Context, packageName: String): String {
+        val versionCode = runCatching {
+            val info = context.packageManager.getPackageInfo(packageName, 0)
+            androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info)
+        }.getOrDefault(0L)
+        return "$packageName|$versionCode"
+    }
+
+    fun extractAppIconAccent(
+        context: Context,
+        packageName: String,
+        fallbackColorInt: Int = 0,
+        defaultAccent: Color = ElectricBlue
+    ): Color {
+        if (packageName.isBlank()) {
+            return if (fallbackColorInt != 0) normalizeAccentColor(Color(fallbackColorInt)) else defaultAccent
+        }
+        val cacheKey = getAppCacheKey(context, packageName)
+        appAccentCache.get(cacheKey)?.let { cachedArgb ->
+            return Color(cachedArgb)
+        }
+        val sampled = runCatching {
+            val drawable = context.packageManager.getApplicationIcon(packageName)
+            extractAccentFromDrawableWithPalette(drawable)
+        }.getOrNull()
+
+        val resolved = when {
+            sampled != null -> sampled
+            fallbackColorInt != 0 -> normalizeAccentColor(Color(fallbackColorInt))
+            else -> defaultAccent
+        }
+        appAccentCache.put(cacheKey, resolved.toArgb())
+        return resolved
+    }
+
+    suspend fun extractAppIconAccentCached(
+        context: Context,
+        packageName: String,
+        dao: com.example.notifications.AppIconAccentDao?,
+        fallbackColorInt: Int = 0,
+        defaultAccent: Color = ElectricBlue
+    ): Color {
+        if (packageName.isBlank()) {
+            return if (fallbackColorInt != 0) normalizeAccentColor(Color(fallbackColorInt)) else defaultAccent
+        }
+        val cacheKey = getAppCacheKey(context, packageName)
+        appAccentCache.get(cacheKey)?.let { return Color(it) }
+        if (dao != null) {
+            val persisted = runCatching { dao.get(cacheKey) }.getOrNull()
+            if (persisted != null) {
+                appAccentCache.put(cacheKey, persisted.argb)
+                return Color(persisted.argb)
+            }
+        }
+        val resolved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val sampled = runCatching {
+                val drawable = context.packageManager.getApplicationIcon(packageName)
+                extractAccentFromDrawableWithPalette(drawable)
+            }.getOrNull()
+            when {
+                sampled != null -> sampled
+                fallbackColorInt != 0 -> normalizeAccentColor(Color(fallbackColorInt))
+                else -> defaultAccent
+            }
+        }
+        appAccentCache.put(cacheKey, resolved.toArgb())
+        if (dao != null) {
+            runCatching {
+                dao.upsert(
+                    com.example.notifications.AppIconAccentEntity(
+                        cacheKey = cacheKey,
+                        argb = resolved.toArgb()
+                    )
+                )
+            }
+        }
+        return resolved
+    }
+
+    private fun extractAccentFromDrawableWithPalette(drawable: android.graphics.drawable.Drawable): Color? {
+        val size = 64
+        val bmp = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+        return try {
+            val canvas = android.graphics.Canvas(bmp)
+            // Composite onto opaque #121216 canvas for monochrome, adaptive, or transparent icons
+            canvas.drawColor(0xFF121216.toInt())
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(canvas)
+            extractVibrantColorFromBitmap(bmp)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    fun extractVibrantColorFromBitmap(bitmap: android.graphics.Bitmap): Color? {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
+        val scaled = if (bitmap.width > 64 || bitmap.height > 64) {
+            android.graphics.Bitmap.createScaledBitmap(bitmap, 64, 64, true)
+        } else {
+            bitmap
+        }
+        return try {
+            val palette = androidx.palette.graphics.Palette.from(scaled).generate()
+            val chosenSwatch = listOfNotNull(
+                palette.vibrantSwatch,
+                palette.dominantSwatch,
+                palette.darkVibrantSwatch,
+                palette.mutedSwatch
+            ).firstOrNull { swatch ->
+                swatch.hsl[1] >= 0.25f
+            }
+            if (chosenSwatch != null) {
+                normalizeAccentColor(Color(chosenSwatch.rgb))
+            } else {
+                // Fallback direct pixel scan for monochrome/edge icons
+                val pixels = IntArray(scaled.width * scaled.height)
+                scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, scaled.height)
+                val hsl = FloatArray(3)
+                var bestArgb = 0
+                var bestSat = 0f
+                for (px in pixels) {
+                    if (android.graphics.Color.alpha(px) < 140) continue
+                    ColorUtils.colorToHSL(px, hsl)
+                    if (hsl[1] >= 0.25f && hsl[2] in 0.18f..0.85f && hsl[1] > bestSat) {
+                        bestSat = hsl[1]
+                        bestArgb = px
+                    }
+                }
+                if (bestArgb != 0) normalizeAccentColor(Color(bestArgb)) else null
+            }
+        } finally {
+            if (scaled !== bitmap) scaled.recycle()
+        }
+    }
+
+    fun normalizeAccentColor(color: Color): Color {
+        val hsl = FloatArray(3)
+        ColorUtils.colorToHSL(color.toArgb(), hsl)
+        if (hsl[1] < 0.08f) return ElectricBlue
+        hsl[1] = hsl[1].coerceAtLeast(0.58f)
+        hsl[2] = hsl[2].coerceIn(0.54f, 0.68f)
+        return Color(ColorUtils.HSLToColor(hsl))
+    }
+
     fun extractMaterialYouAccent(context: Context, fallback: Color = ElectricBlue): Color {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return fallback
         return runCatching {

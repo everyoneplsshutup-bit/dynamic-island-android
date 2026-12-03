@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -244,6 +245,7 @@ fun MusicExpandedView(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(max = 216.dp)
             .drawBehind {
                 if (useGlass && state.hasActiveSession) {
                     drawCircle(
@@ -260,8 +262,8 @@ fun MusicExpandedView(
                     )
                 }
             }
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         // Hero Track Stage Card
         Row(
@@ -763,7 +765,7 @@ private fun SyncedLyricsPanel(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(58.dp)
+            .height(54.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(Color.White.copy(alpha = 0.08f))
             .border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))

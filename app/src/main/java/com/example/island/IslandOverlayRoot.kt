@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.util.Log
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -72,10 +73,12 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.MusicNote
@@ -86,10 +89,12 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Snooze
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
@@ -100,6 +105,7 @@ import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -155,6 +161,8 @@ import com.example.DynamicIslandApp
 import com.example.media.MediaUiState
 import com.example.media.MusicCompactWaveform
 import com.example.media.MusicExpandedView
+import com.example.notifications.ChannelRuleEntity
+import com.example.notifications.NotificationActionBridge
 import com.example.notifications.OtpExtractor
 import com.example.ocr.OcrBitmapHolder
 import com.example.ocr.OcrSelectionOverlay
@@ -416,6 +424,11 @@ fun IslandOverlayRoot(
         return
     }
 
+    // F14: hide island cleanly in landscape (unless calibration preview is open)
+    if (state.isLandscapeHidden && !state.isCalibrationPreview) {
+        return
+    }
+
     // Lock screen visibility policy
     if (state.isDeviceLocked && settings.lockScreenPreset == LockScreenPreset.HIDDEN) {
         return
@@ -425,6 +438,26 @@ fun IslandOverlayRoot(
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
     val primaryActivity = state.primaryActivity
+    val targetNotifAccent = remember(primaryActivity, accentColor, settings.adaptiveAppAccentEnabled) {
+        if (settings.adaptiveAppAccentEnabled &&
+            primaryActivity is IslandActivity.NotificationPreview &&
+            primaryActivity.iconAccentArgb != null
+        ) {
+            Color(primaryActivity.iconAccentArgb)
+        } else {
+            accentColor
+        }
+    }
+    val animatedNotifAccent by animateColorAsState(
+        targetValue = targetNotifAccent,
+        animationSpec = if (reduceMotion) snap() else tween(durationMillis = 180),
+        label = "f5_app_accent"
+    )
+    val effectiveAccentColor = if (primaryActivity is IslandActivity.NotificationPreview) {
+        animatedNotifAccent
+    } else {
+        accentColor
+    }
     val compactMetrics = remember(holeW, holeH, exclusionZone.isLandscape, settings.pillSizePreset, primaryActivity) {
         when (primaryActivity) {
             is IslandActivity.Music -> DeadZoneGeometry.musicCompactPillMetrics(
@@ -926,7 +959,7 @@ fun IslandOverlayRoot(
                                     glassDensity = settings.glassDensity,
                                     reduceGlass = settings.reduceGlass,
                                     solidFallback = settings.solidFallback,
-                                    accentColor = accentColor,
+                                    accentColor = effectiveAccentColor,
                                     isHighlighted = state.isDragOverIsland || holdGlow
                                 )
                             }
@@ -942,7 +975,7 @@ fun IslandOverlayRoot(
                             state = state,
                             settings = settings,
                             exclusionZone = exclusionZone,
-                            accentColor = accentColor,
+                            accentColor = effectiveAccentColor,
                             musicAccent = musicAccent,
                             effectivePillStyle = effectivePillStyle,
                             crossWindowBlurSupported = crossWindowBlurSupported,
@@ -996,7 +1029,7 @@ fun IslandOverlayRoot(
                                     glassDensity = settings.glassDensity,
                                     reduceGlass = settings.reduceGlass,
                                     solidFallback = settings.solidFallback,
-                                    accentColor = accentColor,
+                                    accentColor = effectiveAccentColor,
                                     isHighlighted = state.isDragOverIsland || holdGlow
                                 )
                             }
@@ -1012,7 +1045,7 @@ fun IslandOverlayRoot(
                             state = state,
                             settings = settings,
                             exclusionZone = exclusionZone,
-                            accentColor = accentColor,
+                            accentColor = effectiveAccentColor,
                             musicAccent = musicAccent,
                             effectivePillStyle = effectivePillStyle,
                             crossWindowBlurSupported = crossWindowBlurSupported,
@@ -1062,7 +1095,7 @@ fun IslandOverlayRoot(
                                     glassDensity = settings.glassDensity,
                                     reduceGlass = settings.reduceGlass,
                                     solidFallback = settings.solidFallback,
-                                    accentColor = accentColor,
+                                    accentColor = effectiveAccentColor,
                                     isHighlighted = state.isDragOverIsland || holdGlow
                                 )
                             }
@@ -1073,7 +1106,7 @@ fun IslandOverlayRoot(
                             settings = settings,
                             exclusionZone = exclusionZone,
                             targetWidthDp = lineTargetWidthDp,
-                            accentColor = accentColor,
+                            accentColor = effectiveAccentColor,
                             musicAccent = musicAccent,
                             mediaState = mediaState,
                             timerState = timerState,
@@ -1186,12 +1219,18 @@ fun IslandOverlayRoot(
                             state = state,
                             settings = settings,
                             exclusionZone = exclusionZone,
-                            accentColor = accentColor,
+                            accentColor = effectiveAccentColor,
                             musicAccent = musicAccent,
                             isPlaying = mediaState.isPlaying,
                             albumArt = mediaState.albumArt,
                             effectivePillStyle = effectivePillStyle,
-                            crossWindowBlurSupported = crossWindowBlurSupported
+                            crossWindowBlurSupported = crossWindowBlurSupported,
+                            onCopyOtp = { code ->
+                                onRequestHaptic()
+                                app.clipboardMonitor.copySensitiveOtp(code)
+                                app.soundManager.playCopy()
+                                app.islandController.showTransientBanner("OTP copied · clears in 60s")
+                            }
                         )
                         if (settings.companionPosition == CompanionPosition.RIGHT) {
                             companionView()
@@ -1229,6 +1268,59 @@ fun IslandOverlayRoot(
                 if (state.privacyIndicator.locationActive) {
                     Box(Modifier.size(6.dp).clip(CircleShape).background(IslandColors.PrivacyLocBlue))
                 }
+            }
+        }
+
+        // 16th Feature: Floating Tilt-to-Rotate Suggestion Chip (clear of cutout, suppressed during OTP & landscape)
+        AnimatedVisibility(
+            visible = settings.autoRotateButtonEnabled &&
+                state.tiltRotateUi.visible &&
+                !state.hasActiveVisibleOtp &&
+                !state.isLandscapeHidden &&
+                !exclusionZone.isLandscape,
+            enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.86f),
+            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.86f),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = (exclusionZone.holeBottomPlusMarginDp + 6f).dp, end = 14.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .islandGlassChrome(
+                        shape = CircleShape,
+                        pillStyle = effectivePillStyle,
+                        glassDensity = settings.glassDensity,
+                        reduceGlass = settings.reduceGlass,
+                        solidFallback = settings.solidFallback,
+                        accentColor = IslandColors.AccentCyan,
+                        isHighlighted = state.tiltRotateUi.isLockedLandscape,
+                        backdrop = LocalAppBackdrop.current,
+                        crossWindowBlurActive = crossWindowBlurSupported
+                    )
+                    .clickable {
+                        onRequestHaptic()
+                        app.soundManager.playTap()
+                        app.tiltRotateMonitor.onRotateChipTapped()
+                    }
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .debugCameraDeadZoneGuard(exclusionZone, "tilt_rotate_chip")
+                    .testTag("tilt_rotate_chip")
+            ) {
+                Icon(
+                    imageVector = if (state.tiltRotateUi.isLockedLandscape) Icons.Filled.Lock else Icons.Filled.ScreenRotation,
+                    contentDescription = if (state.tiltRotateUi.isLockedLandscape) "Unlock rotation" else "Rotate screen",
+                    tint = IslandColors.AccentCyan,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = if (state.tiltRotateUi.isLockedLandscape) "Locked" else "Rotate",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
 
@@ -1353,8 +1445,9 @@ fun IslandOverlayRoot(
             }
         }
 
+        val activeStatusBanner = state.statusBanner ?: state.tiltRotateUi.statusMessage
         AnimatedVisibility(
-            visible = state.statusBanner != null,
+            visible = activeStatusBanner != null,
             enter = fadeIn(tween(140)),
             exit = fadeOut(tween(120)),
             modifier = Modifier
@@ -1365,11 +1458,11 @@ fun IslandOverlayRoot(
                 modifier = Modifier
                     .clip(CircleShape)
                     .background(IslandColors.ObsidianCard)
-                    .border(1.dp, accentColor.copy(alpha = 0.65f), CircleShape)
+                    .border(1.dp, effectiveAccentColor.copy(alpha = 0.65f), CircleShape)
                     .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
                 Text(
-                    text = state.statusBanner.orEmpty(),
+                    text = activeStatusBanner.orEmpty(),
                     color = IslandColors.TextPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
@@ -1390,7 +1483,8 @@ private fun activityAccent(
     is IslandActivity.VoiceRecording, is IslandActivity.ScreenRecording -> IslandColors.AccentRed
     is IslandActivity.DownloadProgress -> IslandColors.AccentCyan
     is IslandActivity.Volume -> if (activity.isMuted) IslandColors.AccentRed else IslandColors.AccentCyan
-    is IslandActivity.NotificationPreview -> defaultAccent
+    is IslandActivity.CalendarEvent -> IslandColors.AccentCyan
+    is IslandActivity.NotificationPreview -> activity.iconAccentArgb?.let { Color(it) } ?: defaultAccent
     is IslandActivity.Alert -> when (activity.kind) {
         AlertKind.LOW_BATTERY -> IslandColors.AccentRed
         AlertKind.EARBUDS_BATTERY -> IslandColors.AccentCyan
@@ -1674,7 +1768,8 @@ fun CompactPillView(
     isPlaying: Boolean = false,
     albumArt: Bitmap? = null,
     effectivePillStyle: PillStyle = if (settings.solidFallback) PillStyle.BLACK else settings.pillStyle,
-    crossWindowBlurSupported: Boolean = false
+    crossWindowBlurSupported: Boolean = false,
+    onCopyOtp: (String) -> Unit = {}
 ) {
     val activity = state.primaryActivity
     val hideTextOnLock = state.isDeviceLocked && settings.lockScreenPreset == LockScreenPreset.PRIVACY_HIDE_TEXT
@@ -1808,6 +1903,13 @@ fun CompactPillView(
                         fontWeight = FontWeight.Bold,
                         maxLines = 1
                     )
+                    is IslandActivity.CalendarEvent -> Text(
+                        text = if (activity.minutesUntilStart <= 0) "Now" else "${activity.minutesUntilStart}m",
+                        color = IslandColors.AccentCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
                     is IslandActivity.Music -> MusicCompactWaveform(isPlaying = isPlaying, accentColor = musicAccent, positionMs = activity.positionMs)
                     else -> Spacer(Modifier.size(12.dp))
                 }
@@ -1908,36 +2010,137 @@ fun CompactPillView(
                         )
                     }
                     is IslandActivity.NotificationPreview -> {
-                        val titleText = activity.title.ifBlank { activity.appName.ifBlank { "Alert" } }
-                        val bodySnippet = activity.text.takeIf { it.isNotBlank() && it != titleText }
+                        val maxTextW = (metrics.rightSlotDp - metrics.innerSafetyInsetDp).dp
+                        val visibleOtp = if (!hideTextOnLock && activity.hasVisibleOtp) activity.otpCode else null
+                        if (activity.isOtpRedacted || (hideTextOnLock && !activity.otpCode.isNullOrBlank())) {
+                            Column(
+                                horizontalAlignment = Alignment.End,
+                                verticalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .widthIn(max = maxTextW)
+                                    .debugCameraDeadZoneGuard(exclusionZone, "notif_compact_otp_redacted")
+                            ) {
+                                Text(
+                                    text = "Verification code",
+                                    color = IslandColors.TextPrimary,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    lineHeight = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Unlock to view",
+                                    color = accentColor,
+                                    fontSize = 9.5.sp,
+                                    lineHeight = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        } else if (visibleOtp != null) {
+                            val spacedOtp = visibleOtp.chunked(3).joinToString(" ")
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                                modifier = Modifier
+                                    .widthIn(max = maxTextW)
+                                    .debugCameraDeadZoneGuard(exclusionZone, "notif_compact_otp")
+                            ) {
+                                Text(
+                                    text = spacedOtp,
+                                    style = TextStyle(
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(accentColor.copy(alpha = 0.30f))
+                                        .border(0.75.dp, accentColor.copy(alpha = 0.85f), CircleShape)
+                                        .clickable { onCopyOtp(visibleOtp) }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        .testTag("compact_otp_copy_btn")
+                                ) {
+                                    Text(
+                                        text = "Copy",
+                                        color = Color.White,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        } else {
+                            val titleText = if (hideTextOnLock) activity.appName.ifBlank { "Alert" } else activity.title.ifBlank { activity.appName.ifBlank { "Alert" } }
+                            val bodySnippet = when {
+                                hideTextOnLock -> "Hidden"
+                                activity.suppressedCount > 0 -> "${activity.suppressedCount} more"
+                                else -> activity.text.takeIf { it.isNotBlank() && it != titleText }
+                            }
+                            Column(
+                                horizontalAlignment = Alignment.End,
+                                verticalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .widthIn(max = maxTextW)
+                                    .debugCameraDeadZoneGuard(exclusionZone, "notif_compact_preview")
+                            ) {
+                                Text(
+                                    text = titleText,
+                                    color = IslandColors.TextPrimary,
+                                    fontSize = if (bodySnippet != null) 11.sp else 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    lineHeight = if (bodySnippet != null) 12.sp else 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (bodySnippet != null) {
+                                    Text(
+                                        text = bodySnippet,
+                                        color = if (activity.suppressedCount > 0) accentColor else IslandColors.TextSecondary,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (activity.suppressedCount > 0) FontWeight.SemiBold else FontWeight.Normal,
+                                        lineHeight = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    is IslandActivity.CalendarEvent -> {
                         val maxTextW = (metrics.rightSlotDp - metrics.innerSafetyInsetDp).dp
                         Column(
                             horizontalAlignment = Alignment.End,
                             verticalArrangement = Arrangement.Center,
                             modifier = Modifier
                                 .widthIn(max = maxTextW)
-                                .debugCameraDeadZoneGuard(exclusionZone, "notif_compact_preview")
+                                .debugCameraDeadZoneGuard(exclusionZone, "calendar_compact_preview")
                         ) {
                             Text(
-                                text = titleText,
+                                text = activity.title,
                                 color = IslandColors.TextPrimary,
-                                fontSize = if (bodySnippet != null) 11.sp else 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                lineHeight = if (bodySnippet != null) 12.sp else 14.sp,
+                                lineHeight = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            if (bodySnippet != null) {
-                                Text(
-                                    text = bodySnippet,
-                                    color = IslandColors.TextSecondary,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Normal,
-                                    lineHeight = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                            Text(
+                                text = if (activity.minutesUntilStart <= 0) "Now" else "in ${activity.minutesUntilStart}m",
+                                color = IslandColors.AccentCyan,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                lineHeight = 11.sp,
+                                maxLines = 1
+                            )
                         }
                     }
                     is IslandActivity.DownloadProgress -> {
@@ -2154,6 +2357,9 @@ private fun CompactLeftGlyph(
                 modifier = Modifier.size(19.dp)
             )
         }
+        is IslandActivity.CalendarEvent -> {
+            Icon(Icons.Filled.Event, contentDescription = activity.title, tint = IslandColors.AccentCyan, modifier = Modifier.size(19.dp))
+        }
         is IslandActivity.Alert -> {
             val isLow = activity.kind == AlertKind.LOW_BATTERY
             val alertIcon = when (activity.kind) {
@@ -2227,6 +2433,12 @@ private fun SplitSecondaryBubble(
                     imageVector = if (activity.isMuted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
                     contentDescription = null,
                     tint = if (activity.isMuted) IslandColors.AccentRed else IslandColors.AccentCyan,
+                    modifier = Modifier.size(16.dp)
+                )
+                is IslandActivity.CalendarEvent -> Icon(
+                    imageVector = Icons.Filled.Event,
+                    contentDescription = null,
+                    tint = IslandColors.AccentCyan,
                     modifier = Modifier.size(16.dp)
                 )
                 else -> Icon(Icons.Filled.Notifications, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
@@ -2470,6 +2682,7 @@ fun LineExpandedPillView(
     contentAlphaProvider: () -> Float = { 1f },
     onRequestHaptic: () -> Unit
 ) {
+    val context = LocalContext.current
     val activity = state.primaryActivity
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val spacerDp = (holeW + DeadZoneGeometry.REQUIRED_MARGIN_DP * 2f).coerceAtLeast(36f)
@@ -2544,6 +2757,7 @@ fun LineExpandedPillView(
                     )
                 }
                 is IslandActivity.NotificationPreview -> {
+                    val hideTextOnLock = state.isDeviceLocked && settings.lockScreenPreset == LockScreenPreset.PRIVACY_HIDE_TEXT
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -2554,7 +2768,57 @@ fun LineExpandedPillView(
                         Icon(Icons.Filled.Notifications, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
                     }
                     Text(
-                        text = activity.title.ifBlank { activity.appName },
+                        text = when {
+                            hideTextOnLock -> activity.appName.ifBlank { "Notification" }
+                            activity.isOtpRedacted -> "Verification code"
+                            activity.hasVisibleOtp -> "OTP ${activity.otpCode}"
+                            else -> activity.title.ifBlank { activity.appName }
+                        },
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                is IslandActivity.Charging -> {
+                    val chargeColor = if (activity.levelPercent <= 15) IslandColors.AccentRed else IslandColors.AccentGreen
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(chargeColor.copy(alpha = 0.28f))
+                    ) {
+                        Icon(Icons.Filled.Bolt, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                    }
+                    Text(
+                        text = if (activity.wattageWatts != null && activity.wattageWatts > 0.5f) {
+                            "${activity.levelPercent}% · ${activity.wattageWatts.roundToInt()}W"
+                        } else if (activity.isTrickleCharging) {
+                            "${activity.levelPercent}% · Trickle"
+                        } else {
+                            "${activity.levelPercent}%"
+                        },
+                        style = TextStyle(color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                is IslandActivity.CalendarEvent -> {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(IslandColors.AccentCyan.copy(alpha = 0.28f))
+                    ) {
+                        Icon(Icons.Filled.Event, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                    }
+                    Text(
+                        text = activity.title,
                         color = Color.White,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -2656,6 +2920,65 @@ fun LineExpandedPillView(
                         )
                     }
                 }
+                is IslandActivity.NotificationPreview -> {
+                    val hideTextOnLock = state.isDeviceLocked && settings.lockScreenPreset == LockScreenPreset.PRIVACY_HIDE_TEXT
+                    if (!hideTextOnLock && activity.hasVisibleOtp) {
+                        LiquidGlassActionCapsule(
+                            label = "Copy",
+                            accentColor = accentColor,
+                            highlighted = true,
+                            onClick = {
+                                onRequestHaptic()
+                                app.clipboardMonitor.copySensitiveOtp(activity.otpCode!!)
+                                app.soundManager.playCopy()
+                                app.islandController.showTransientBanner("OTP copied · clears in 60s")
+                            },
+                            modifier = Modifier.height(26.dp)
+                        )
+                    }
+                }
+                is IslandActivity.Charging -> {
+                    val etaLabel = when {
+                        activity.isFull || activity.levelPercent >= 100 -> "Full"
+                        activity.estimatedMinutesToFull != null -> "≈${activity.estimatedMinutesToFull}m"
+                        else -> "..."
+                    }
+                    Text(
+                        text = etaLabel,
+                        color = IslandColors.AccentGreen,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+                is IslandActivity.CalendarEvent -> {
+                    if (activity.isJoinEnabled) {
+                        LiquidGlassActionCapsule(
+                            label = "Join",
+                            accentColor = IslandColors.AccentCyan,
+                            highlighted = true,
+                            onClick = {
+                                onRequestHaptic()
+                                val url = activity.joinUrl
+                                val uri = if (!url.isNullOrBlank()) Uri.parse(url)
+                                else android.content.ContentUris.withAppendedId(android.provider.CalendarContract.Events.CONTENT_URI, activity.eventId)
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                }
+                                app.islandController.collapse()
+                            },
+                            modifier = Modifier.height(26.dp)
+                        )
+                    } else {
+                        Text(
+                            text = "in ${activity.minutesUntilStart}m",
+                            color = IslandColors.AccentCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
                 is IslandActivity.Volume -> {
                     LiquidGlassOrbButton(
                         onClick = {
@@ -2745,6 +3068,7 @@ fun MediumPillView(
         is IslandActivity.Charging -> IslandColors.AccentGreen
         is IslandActivity.DownloadProgress -> IslandColors.AccentCyan
         is IslandActivity.ScreenRecording -> IslandColors.AccentRed
+        is IslandActivity.CalendarEvent -> IslandColors.AccentCyan
         is IslandActivity.Volume -> if (primary.isMuted) IslandColors.AccentRed else IslandColors.AccentCyan
         else -> accentColor
     }
@@ -2813,6 +3137,7 @@ fun MediumPillView(
                 is IslandActivity.NotificationPreview -> primary.appName.ifBlank { "Notification" }
                 is IslandActivity.DownloadProgress -> primary.appName.ifBlank { "Download" }
                 is IslandActivity.ScreenRecording -> "Recording"
+                is IslandActivity.CalendarEvent -> "Calendar"
                 is IslandActivity.Volume -> primary.outputLabel
                 is IslandActivity.Alert -> primary.title
                 else -> state.activeTab.title
@@ -3026,6 +3351,7 @@ fun MediumPillView(
                 }
 
                 is IslandActivity.NotificationPreview -> {
+                    val notifScope = rememberCoroutineScope()
                     val hideTextOnLock = state.isDeviceLocked && settings.lockScreenPreset == LockScreenPreset.PRIVACY_HIDE_TEXT
                     val appIconBmp = remember(primary.packageName) {
                         runCatching { context.packageManager.getApplicationIcon(primary.packageName).toBitmap(64, 64) }.getOrNull()
@@ -3033,13 +3359,33 @@ fun MediumPillView(
                     val richBitmap = remember(primary.id, primary.hasPicture) {
                         if (primary.hasPicture) NotificationMediaCache.getPicture(primary.id)?.takeIf { !it.isRecycled } else null
                     }
-                    val otpMatch = remember(primary.title, primary.text, hideTextOnLock) {
-                        if (hideTextOnLock) null else OtpExtractor.extract(primary.title, primary.text)
+                    val otpMatch = remember(primary.id, primary.title, primary.text, primary.otpCode, primary.isOtpRedacted, hideTextOnLock) {
+                        if (hideTextOnLock || primary.isOtpRedacted) null
+                        else primary.otpCode ?: OtpExtractor.extract(primary.title, primary.text)
+                    }
+                    var confirmingActionIndex by remember(primary.id) { mutableStateOf<Int?>(null) }
+                    var showSnoozeChoices by remember(primary.id) { mutableStateOf(false) }
+                    var showChannelMuteRow by remember(primary.id) { mutableStateOf(false) }
+                    var otpRemainingSec by remember(primary.id, primary.otpExpiresAtMs) {
+                        mutableLongStateOf(
+                            if (primary.otpExpiresAtMs > 0L) ((primary.otpExpiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+                            else 0L
+                        )
+                    }
+                    LaunchedEffect(primary.id, primary.otpExpiresAtMs) {
+                        if (primary.otpExpiresAtMs > 0L && otpMatch != null) {
+                            while (isActive) {
+                                val rem = ((primary.otpExpiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+                                otpRemainingSec = rem
+                                if (rem <= 0L) break
+                                delay(1000L)
+                            }
+                        }
                     }
 
                     Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
                         Row(
                             modifier = Modifier
@@ -3053,6 +3399,13 @@ fun MediumPillView(
                                     width = 0.85.dp,
                                     brush = Brush.linearGradient(listOf(accentColor.copy(alpha = 0.55f), Color.White.copy(alpha = 0.16f))),
                                     shape = RoundedCornerShape(16.dp)
+                                )
+                                .combinedClickable(
+                                    onClick = {},
+                                    onLongClick = {
+                                        onRequestHaptic()
+                                        showChannelMuteRow = !showChannelMuteRow
+                                    }
                                 )
                                 .padding(horizontal = 11.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.Top,
@@ -3081,21 +3434,102 @@ fun MediumPillView(
                             }
 
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = when {
+                                            hideTextOnLock -> primary.appName
+                                            primary.isOtpRedacted -> "Verification code received"
+                                            else -> primary.title.ifBlank { primary.appName }
+                                        },
+                                        color = Color.White,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (primary.suppressedCount > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(accentColor.copy(alpha = 0.22f))
+                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = "+${primary.suppressedCount} more",
+                                                color = Color.White,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
-                                    text = if (hideTextOnLock) primary.appName else primary.title.ifBlank { primary.appName },
-                                    color = Color.White,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = if (hideTextOnLock) "Content hidden on lock screen" else primary.text.ifBlank { "New notification" },
+                                    text = when {
+                                        hideTextOnLock || primary.isOtpRedacted -> "Unlock device to view"
+                                        otpMatch != null && otpRemainingSec > 0L -> {
+                                            val mm = otpRemainingSec / 60L
+                                            val ss = otpRemainingSec % 60L
+                                            "${primary.text.ifBlank { "Code $otpMatch" }} · Code expires in $mm:${"%02d".format(ss)}"
+                                        }
+                                        else -> primary.text.ifBlank { "New notification" }
+                                    },
                                     color = Color.White.copy(alpha = 0.82f),
                                     fontSize = 12.sp,
                                     lineHeight = 16.sp,
                                     maxLines = if (richBitmap != null) 2 else 3,
                                     overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        if (showChannelMuteRow) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(IslandColors.AccentAmber.copy(alpha = 0.16f))
+                                    .border(0.75.dp, IslandColors.AccentAmber.copy(alpha = 0.50f), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Channel: ${primary.channelName.ifBlank { primary.appName }}",
+                                    color = Color.White,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                LiquidGlassActionCapsule(
+                                    label = "Mute this channel",
+                                    accentColor = IslandColors.AccentAmber,
+                                    highlighted = true,
+                                    solidDark = solidDark,
+                                    onClick = {
+                                        onRequestHaptic()
+                                        val chId = primary.channelId
+                                        val chName = primary.channelName.ifBlank { primary.appName }
+                                        notifScope.launch {
+                                            app.database.channelRuleDao().upsert(
+                                                ChannelRuleEntity(
+                                                    compoundKey = "${primary.packageName}|$chId",
+                                                    packageName = primary.packageName,
+                                                    channelId = chId,
+                                                    channelName = chName,
+                                                    muted = true,
+                                                    mutedAt = System.currentTimeMillis()
+                                                )
+                                            )
+                                        }
+                                        showChannelMuteRow = false
+                                        app.islandController.showTransientBanner("Muted channel $chName")
+                                        app.islandController.dismissNotificationById(primary.id)
+                                    }
                                 )
                             }
                         }
@@ -3107,15 +3541,88 @@ fun MediumPillView(
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(60.dp)
+                                    .height(56.dp)
                                     .clip(RoundedCornerShape(12.dp))
                                     .border(0.85.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
                             )
                         }
 
+                        if (!hideTextOnLock && primary.actions.isNotEmpty()) {
+                            val actionList = primary.actions.take(4)
+                            actionList.chunked(2).forEach { rowActs ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    rowActs.forEach { act ->
+                                        val isApprove = NotificationActionBridge.isApproveAction(act.title)
+                                        val isDeny = NotificationActionBridge.isDenyAction(act.title)
+                                        val needsDouble = NotificationActionBridge.requiresDoubleConfirm(act.title, primary.title, primary.text)
+                                        val isConfirming = confirmingActionIndex == act.index
+                                        val actAccent = when {
+                                            isApprove -> IslandColors.AccentGreen
+                                            isDeny -> IslandColors.AccentRed
+                                            else -> accentColor
+                                        }
+                                        LiquidGlassActionCapsule(
+                                            label = if (isConfirming) "Tap again: ${act.title}" else act.title,
+                                            accentColor = actAccent,
+                                            highlighted = isApprove || isDeny || isConfirming,
+                                            solidDark = solidDark,
+                                            onClick = {
+                                                onRequestHaptic()
+                                                if (needsDouble && !isConfirming) {
+                                                    confirmingActionIndex = act.index
+                                                } else {
+                                                    confirmingActionIndex = null
+                                                    val res = NotificationActionBridge.executeAction(act)
+                                                    if (!res.success) {
+                                                        app.islandController.showTransientBanner(res.message ?: "Action expired")
+                                                    } else {
+                                                        app.islandController.collapse()
+                                                    }
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (showSnoozeChoices) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                listOf("15m" to 15 * 60_000L, "30m" to 30 * 60_000L, "1h" to 60 * 60_000L).forEach { (lbl, ms) ->
+                                    LiquidGlassActionCapsule(
+                                        label = "Snooze $lbl",
+                                        accentColor = IslandColors.AccentCyan,
+                                        highlighted = true,
+                                        solidDark = solidDark,
+                                        onClick = {
+                                            onRequestHaptic()
+                                            val ok = NotificationActionBridge.snoozeNotification(primary.notificationKey, ms)
+                                            showSnoozeChoices = false
+                                            if (ok) {
+                                                app.islandController.showTransientBanner("Snoozed for $lbl")
+                                                app.islandController.dismissNotificationById(primary.id)
+                                            } else {
+                                                app.islandController.showTransientBanner("Snooze unavailable for this alert")
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             if (otpMatch != null) {
@@ -3126,23 +3633,25 @@ fun MediumPillView(
                                     solidDark = solidDark,
                                     onClick = {
                                         onRequestHaptic()
-                                        app.clipboardMonitor.copyToClipboard(otpMatch)
-                                        app.islandController.showTransientBanner("Copied $otpMatch")
+                                        app.clipboardMonitor.copySensitiveOtp(otpMatch)
+                                        app.soundManager.playCopy()
+                                        app.islandController.showTransientBanner("OTP copied · clears in 60s")
                                     }
                                 )
                             }
-                            if (!hideTextOnLock) {
-                                primary.actions.take(2).forEach { act ->
-                                    LiquidGlassActionCapsule(
-                                        label = act.title,
-                                        accentColor = accentColor,
-                                        solidDark = solidDark,
-                                        onClick = {
-                                            onRequestHaptic()
-                                            runCatching { act.pendingIntent?.send() }
-                                            app.islandController.collapse()
-                                        }
-                                    )
+                            if (primary.notificationKey.isNotBlank()) {
+                                LiquidGlassOrbButton(
+                                    onClick = {
+                                        onRequestHaptic()
+                                        showSnoozeChoices = !showSnoozeChoices
+                                    },
+                                    sizeDp = 34f,
+                                    accentColor = IslandColors.AccentCyan,
+                                    highlighted = showSnoozeChoices,
+                                    solidDark = solidDark,
+                                    contentDescription = "Snooze notification"
+                                ) {
+                                    Icon(Icons.Filled.Snooze, contentDescription = "Snooze", tint = Color.White, modifier = Modifier.size(16.dp))
                                 }
                             }
                             Spacer(Modifier.weight(1f))
@@ -3152,6 +3661,11 @@ fun MediumPillView(
                                 solidDark = solidDark,
                                 onClick = {
                                     onRequestHaptic()
+                                    if (primary.notificationKey.isNotBlank()) {
+                                        NotificationActionBridge.cancelAndVerify(primary.notificationKey, notifScope) {
+                                            app.islandController.markOngoingNotification(primary.id)
+                                        }
+                                    }
                                     app.islandController.dismissNotificationById(primary.id)
                                 }
                             )
@@ -3281,7 +3795,7 @@ fun MediumPillView(
                         )
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -3291,7 +3805,7 @@ fun MediumPillView(
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Icon(Icons.Filled.Bolt, contentDescription = null, tint = chargeColor, modifier = Modifier.size(18.dp))
                                     Text(
-                                        text = if (primary.isFull) "Battery Full" else "Power Active",
+                                        text = if (primary.isFull || primary.levelPercent >= 100) "Battery Full" else "Power Active",
                                         color = Color.White,
                                         fontSize = 15.sp,
                                         fontWeight = FontWeight.Bold
@@ -3306,6 +3820,16 @@ fun MediumPillView(
                                             .padding(horizontal = 8.dp, vertical = 3.dp)
                                     ) {
                                         Text("${primary.wattageWatts.roundToInt()} W", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                } else if (primary.isTrickleCharging) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(IslandColors.AccentAmber.copy(alpha = 0.22f))
+                                            .border(0.75.dp, IslandColors.AccentAmber.copy(alpha = 0.55f), CircleShape)
+                                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    ) {
+                                        Text("Trickle charging", color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                             }
@@ -3324,6 +3848,94 @@ fun MediumPillView(
                                         .background(Brush.horizontalGradient(listOf(chargeColor.copy(alpha = 0.72f), chargeColor)))
                                 )
                             }
+                            val timeToFullText = when {
+                                primary.isFull || primary.levelPercent >= 100 -> "Battery Full · 100%"
+                                primary.estimatedMinutesToFull != null -> "≈ ${primary.estimatedMinutesToFull} min to full"
+                                primary.isEstimatingChargeTime -> "Calculating time to full…"
+                                else -> primary.pluggedLabel
+                            }
+                            Text(
+                                text = timeToFullText,
+                                color = Color.White.copy(alpha = 0.78f),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                is IslandActivity.CalendarEvent -> {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(9.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(13.dp))
+                                    .background(IslandColors.AccentCyan.copy(alpha = 0.24f))
+                                    .border(0.85.dp, IslandColors.AccentCyan.copy(alpha = 0.65f), RoundedCornerShape(13.dp))
+                            ) {
+                                Icon(Icons.Filled.Event, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = primary.title,
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = buildString {
+                                        append(if (primary.minutesUntilStart <= 0) "Happening now" else "Starts in ${primary.minutesUntilStart}m")
+                                        if (primary.location.isNotBlank()) append(" · ${primary.location}")
+                                    },
+                                    color = IslandColors.AccentCyan,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+                        ) {
+                            LiquidGlassActionCapsule(
+                                label = "Dismiss",
+                                accentColor = IslandColors.AccentCyan,
+                                solidDark = solidDark,
+                                onClick = {
+                                    onRequestHaptic()
+                                    app.calendarMonitor.dismissEvent(primary.eventId)
+                                    app.islandController.collapse()
+                                }
+                            )
+                            LiquidGlassActionCapsule(
+                                label = if (primary.isJoinEnabled) "Join" else "Open",
+                                accentColor = IslandColors.AccentCyan,
+                                highlighted = primary.isJoinEnabled,
+                                solidDark = solidDark,
+                                onClick = {
+                                    onRequestHaptic()
+                                    val url = primary.joinUrl
+                                    val uri = if (!url.isNullOrBlank()) Uri.parse(url)
+                                    else android.content.ContentUris.withAppendedId(android.provider.CalendarContract.Events.CONTENT_URI, primary.eventId)
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                    }
+                                    app.islandController.collapse()
+                                }
+                            )
                         }
                     }
                 }
@@ -3573,7 +4185,7 @@ fun MediumPillView(
 }
 
 private fun maxPanelHeightForTab(tab: IslandTab) =
-    if (tab == IslandTab.TOOLS) 234.dp else 230.dp
+    if (tab == IslandTab.TOOLS) 220.dp else 216.dp
 
 private fun stageAccentForTab(
     tab: IslandTab,
@@ -3773,7 +4385,7 @@ fun ExpandedIslandCard(
                         is IslandActivity.Timer -> IslandTab.TIMER
                         is IslandActivity.VoiceRecording -> IslandTab.MEMO
                         is IslandActivity.ScreenRecording, is IslandActivity.Volume -> IslandTab.TOOLS
-                        is IslandActivity.Alert, is IslandActivity.NotificationPreview, is IslandActivity.DownloadProgress -> IslandTab.ALERTS
+                        is IslandActivity.Alert, is IslandActivity.NotificationPreview, is IslandActivity.DownloadProgress, is IslandActivity.CalendarEvent -> IslandTab.ALERTS
                         else -> state.activeTab
                     }
                     val liveText = when (primaryLive) {
@@ -3786,6 +4398,7 @@ fun ExpandedIslandCard(
                         is IslandActivity.DownloadProgress -> if (primaryLive.max > 0) "${(primaryLive.progress * 100 / primaryLive.max).coerceIn(0, 100)}%" else "Saving"
                         is IslandActivity.ScreenRecording -> if (primaryLive.isCountdown) "REC ${primaryLive.countdownSec}" else TimerEngine.formatDuration(primaryLive.elapsedMs)
                         is IslandActivity.Volume -> if (primaryLive.isMuted) "Muted" else "${primaryLive.streamPercent}%"
+                        is IslandActivity.CalendarEvent -> if (primaryLive.minutesUntilStart <= 0) "Now" else "${primaryLive.minutesUntilStart}m"
                     }
                     val liveColor = activityAccent(primaryLive, accentColor, musicAccent)
                     Row(

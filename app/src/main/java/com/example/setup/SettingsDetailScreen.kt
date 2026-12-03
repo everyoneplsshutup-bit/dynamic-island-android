@@ -1,8 +1,10 @@
 package com.example.setup
 
+import android.Manifest
 import android.content.Intent
 import android.os.Build
 import android.provider.DocumentsContract
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -128,6 +130,7 @@ fun SettingsGroupDetailScreen(
     onOpenWizard: () -> Unit
 ) {
     val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
+    val islandState by app.islandController.state.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -139,6 +142,16 @@ fun SettingsGroupDetailScreen(
     var motionSubSection by remember { mutableIntStateOf(0) }
     var backupText by remember { mutableStateOf("") }
     var showAppMultiPickerFor by remember { mutableStateOf<String?>(null) }
+    var testLandscapeLocked by remember { mutableStateOf(false) }
+
+    val calendarPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        scope.launch {
+            app.calendarMonitor.refreshNow()
+        }
+        if (!granted) {
+            Toast.makeText(context, "Calendar permission needed for upcoming meeting pills", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val screenshotsFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
         if (treeUri != null) {
@@ -448,6 +461,15 @@ fun SettingsGroupDetailScreen(
                                 helper = "Gently spin album art in Expanded Music while audio plays.",
                                 checked = settings.rotateAlbumArt,
                                 onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(rotateAlbumArt = c) } } }
+                            )
+                        }
+                        item {
+                            SwitchRow(
+                                title = "Adaptive App Accent",
+                                helper = "Tint incoming notification pills & rings from the posting app's icon color.",
+                                checked = settings.adaptiveAppAccentEnabled,
+                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(adaptiveAppAccentEnabled = c) } } },
+                                testTag = "look_adaptive_accent_switch"
                             )
                         }
                     }
@@ -1055,6 +1077,43 @@ fun SettingsGroupDetailScreen(
                                 onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(hideNotifInForegroundApp = c) } } }
                             )
                         }
+                        item {
+                            SwitchRow(
+                                title = "Smart Anti-Spam Cooldown",
+                                helper = "Suppressed ${islandState.suppressedLastHourCount} noisy bursts in the last hour. OTPs & calls stay exempt.",
+                                checked = settings.antiSpamEnabled,
+                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(antiSpamEnabled = c) } } },
+                                testTag = "pill_antispam_switch"
+                            )
+                        }
+                        item {
+                            ActionRow(
+                                title = "Never Suppress Apps (${settings.neverSuppressPackages.size})",
+                                helper = "Choose apps exempt from Smart Anti-Spam cooldown.",
+                                onClick = { showAppMultiPickerFor = "NEVER_SUPPRESS" },
+                                testTag = "pill_never_suppress_row"
+                            )
+                        }
+                        item {
+                            SwitchRow(
+                                title = "Hide Island in Landscape",
+                                helper = "Automatically hide the island & popups when watching landscape video or games, draining recent alerts on return.",
+                                checked = settings.hideInLandscape,
+                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(hideInLandscape = c) } } },
+                                testTag = "pill_hide_landscape_switch"
+                            )
+                        }
+                        item {
+                            ActionRow(
+                                title = if (testLandscapeLocked) "Restore Portrait Orientation" else "Test Landscape Mode",
+                                helper = "Quickly rotate this window to landscape to verify F14 hide/drain behavior.",
+                                onClick = {
+                                    testLandscapeLocked = !testLandscapeLocked
+                                    (context as? com.example.MainActivity)?.setRequestedLandscape(testLandscapeLocked)
+                                },
+                                testTag = "pill_test_landscape_btn"
+                            )
+                        }
                     }
 
                     SettingsGroup.FEATURES -> {
@@ -1142,6 +1201,40 @@ fun SettingsGroupDetailScreen(
                         item {
                             SwitchRow("OCR Text Copy Feature", "Allows Select Mode (still gated by Privacy toggle)", settings.ocrFeatureEnabled) { c ->
                                 scope.launch { app.settingsRepository.update { it.copy(ocrFeatureEnabled = c) } }
+                            }
+                        }
+                        item {
+                            val calGranted by app.calendarMonitor.hasPermission.collectAsState()
+                            SwitchRow(
+                                title = "Calendar Next Event (≤60m)",
+                                helper = if (calGranted) "Shows upcoming calendar meetings with Join ≤5 min before start." else "Requires Calendar permission to read upcoming meetings.",
+                                checked = settings.calendarEventsEnabled,
+                                onCheckedChange = { c ->
+                                    scope.launch { app.settingsRepository.update { it.copy(calendarEventsEnabled = c) } }
+                                    if (c && !app.calendarMonitor.checkPermission()) {
+                                        calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
+                                    }
+                                },
+                                testTag = "features_calendar_switch"
+                            )
+                        }
+                        item {
+                            val canWriteSys = remember(settings.autoRotateButtonEnabled) { app.tiltRotateMonitor.canWriteSettings() }
+                            SwitchRow(
+                                title = "Tilt-to-Rotate Suggestion Chip",
+                                helper = "Shows a floating rotate button when you tilt the phone while system Auto-rotate is OFF.",
+                                checked = settings.autoRotateButtonEnabled,
+                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(autoRotateButtonEnabled = c) } } },
+                                testTag = "features_tilt_rotate_switch"
+                            )
+                            if (settings.autoRotateButtonEnabled && !canWriteSys) {
+                                Spacer(Modifier.height(6.dp))
+                                ActionRow(
+                                    title = "Allow Modify System Settings",
+                                    helper = "Required for one-tap landscape lock from the Tilt-to-Rotate chip.",
+                                    onClick = { app.tiltRotateMonitor.openWriteSettingsScreen() },
+                                    testTag = "features_tilt_write_settings_row"
+                                )
                             }
                         }
                         item { SettingsSectionHeader("Event Group Master Switches") }
@@ -1478,16 +1571,21 @@ fun SettingsGroupDetailScreen(
     }
 
     if (showAppMultiPickerFor != null) {
+        val isNeverSuppressMode = showAppMultiPickerFor == "NEVER_SUPPRESS"
         var allApps by remember { mutableStateOf<List<LaunchableApp>>(emptyList()) }
         LaunchedEffect(Unit) { allApps = app.searchEngine.getInstalledApps() }
-        val currentSelection = settings.pinnedAppPackages
+        val currentSelection: Set<String> = if (isNeverSuppressMode) {
+            settings.neverSuppressPackages
+        } else {
+            settings.pinnedAppPackages.toSet()
+        }
 
         AlertDialog(
             onDismissRequest = { showAppMultiPickerFor = null },
             containerColor = IslandColors.ObsidianCardElevated,
             titleContentColor = Color.White,
             textContentColor = Color.White,
-            title = { Text("Pin Quick Launch Shortcuts") },
+            title = { Text(if (isNeverSuppressMode) "Never Suppress Apps" else "Pin Quick Launch Shortcuts") },
             text = {
                 LazyColumn(modifier = Modifier.height(300.dp)) {
                     items(allApps, key = { it.packageName }) { item ->
@@ -1499,9 +1597,15 @@ fun SettingsGroupDetailScreen(
                                 .clickable {
                                     scope.launch {
                                         app.settingsRepository.update { s ->
-                                            val list = s.pinnedAppPackages.toMutableList()
-                                            if (item.packageName in list) list.remove(item.packageName) else list.add(item.packageName)
-                                            s.copy(pinnedAppPackages = list)
+                                            if (isNeverSuppressMode) {
+                                                val nextSet = s.neverSuppressPackages.toMutableSet()
+                                                if (item.packageName in nextSet) nextSet.remove(item.packageName) else nextSet.add(item.packageName)
+                                                s.copy(neverSuppressPackages = nextSet)
+                                            } else {
+                                                val list = s.pinnedAppPackages.toMutableList()
+                                                if (item.packageName in list) list.remove(item.packageName) else list.add(item.packageName)
+                                                s.copy(pinnedAppPackages = list)
+                                            }
                                         }
                                     }
                                 }
@@ -1659,6 +1763,7 @@ private fun SwitchRow(
     helper: String,
     checked: Boolean,
     enabled: Boolean = true,
+    testTag: String? = null,
     onCheckedChange: (Boolean) -> Unit
 ) {
     val app = LocalContext.current.applicationContext as? DynamicIslandApp
@@ -1676,7 +1781,8 @@ private fun SwitchRow(
                     app?.soundManager?.playToggle(isOn = next)
                     onCheckedChange(next)
                 },
-                colors = crimsonSwitchColors()
+                colors = crimsonSwitchColors(),
+                modifier = Modifier.let { if (testTag != null) it.testTag(testTag) else it }
             )
         }
     }

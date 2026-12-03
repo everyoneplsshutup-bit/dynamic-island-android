@@ -62,8 +62,10 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -118,8 +120,11 @@ import com.example.ui.theme.IslandColors
 import com.example.ui.theme.MockupScreenHeader
 import com.example.ui.theme.ObsidianCrimsonBackground
 import com.example.ui.theme.ObsidianGlassCard
+import androidx.compose.ui.graphics.asImageBitmap
+import com.example.notes.TasksFullManagerCard
 import com.example.ui.theme.ObsidianPillButton
 import com.example.vault.VaultItemEntity
+import com.example.vault.VaultManager
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -139,8 +144,9 @@ fun NotesTabScreen(
     val clips by app.clipboardMonitor.historyFlow.collectAsState(initial = emptyList())
     val memos by app.voiceMemoManager.memosFlow.collectAsState(initial = emptyList())
     val memoState by app.voiceMemoManager.uiState.collectAsState()
+    val incompleteTasks by app.database.taskDao().observeIncomplete().collectAsState(initial = emptyList())
 
-    var filterMode by remember { mutableIntStateOf(0) } // 0=Notes, 1=Clips, 2=Memos
+    var filterMode by remember { mutableIntStateOf(0) } // 0=Notes, 1=Clips, 2=Memos, 3=Tasks
     var pinnedOnly by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var editingNote by remember { mutableStateOf<NoteEntity?>(null) }
@@ -304,7 +310,8 @@ fun NotesTabScreen(
                     listOf(
                         "Notes (${notes.size})",
                         "Clips (${clips.size})",
-                        "Memos (${memos.size})"
+                        "Memos (${memos.size})",
+                        "Tasks (${incompleteTasks.size})"
                     ).forEachIndexed { idx, label ->
                         val active = filterMode == idx
                         Box(
@@ -326,7 +333,7 @@ fun NotesTabScreen(
                             Text(
                                 text = label,
                                 color = if (active) Color.White else IslandColors.TextSecondary,
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1
                             )
@@ -511,7 +518,7 @@ fun NotesTabScreen(
                     }
                 }
 
-                else -> {
+                2 -> {
                     LazyColumn(
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 140.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -592,6 +599,18 @@ fun NotesTabScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+
+                else -> {
+                    LazyColumn(
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 140.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        item {
+                            TasksFullManagerCard(app = app, accentColor = notesAccent)
                         }
                     }
                 }
@@ -904,8 +923,8 @@ fun AlertsTabScreen(
                                                         .border(1.dp, alertsAccent.copy(alpha = 0.65f), CircleShape)
                                                         .clickable {
                                                             app.soundManager.playCopy()
-                                                            app.clipboardMonitor.copyToClipboard(otpCode)
-                                                            Toast.makeText(context, "Copied code $otpCode", Toast.LENGTH_SHORT).show()
+                                                            app.clipboardMonitor.copySensitiveOtp(otpCode)
+                                                            Toast.makeText(context, "Copied sensitive code (clears in 60s)", Toast.LENGTH_SHORT).show()
                                                         }
                                                         .padding(horizontal = 8.dp, vertical = 2.dp)
                                                 ) {
@@ -984,16 +1003,25 @@ fun ShelfTabScreen(
     val activeItems by app.vaultManager.activeItems.collectAsState(initial = emptyList())
     val trashedItems by app.vaultManager.trashedItems.collectAsState(initial = emptyList())
 
-    var filterTab by remember { mutableIntStateOf(0) } // 0=Photos/All, 1=Screenshots, 2=Trash
+    var filterTab by remember { mutableIntStateOf(0) } // 0=Photos/All, 1=Screenshots, 2=Trash, 3=Videos
     var selectedItemId by remember { mutableStateOf<Long?>(null) }
     var cropTargetItem by remember { mutableStateOf<VaultItemEntity?>(null) }
     var showMenu by remember { mutableStateOf(false) }
+    var shelfVideos by remember { mutableStateOf<List<VaultManager.ShelfVideoItem>>(emptyList()) }
+    var renamingVideo by remember { mutableStateOf<VaultManager.ShelfVideoItem?>(null) }
+    var renameVideoDraft by remember { mutableStateOf("") }
+    var deletingVideo by remember { mutableStateOf<VaultManager.ShelfVideoItem?>(null) }
 
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(activeItems.size) {
         while (true) {
             nowMs = System.currentTimeMillis()
             delay(1000L)
+        }
+    }
+    LaunchedEffect(filterTab) {
+        if (filterTab == 3) {
+            shelfVideos = app.vaultManager.queryShelfVideos()
         }
     }
 
@@ -1012,6 +1040,7 @@ fun ShelfTabScreen(
     val displayed = when (filterTab) {
         1 -> activeItems.filter { it.sourceType.contains("SCREENSHOT", ignoreCase = true) }
         2 -> trashedItems
+        3 -> emptyList()
         else -> activeItems
     }
     val selectedItem = displayed.firstOrNull { it.id == selectedItemId } ?: displayed.firstOrNull()
@@ -1093,8 +1122,9 @@ fun ShelfTabScreen(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     listOf(
                         "Photos (${activeItems.size})",
-                        "Screenshots",
-                        "Trash (${trashedItems.size})"
+                        "Screens",
+                        "Trash (${trashedItems.size})",
+                        "Videos"
                     ).forEachIndexed { idx, label ->
                         val active = filterTab == idx
                         Box(
@@ -1110,7 +1140,7 @@ fun ShelfTabScreen(
                             Text(
                                 text = label,
                                 color = if (active) Color.White else IslandColors.TextSecondary,
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1
                             )
@@ -1147,7 +1177,93 @@ fun ShelfTabScreen(
 
             Spacer(Modifier.height(10.dp))
 
-            if (displayed.isEmpty()) {
+            if (filterTab == 3) {
+                if (shelfVideos.isEmpty()) {
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
+                            CrimsonSquircleIcon(icon = Icons.Filled.Videocam, size = 56.dp, iconSize = 28.dp)
+                            Spacer(Modifier.height(12.dp))
+                            Text("No screen recordings yet", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                            Spacer(Modifier.height(4.dp))
+                            Text("Recordings saved to Movies/DynamicIsland appear here.", color = IslandColors.TextSecondary, fontSize = 13.sp)
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        items(shelfVideos, key = { it.mediaStoreId }) { vid ->
+                            val sizeLabel = if (vid.sizeBytes >= 1_048_576L) {
+                                String.format(Locale.US, "%.1f MB", vid.sizeBytes / 1_048_576.0)
+                            } else {
+                                "${(vid.sizeBytes / 1024L).coerceAtLeast(1L)} KB"
+                            }
+                            ObsidianGlassCard {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(58.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color(0x33000000))
+                                            .clickable { app.vaultManager.playShelfVideo(vid.contentUri) }
+                                    ) {
+                                        if (vid.thumbnail != null && !vid.thumbnail.isRecycled) {
+                                            Image(
+                                                bitmap = vid.thumbnail.asImageBitmap(),
+                                                contentDescription = vid.displayName,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        } else {
+                                            Icon(Icons.Filled.Videocam, contentDescription = null, tint = shelfAccent, modifier = Modifier.size(24.dp))
+                                        }
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(vid.displayName, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text("${TimerEngine.formatDuration(vid.durationMs)} · $sizeLabel", color = IslandColors.TextSecondary, fontSize = 12.sp)
+                                        Spacer(Modifier.height(6.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            ObsidianPillButton(
+                                                text = "Play",
+                                                icon = Icons.Filled.PlayArrow,
+                                                onClick = { app.vaultManager.playShelfVideo(vid.contentUri) },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            ObsidianPillButton(
+                                                text = "Share",
+                                                icon = Icons.Filled.Share,
+                                                onClick = { app.vaultManager.shareShelfVideo(vid.contentUri, vid.displayName) },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                        Spacer(Modifier.height(6.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            ObsidianPillButton(
+                                                text = "Rename",
+                                                onClick = {
+                                                    renamingVideo = vid
+                                                    renameVideoDraft = vid.displayName.removeSuffix(".mp4")
+                                                },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            ObsidianPillButton(
+                                                text = "Delete",
+                                                icon = Icons.Filled.DeleteOutline,
+                                                onClick = { deletingVideo = vid },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (displayed.isEmpty()) {
                 Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
                         CrimsonSquircleIcon(icon = Icons.Filled.PhotoLibrary, size = 56.dp, iconSize = 28.dp)
@@ -1234,7 +1350,7 @@ fun ShelfTabScreen(
             }
 
             // Bottom Action Bar matching Shelf mockup (Attach + Save to Gallery / Restore / Crop) - NO Share button!
-            if (selectedItem != null) {
+            if (filterTab != 3 && selectedItem != null) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
@@ -1287,7 +1403,7 @@ fun ShelfTabScreen(
                         )
                     }
                 }
-            } else {
+            } else if (filterTab != 3) {
                 Spacer(Modifier.height(104.dp))
             }
         }
@@ -1334,6 +1450,70 @@ fun ShelfTabScreen(
             },
             dismissButton = {
                 TextButton(onClick = { cropTargetItem = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    val renameTarget = renamingVideo
+    if (renameTarget != null) {
+        AlertDialog(
+            onDismissRequest = { renamingVideo = null },
+            containerColor = IslandColors.ObsidianCardElevated,
+            titleContentColor = Color.White,
+            textContentColor = Color.White,
+            title = { Text("Rename Recording") },
+            text = {
+                OutlinedTextField(
+                    value = renameVideoDraft,
+                    onValueChange = { renameVideoDraft = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val draft = renameVideoDraft
+                        renamingVideo = null
+                        scope.launch {
+                            val ok = app.vaultManager.renameShelfVideo(renameTarget.contentUri, draft)
+                            if (ok) shelfVideos = app.vaultManager.queryShelfVideos()
+                            Toast.makeText(context, if (ok) "Renamed recording" else "Could not rename", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = IslandColors.CrimsonPrimary)
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingVideo = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    val deleteTarget = deletingVideo
+    if (deleteTarget != null) {
+        AlertDialog(
+            onDismissRequest = { deletingVideo = null },
+            containerColor = IslandColors.ObsidianCardElevated,
+            titleContentColor = Color.White,
+            textContentColor = Color.White,
+            title = { Text("Delete Recording?") },
+            text = { Text("Permanently remove ${deleteTarget.displayName} from device storage?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        deletingVideo = null
+                        scope.launch {
+                            val ok = app.vaultManager.deleteShelfVideo(deleteTarget.contentUri)
+                            if (ok) shelfVideos = app.vaultManager.queryShelfVideos()
+                            Toast.makeText(context, if (ok) "Deleted recording" else "Could not delete", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = IslandColors.AccentRed)
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingVideo = null }) { Text("Cancel") }
             }
         )
     }

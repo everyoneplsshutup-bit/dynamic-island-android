@@ -56,6 +56,7 @@ import com.example.ui.theme.DynamicIslandTheme
 import com.example.ui.theme.FloatingGlassBottomDock
 import com.example.ui.theme.IslandColors
 import com.example.ui.theme.MainDockTab
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 
 @Serializable object RouteHome
@@ -75,6 +76,14 @@ import kotlinx.serialization.Serializable
 @Serializable data class RouteSettingsGroup(val groupName: String)
 
 class MainActivity : ComponentActivity() {
+
+    fun setRequestedLandscape(landscape: Boolean) {
+        requestedOrientation = if (landscape) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        } else {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -96,6 +105,9 @@ class MainActivity : ComponentActivity() {
                     if (event == Lifecycle.Event.ON_RESUME) {
                         app.mediaHub.start()
                         app.quickTogglesManager.refreshSystemStates()
+                        kotlinx.coroutines.MainScope().launch {
+                            app.calendarMonitor.refreshNow()
+                        }
                         val canDraw = Settings.canDrawOverlays(this@MainActivity)
                         if (settings.islandEnabled && (isServiceRunning || canDraw)) {
                             IslandKeepAliveService.start(this@MainActivity)

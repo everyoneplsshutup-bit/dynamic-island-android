@@ -71,10 +71,62 @@ class ClipboardMonitor(
         }
     }
 
+    private var otpClearJob: kotlinx.coroutines.Job? = null
+    private var lastSensitiveOtp: String? = null
+
     fun copyToClipboard(text: String) {
         val cm = clipboardManager ?: return
         cm.setPrimaryClip(ClipData.newPlainText("Dynamic Island Clip", text))
         saveClipText(text)
+    }
+
+    /**
+     * F3 Sensitive OTP copy: sets EXTRA_IS_SENSITIVE (API 24+), NEVER writes to Room ClipboardDao,
+     * and schedules an automatic 60-second clipboard wipe.
+     */
+    fun copySensitiveOtp(code: String) {
+        val clean = code.trim()
+        if (clean.isEmpty()) return
+        val cm = clipboardManager ?: return
+        val clip = ClipData.newPlainText("Verification code", clean).apply {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                description.extras = android.os.PersistableBundle().apply {
+                    putBoolean(
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            android.content.ClipDescription.EXTRA_IS_SENSITIVE
+                        } else {
+                            "android.content.extra.IS_SENSITIVE"
+                        },
+                        true
+                    )
+                }
+            }
+        }
+        runCatching { cm.setPrimaryClip(clip) }
+        lastSensitiveOtp = clean
+        _lastCaptureStatus.value = "Sensitive verification code copied (clears in 60s)"
+        otpClearJob?.cancel()
+        otpClearJob = scope.launch {
+            kotlinx.coroutines.delay(60_000L)
+            clearPrimaryClipBestEffort(expectedOtp = clean)
+        }
+    }
+
+    fun clearPrimaryClipBestEffort(expectedOtp: String? = lastSensitiveOtp) {
+        val cm = clipboardManager ?: return
+        runCatching {
+            val currentText = runCatching {
+                cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+            }.getOrNull()
+            if (expectedOtp == null || currentText == null || currentText == expectedOtp) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    cm.clearPrimaryClip()
+                } else {
+                    cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                }
+            }
+        }
+        lastSensitiveOtp = null
     }
 
     fun saveClipText(text: String) {

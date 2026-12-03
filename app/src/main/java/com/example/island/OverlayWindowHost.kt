@@ -668,6 +668,8 @@ class OverlayWindowHost(
             !(state.mode == IslandMode.IDLE && settings.whenIdleMode == WhenIdleMode.HIDDEN) &&
             !isAlertOrNotifPrimary
 
+        val isOtpVisible = state.hasActiveVisibleOtp
+
         var flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
 
@@ -685,12 +687,15 @@ class OverlayWindowHost(
         if (useCrossBlur) {
             flags = flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
         }
+        if (isOtpVisible) {
+            flags = flags or WindowManager.LayoutParams.FLAG_SECURE
+        }
 
         val blurRadius = if (useCrossBlur) {
             if (settings.pillStyle == PillStyle.APPLE_GLASS) 26 else 22
         } else 0
 
-        val sig = "$flags:$blurRadius"
+        val sig = "$flags:$blurRadius:$isOtpVisible"
         if (lastDrawingSignature != sig) {
             lastDrawingSignature = sig
             params.flags = flags

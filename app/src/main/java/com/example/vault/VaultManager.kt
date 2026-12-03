@@ -2,6 +2,7 @@ package com.example.vault
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
@@ -429,6 +430,157 @@ class VaultManager(
     suspend fun clearAllVaultFiles() = withContext(Dispatchers.IO) {
         vaultDir.listFiles()?.forEach { runCatching { it.delete() } }
         vaultDao.clearAll()
+    }
+
+    data class ShelfVideoItem(
+        val mediaStoreId: Long,
+        val contentUri: Uri,
+        val displayName: String,
+        val durationMs: Long,
+        val sizeBytes: Long,
+        val dateAddedMs: Long,
+        val thumbnail: Bitmap?
+    )
+
+    suspend fun queryShelfVideos(): List<ShelfVideoItem> = withContext(Dispatchers.IO) {
+        val result = mutableListOf<ShelfVideoItem>()
+        val projection = buildList {
+            add(MediaStore.Video.Media._ID)
+            add(MediaStore.Video.Media.DISPLAY_NAME)
+            add(MediaStore.Video.Media.DURATION)
+            add(MediaStore.Video.Media.SIZE)
+            add(MediaStore.Video.Media.DATE_ADDED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Video.Media.RELATIVE_PATH)
+            }
+        }.toTypedArray()
+
+        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Video.Media.DISPLAY_NAME} LIKE ?"
+        } else {
+            "${MediaStore.Video.Media.DISPLAY_NAME} LIKE ?"
+        }
+        val args = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            arrayOf("%Movies/DynamicIsland%", "Screen_%")
+        } else {
+            arrayOf("Screen_%")
+        }
+
+        runCatching {
+            context.contentResolver.query(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                args,
+                "${MediaStore.Video.Media.DATE_ADDED} DESC"
+            )?.use { c ->
+                val idxId = c.getColumnIndex(MediaStore.Video.Media._ID)
+                val idxName = c.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
+                val idxDur = c.getColumnIndex(MediaStore.Video.Media.DURATION)
+                val idxSize = c.getColumnIndex(MediaStore.Video.Media.SIZE)
+                val idxDate = c.getColumnIndex(MediaStore.Video.Media.DATE_ADDED)
+
+                while (c.moveToNext() && result.size < 40) {
+                    val id = if (idxId >= 0) c.getLong(idxId) else continue
+                    val name = if (idxName >= 0) c.getString(idxName).orEmpty() else "Screen.mp4"
+                    var durationMs = if (idxDur >= 0) c.getLong(idxDur) else 0L
+                    val sizeBytes = if (idxSize >= 0) c.getLong(idxSize) else 0L
+                    if (sizeBytes <= 0L) continue
+                    val dateAdded = if (idxDate >= 0) c.getLong(idxDate) * 1000L else System.currentTimeMillis()
+                    val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+
+                    val (thumb, retrieverDur) = extractVideoMetadata(uri)
+                    if (durationMs <= 0L && retrieverDur > 0L) {
+                        durationMs = retrieverDur
+                    }
+                    result.add(
+                        ShelfVideoItem(
+                            mediaStoreId = id,
+                            contentUri = uri,
+                            displayName = name,
+                            durationMs = durationMs,
+                            sizeBytes = sizeBytes,
+                            dateAddedMs = dateAdded,
+                            thumbnail = thumb
+                        )
+                    )
+                }
+            }
+        }
+        result
+    }
+
+    private fun extractVideoMetadata(uri: Uri): Pair<Bitmap?, Long> {
+        val mmr = android.media.MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(context, uri)
+            val durStr = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+            val durMs = durStr?.toLongOrNull() ?: 0L
+            val rawFrame = mmr.getFrameAtTime(500_000L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: mmr.frameAtTime
+            val thumb = rawFrame?.let { bmp ->
+                val maxSide = 220
+                val w = bmp.width.coerceAtLeast(1)
+                val h = bmp.height.coerceAtLeast(1)
+                if (w <= maxSide && h <= maxSide) bmp
+                else {
+                    val s = maxSide.toFloat() / maxOf(w, h).toFloat()
+                    val scaled = Bitmap.createScaledBitmap(bmp, (w * s).toInt().coerceAtLeast(16), (h * s).toInt().coerceAtLeast(16), true)
+                    if (scaled !== bmp) bmp.recycle()
+                    scaled
+                }
+            }
+            thumb to durMs
+        } catch (_: Throwable) {
+            null to 0L
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }
+
+    fun playShelfVideo(uri: Uri): Boolean {
+        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "video/mp4")
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun shareShelfVideo(uri: Uri, displayName: String): Boolean {
+        val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = "video/mp4"
+            putExtra(android.content.Intent.EXTRA_STREAM, uri)
+            putExtra(android.content.Intent.EXTRA_SUBJECT, displayName)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = android.content.Intent.createChooser(send, "Share recording").apply {
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return runCatching {
+            context.startActivity(chooser)
+            true
+        }.getOrDefault(false)
+    }
+
+    suspend fun renameShelfVideo(uri: Uri, rawNewName: String): Boolean = withContext(Dispatchers.IO) {
+        val clean = rawNewName.trim().replace(Regex("[/\\\\:*?\"<>|]"), "_")
+        if (clean.isEmpty()) return@withContext false
+        val finalName = if (clean.lowercase().endsWith(".mp4")) clean else "$clean.mp4"
+        runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, finalName)
+            }
+            context.contentResolver.update(uri, values, null, null) > 0
+        }.getOrDefault(false)
+    }
+
+    suspend fun deleteShelfVideo(uri: Uri): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            context.contentResolver.delete(uri, null, null) > 0
+        }.getOrDefault(false)
     }
 
     private fun resolveDisplayName(uri: Uri): String? {

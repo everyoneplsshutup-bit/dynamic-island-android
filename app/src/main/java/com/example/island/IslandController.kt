@@ -91,7 +91,9 @@ class IslandController(
             }
 
             val isExistingUpdate = existing != null
+            val suppressPopupsForLandscape = current.isLandscapeHidden && !current.isCalibrationPreview
             val newMode = when {
+                suppressPopupsForLandscape -> IslandMode.IDLE
                 autoExpandToFull && !isExistingUpdate -> {
                     expandedNow = current.mode != IslandMode.EXPANDED
                     IslandMode.EXPANDED
@@ -134,10 +136,13 @@ class IslandController(
         }
 
         if (!actuallyChanged) return
-        if (expandedNow) {
-            onSoundEvent(IslandSoundEvent.EXPAND)
-        } else if (activity is IslandActivity.NotificationPreview) {
-            onSoundEvent(IslandSoundEvent.NOTIFICATION)
+        val suppressSoundForLandscape = _state.value.isLandscapeHidden && !_state.value.isCalibrationPreview
+        if (!suppressSoundForLandscape) {
+            if (expandedNow) {
+                onSoundEvent(IslandSoundEvent.EXPAND)
+            } else if (activity is IslandActivity.NotificationPreview) {
+                onSoundEvent(IslandSoundEvent.NOTIFICATION)
+            }
         }
 
         if (autoDismissMs != null && autoDismissMs > 0L) {
@@ -634,8 +639,156 @@ class IslandController(
         _state.update { it.copy(isCalibrationPreview = active) }
     }
 
+    data class QueuedLandscapeNotification(
+        val activity: IslandActivity.NotificationPreview,
+        val dwellMs: Long,
+        val autoExpand: Boolean,
+        val queuedAtMs: Long,
+        val isOtp: Boolean
+    )
+
+    private val landscapeNotificationQueue = mutableListOf<QueuedLandscapeNotification>()
+
+    fun queueWhileLandscape(
+        activity: IslandActivity.NotificationPreview,
+        dwellMs: Long,
+        autoExpand: Boolean,
+        isOtp: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        synchronized(landscapeNotificationQueue) {
+            landscapeNotificationQueue.removeAll { it.activity.id == activity.id }
+            landscapeNotificationQueue.add(
+                QueuedLandscapeNotification(
+                    activity = activity,
+                    dwellMs = dwellMs,
+                    autoExpand = autoExpand,
+                    queuedAtMs = nowMs,
+                    isOtp = isOtp
+                )
+            )
+            if (landscapeNotificationQueue.size > 12) {
+                landscapeNotificationQueue.removeAt(0)
+            }
+        }
+    }
+
+    fun drainQueuedAfterPortraitReturn(
+        activeSystemKeys: Set<String>,
+        nowMs: Long = System.currentTimeMillis()
+    ): Pair<List<QueuedLandscapeNotification>, List<QueuedLandscapeNotification>> {
+        val snapshot = synchronized(landscapeNotificationQueue) {
+            landscapeNotificationQueue.toList().also { landscapeNotificationQueue.clear() }
+        }
+        val toReplay = mutableListOf<QueuedLandscapeNotification>()
+        val missed = mutableListOf<QueuedLandscapeNotification>()
+        for (item in snapshot) {
+            val maxAge = if (item.isOtp) 60_000L else 120_000L
+            val age = (nowMs - item.queuedAtMs).coerceAtLeast(0L)
+            val stillActive = item.activity.notificationKey.isBlank() || item.activity.notificationKey in activeSystemKeys
+            if (stillActive && age <= maxAge) {
+                toReplay.add(item)
+            } else {
+                missed.add(item)
+            }
+        }
+        return toReplay to missed
+    }
+
+    fun markOngoingNotification(id: String) {
+        _state.update { current ->
+            val updatedQueue = current.activityQueue.map {
+                if (it is IslandActivity.NotificationPreview && it.id == id) it.copy(isOngoing = true) else it
+            }
+            val updatedHist = current.notificationsHistory.map {
+                if (it.id == id) it.copy(isOngoing = true) else it
+            }
+            current.copy(activityQueue = updatedQueue, notificationsHistory = updatedHist)
+        }
+    }
+
+    fun syncCalendarEvent(snapshot: com.example.system.CalendarEventSnapshot?) {
+        val existingCalendarIds = _state.value.activityQueue
+            .filterIsInstance<IslandActivity.CalendarEvent>()
+            .map { it.id }
+        if (snapshot == null) {
+            existingCalendarIds.forEach { removeActivity(it) }
+            return
+        }
+        val calId = "calendar_${snapshot.eventId}"
+        existingCalendarIds.filter { it != calId }.forEach { removeActivity(it) }
+        val mins = snapshot.minutesUntilStart()
+        upsertActivity(
+            IslandActivity.CalendarEvent(
+                id = calId,
+                eventId = snapshot.eventId,
+                title = snapshot.title,
+                startTimeMs = snapshot.startTimeMs,
+                endTimeMs = snapshot.endTimeMs,
+                location = snapshot.location,
+                joinUrl = snapshot.meetingUrl,
+                minutesUntilStart = mins,
+                isJoinEnabled = snapshot.isJoinEnabled()
+            ),
+            autoShowCompact = false
+        )
+    }
+
+    fun updateTiltRotateState(uiState: com.example.system.TiltRotateUiState) {
+        _state.update { current ->
+            if (current.tiltRotateUi == uiState &&
+                current.pendingRotateRotation == (if (uiState.visible) uiState.targetRotation else null)
+            ) {
+                current
+            } else {
+                current.copy(
+                    tiltRotateUi = uiState,
+                    pendingRotateRotation = if (uiState.visible) uiState.targetRotation else null
+                )
+            }
+        }
+    }
+
+    fun updateSuppressedLastHour(count: Int) {
+        _state.update { current ->
+            if (current.suppressedLastHourCount == count) current
+            else current.copy(suppressedLastHourCount = count)
+        }
+    }
+
     fun setDeviceLocked(locked: Boolean) {
-        _state.update { it.copy(isDeviceLocked = locked) }
+        _state.update { current ->
+            if (!locked && !current.isDeviceLocked) return@update current
+            if (locked) {
+                val redactedQueue = current.activityQueue.map { act ->
+                    if (act is IslandActivity.NotificationPreview && (!act.otpCode.isNullOrBlank() || act.hasVisibleOtp)) {
+                        act.copy(
+                            otpCode = null,
+                            isOtpRedacted = true,
+                            title = "Verification code received",
+                            text = "Unlock device to view"
+                        )
+                    } else act
+                }
+                val redactedHist = current.notificationsHistory.map { act ->
+                    if (!act.otpCode.isNullOrBlank() || act.hasVisibleOtp) {
+                        act.copy(
+                            otpCode = null,
+                            isOtpRedacted = true,
+                            title = "Verification code received",
+                            text = "Unlock device to view"
+                        )
+                    } else act
+                }
+                current.copy(
+                    isDeviceLocked = true,
+                    activityQueue = redactedQueue,
+                    notificationsHistory = redactedHist
+                )
+            } else {
+                current.copy(isDeviceLocked = false)
+            }
+        }
     }
 
     fun showTransientBanner(message: String, durationMs: Long = 2400L) {
@@ -736,6 +889,40 @@ class IslandController(
         clearInboxWithUndo()
     }
 
+    fun setLandscapeHidden(hidden: Boolean) {
+        _state.update { current ->
+            if (current.isLandscapeHidden == hidden) return@update current
+            if (hidden) {
+                dwellPauseReasons.remove(DwellPauseReason.EXPANDED)
+                current.copy(
+                    isLandscapeHidden = true,
+                    mode = IslandMode.IDLE,
+                    isMoreRowOpen = false,
+                    isFlashlightCardOpen = false,
+                    pullDownProgress = 0f,
+                    needsKeyboardFocus = false
+                )
+            } else {
+                val restoredMode = when {
+                    current.activityQueue.size >= 2 -> IslandMode.SPLIT
+                    current.activityQueue.size == 1 -> IslandMode.COMPACT
+                    else -> IslandMode.IDLE
+                }
+                current.copy(
+                    isLandscapeHidden = false,
+                    mode = if (current.mode == IslandMode.IDLE) restoredMode else current.mode
+                )
+            }
+        }
+    }
+
+    fun setPendingRotateRotation(rotation: Int?) {
+        _state.update { current ->
+            if (current.pendingRotateRotation == rotation) current
+            else current.copy(pendingRotateRotation = rotation)
+        }
+    }
+
     fun showVolumeHud(percent: Int, isMuted: Boolean, outputLabel: String) {
         val clamped = percent.coerceIn(0, 100)
         upsertActivity(
@@ -754,7 +941,10 @@ class IslandController(
         is IslandActivity.Music -> IslandTab.MUSIC
         is IslandActivity.VoiceRecording -> IslandTab.MEMO
         is IslandActivity.ScreenRecording, is IslandActivity.Volume -> IslandTab.TOOLS
-        is IslandActivity.Alert, is IslandActivity.NotificationPreview, is IslandActivity.DownloadProgress -> IslandTab.ALERTS
+        is IslandActivity.Alert,
+        is IslandActivity.NotificationPreview,
+        is IslandActivity.DownloadProgress,
+        is IslandActivity.CalendarEvent -> IslandTab.ALERTS
         else -> fallback
     }
 
@@ -764,9 +954,14 @@ class IslandController(
         a is IslandActivity.Timer && b is IslandActivity.Timer ->
             a.label == b.label && (a.remainingMs / 1000L) == (b.remainingMs / 1000L) && a.isRunning == b.isRunning
         a is IslandActivity.Charging && b is IslandActivity.Charging ->
-            a.levelPercent == b.levelPercent && a.isCharging == b.isCharging && a.isFull == b.isFull && a.pluggedLabel == b.pluggedLabel
+            a.levelPercent == b.levelPercent && a.isCharging == b.isCharging && a.isFull == b.isFull &&
+                a.pluggedLabel == b.pluggedLabel && a.estimatedMinutesToFull == b.estimatedMinutesToFull &&
+                a.isTrickleCharging == b.isTrickleCharging && a.isEstimatingChargeTime == b.isEstimatingChargeTime &&
+                (a.wattageWatts?.toInt() == b.wattageWatts?.toInt())
         a is IslandActivity.NotificationPreview && b is IslandActivity.NotificationPreview ->
-            a.packageName == b.packageName && a.appName == b.appName && a.title == b.title && a.text == b.text
+            a.packageName == b.packageName && a.appName == b.appName && a.title == b.title && a.text == b.text &&
+                a.channelId == b.channelId && a.otpCode == b.otpCode && a.isOtpRedacted == b.isOtpRedacted &&
+                a.suppressedCount == b.suppressedCount
         a is IslandActivity.DownloadProgress && b is IslandActivity.DownloadProgress ->
             a.title == b.title && a.progress == b.progress && a.max == b.max && a.indeterminate == b.indeterminate && a.speedText == b.speedText
         a is IslandActivity.ScreenRecording && b is IslandActivity.ScreenRecording ->
@@ -775,6 +970,9 @@ class IslandController(
             (a.elapsedMs / 1000L) == (b.elapsedMs / 1000L)
         a is IslandActivity.Volume && b is IslandActivity.Volume ->
             a.streamPercent == b.streamPercent && a.isMuted == b.isMuted && a.outputLabel == b.outputLabel
+        a is IslandActivity.CalendarEvent && b is IslandActivity.CalendarEvent ->
+            a.eventId == b.eventId && a.title == b.title && a.minutesUntilStart == b.minutesUntilStart &&
+                a.joinUrl == b.joinUrl && a.isJoinEnabled == b.isJoinEnabled
         a is IslandActivity.Alert && b is IslandActivity.Alert ->
             a.kind == b.kind && a.title == b.title && a.subtitle == b.subtitle
         else -> false

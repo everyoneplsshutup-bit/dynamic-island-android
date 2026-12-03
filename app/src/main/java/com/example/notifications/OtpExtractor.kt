@@ -7,11 +7,11 @@ package com.example.notifications
 object OtpExtractor {
 
     private val keywordRegex = Regex(
-        """\b(otp|code|pin|passcode|verification|verify|confirm|2fa|auth|login|security)\b""",
+        """\b(otp|code|pin|passcode|verification|verify|confirm|2fa|auth|login|security|one[- ]time)\b""",
         RegexOption.IGNORE_CASE
     )
     private val codeAfterKeywordRegex = Regex(
-        """(?:otp|code|pin|passcode|verification(?:\s+code)?|security\s+code|2fa)\s*(?:is|:|=|-|\s)\s*(\d{4,8})\b""",
+        """(?:otp|code|pin|passcode|verification(?:\s+code)?|security\s+code|2fa|one[- ]time\s+(?:password|code))\s*(?:is|:|=|-|\s)\s*(\d{4,8})\b""",
         RegexOption.IGNORE_CASE
     )
     private val standaloneDigitsRegex = Regex("""(?<![+\d.,:/-])(\d{4,8})(?![+\d.,:/-])""")
@@ -31,6 +31,12 @@ object OtpExtractor {
             .filterNot { yearRegex.matches(it) }
             .toList()
 
-        return candidates.firstOrNull { it.length in 4..8 }
+        return candidates.sortedByDescending { code ->
+            when (code.length) {
+                6 -> 3
+                in 5..7 -> 2
+                else -> 1
+            }
+        }.firstOrNull { it.length in 4..8 }
     }
 }

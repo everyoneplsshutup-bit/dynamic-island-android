@@ -5,27 +5,43 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import android.os.Build
 import com.example.island.AlertKind
 import com.example.island.IslandActivity
 import com.example.island.IslandController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 data class BatteryUiState(
     val levelPercent: Int = 100,
     val isCharging: Boolean = false,
     val isFull: Boolean = false,
     val pluggedLabel: String = "Battery",
-    val wattageWatts: Float? = null
+    val wattageWatts: Float? = null,
+    val isTrickleCharging: Boolean = false,
+    val estimatedMinutesToFull: Int? = null,
+    val isEstimatingChargeTime: Boolean = false
 )
 
+/**
+ * F8 BatteryMonitor:
+ * - Real battery watts from BATTERY_PROPERTY_CURRENT_NOW (µA) * EXTRA_VOLTAGE (mV), ignoring 0 / Int.MIN_VALUE
+ * - EMA alpha = 0.3f sampled every 3.5s while visible charging capsule active
+ * - < 0.5 W flagged as Trickle charging; > 10s stale reading invalidates watts to null
+ * - computeChargeTimeRemaining() (API 28+) -> rounded minutes, 30s "Calculating..." warm-up, local-rate fallback
+ * - 2-second plug/unplug debounce
+ */
 class BatteryMonitor(
     private val context: Context,
     private val islandController: IslandController,
@@ -33,6 +49,24 @@ class BatteryMonitor(
     private val onChargingSound: () -> Unit = {},
     private val onLowBatterySound: () -> Unit = {}
 ) {
+    companion object {
+        private const val EMA_ALPHA = 0.3f
+        private const val SAMPLE_INTERVAL_MS = 3_500L
+        private const val STALE_WATTS_MS = 10_000L
+        private const val DEBOUNCE_PLUG_MS = 2_000L
+        private const val CALCULATING_WINDOW_MS = 30_000L
+
+        fun computeWatts(currentMicroAmps: Int, voltageMilliVolts: Int): Float? {
+            if (currentMicroAmps == 0 || currentMicroAmps == Int.MIN_VALUE || voltageMilliVolts <= 0) {
+                return null
+            }
+            val amps = abs(currentMicroAmps) / 1_000_000f
+            val volts = voltageMilliVolts / 1_000f
+            val watts = amps * volts
+            return watts.takeIf { it > 0f && it <= 150f }
+        }
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val batteryManager = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
 
@@ -44,10 +78,19 @@ class BatteryMonitor(
 
     private var registered = false
     private var lastChargingState: Boolean? = null
+    private var lastVoltageMv: Int = -1
+    private var smoothedWatts: Float? = null
+    private var lastValidWattsAtMs: Long = 0L
+    private var chargeStartedAtMs: Long = 0L
+    private var chargeStartPercent: Int = 0
     private var lastFullNotified = false
     private var shownLow20 = false
     private var shownLow15 = false
     private var shownLow10 = false
+
+    private var samplingJob: Job? = null
+    private var unplugDebounceJob: Job? = null
+    private var plugDebounceJob: Job? = null
 
     init {
         settingsRepository?.let { repo ->
@@ -63,30 +106,59 @@ class BatteryMonitor(
             when (intent.action) {
                 Intent.ACTION_BATTERY_CHANGED -> handleBatteryChanged(intent)
                 Intent.ACTION_POWER_CONNECTED -> {
-                    val cur = _state.value
-                    shownLow20 = false
-                    shownLow15 = false
-                    shownLow10 = false
-                    islandController.updateBatteryTelemetry(cur.levelPercent, isCharging = true, isLowBatteryWarning = false)
-                    emitChargingCapsule(
-                        pct = cur.levelPercent,
-                        isFull = cur.isFull,
-                        wattage = cur.wattageWatts,
-                        pluggedLabel = cur.pluggedLabel,
-                        isFreshConnect = true
-                    )
+                    unplugDebounceJob?.cancel()
+                    plugDebounceJob?.cancel()
+                    plugDebounceJob = scope.launch {
+                        delay(DEBOUNCE_PLUG_MS)
+                        val cur = _state.value
+                        shownLow20 = false
+                        shownLow15 = false
+                        shownLow10 = false
+                        if (chargeStartedAtMs == 0L) {
+                            chargeStartedAtMs = System.currentTimeMillis()
+                            chargeStartPercent = cur.levelPercent
+                        }
+                        islandController.updateBatteryTelemetry(cur.levelPercent, isCharging = true, isLowBatteryWarning = false)
+                        emitChargingCapsule(
+                            pct = cur.levelPercent,
+                            isFull = cur.isFull,
+                            wattage = cur.wattageWatts,
+                            isTrickle = cur.isTrickleCharging,
+                            pluggedLabel = cur.pluggedLabel,
+                            etaMin = cur.estimatedMinutesToFull,
+                            isEstimating = cur.isEstimatingChargeTime,
+                            isFreshConnect = true
+                        )
+                        ensureSamplingLoop()
+                    }
                 }
                 Intent.ACTION_POWER_DISCONNECTED -> {
-                    lastFullNotified = false
-                    islandController.removeActivity("battery_charging")
-                    val cur = _state.value
-                    islandController.updateBatteryTelemetry(cur.levelPercent, isCharging = false, isLowBatteryWarning = cur.levelPercent <= 15)
+                    plugDebounceJob?.cancel()
+                    unplugDebounceJob?.cancel()
+                    unplugDebounceJob = scope.launch {
+                        delay(DEBOUNCE_PLUG_MS)
+                        if (!_state.value.isCharging) {
+                            lastFullNotified = false
+                            smoothedWatts = null
+                            chargeStartedAtMs = 0L
+                            stopSamplingLoop()
+                            islandController.removeActivity("battery_charging")
+                            val cur = _state.value
+                            islandController.updateBatteryTelemetry(
+                                cur.levelPercent,
+                                isCharging = false,
+                                isLowBatteryWarning = cur.levelPercent <= 15
+                            )
+                        }
+                    }
                 }
                 "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED",
                 android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED -> {
                     val lvl = intent.getIntExtra("android.bluetooth.device.extra.BATTERY_LEVEL", -1)
                     @Suppress("DEPRECATION")
-                    val device = intent.getParcelableExtra<android.bluetooth.BluetoothDevice>(android.bluetooth.BluetoothDevice.EXTRA_DEVICE)
+                    val device = intent.getParcelableExtra<android.bluetooth.BluetoothDevice>(
+                        android.bluetooth.BluetoothDevice.EXTRA_DEVICE
+                    )
                     val devName = runCatching { device?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Earbuds"
                     if (lvl in 0..100) {
                         islandController.updateEarbudsBattery(devName, lvl)
@@ -123,9 +195,106 @@ class BatteryMonitor(
     }
 
     fun stop() {
+        stopSamplingLoop()
+        unplugDebounceJob?.cancel()
+        plugDebounceJob?.cancel()
         if (!registered) return
         runCatching { context.unregisterReceiver(receiver) }
         registered = false
+    }
+
+    private fun ensureSamplingLoop() {
+        if (samplingJob?.isActive == true) return
+        samplingJob = scope.launch {
+            while (isActive) {
+                delay(SAMPLE_INTERVAL_MS)
+                val cur = _state.value
+                if (!cur.isCharging) break
+                val chargingVisible = islandController.state.value.activityQueue.any { it.id == "battery_charging" } ||
+                    islandController.state.value.mode.name != "IDLE"
+                if (chargingVisible) {
+                    sampleLivePowerAndUpdate(cur.levelPercent, cur.isFull, cur.pluggedLabel)
+                }
+            }
+        }
+    }
+
+    private fun stopSamplingLoop() {
+        samplingJob?.cancel()
+        samplingJob = null
+    }
+
+    private fun sampleLivePowerAndUpdate(pct: Int, isFull: Boolean, pluggedLabel: String) {
+        val now = System.currentTimeMillis()
+        val currentUa = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: Int.MIN_VALUE
+        val instantWatts = computeWatts(currentUa, lastVoltageMv)
+        if (instantWatts != null) {
+            smoothedWatts = if (smoothedWatts == null) {
+                instantWatts
+            } else {
+                smoothedWatts!! * (1f - EMA_ALPHA) + instantWatts * EMA_ALPHA
+            }
+            lastValidWattsAtMs = now
+        } else if (now - lastValidWattsAtMs > STALE_WATTS_MS) {
+            smoothedWatts = null
+        }
+
+        val wattsOut = smoothedWatts
+        val trickle = wattsOut != null && wattsOut < 0.5f
+        val (etaMin, estimating) = computeEtaMinutes(pct, isFull, wattsOut, now)
+
+        _state.value = _state.value.copy(
+            wattageWatts = if (trickle) null else wattsOut,
+            isTrickleCharging = trickle,
+            estimatedMinutesToFull = etaMin,
+            isEstimatingChargeTime = estimating
+        )
+        if (islandController.state.value.activityQueue.any { it.id == "battery_charging" }) {
+            emitChargingCapsule(
+                pct = pct,
+                isFull = isFull,
+                wattage = if (trickle) null else wattsOut,
+                isTrickle = trickle,
+                pluggedLabel = pluggedLabel,
+                etaMin = etaMin,
+                isEstimating = estimating,
+                isFreshConnect = false
+            )
+        }
+    }
+
+    private fun computeEtaMinutes(
+        pct: Int,
+        isFull: Boolean,
+        watts: Float?,
+        nowMs: Long
+    ): Pair<Int?, Boolean> {
+        if (isFull || pct >= 100) return null to false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && batteryManager != null) {
+            val sysMs = runCatching { batteryManager?.computeChargeTimeRemaining() ?: -1L }.getOrDefault(-1L)
+            if (sysMs > 0L) {
+                val mins = (sysMs / 60_000f).roundToInt().coerceIn(1, 999)
+                return mins to false
+            }
+        }
+        val elapsedSincePlug = if (chargeStartedAtMs > 0L) nowMs - chargeStartedAtMs else 0L
+        if (elapsedSincePlug < CALCULATING_WINDOW_MS) {
+            return null to true
+        }
+        val gainedPct = (pct - chargeStartPercent).coerceAtLeast(0)
+        if (gainedPct >= 2 && elapsedSincePlug > 30_000L) {
+            val minsElapsed = elapsedSincePlug / 60_000f
+            val ratePctPerMin = gainedPct / minsElapsed
+            if (ratePctPerMin > 0.05f) {
+                return ((100 - pct) / ratePctPerMin).roundToInt().coerceIn(1, 999) to false
+            }
+        }
+        if (watts != null && watts >= 2f) {
+            // Rough 18Wh nominal battery fallback estimate
+            val estHours = ((100 - pct) / 100f) * (18f / watts)
+            return (estHours * 60f).roundToInt().coerceIn(1, 999) to false
+        }
+        return null to true
     }
 
     private fun handleBatteryChanged(intent: Intent) {
@@ -145,14 +314,29 @@ class BatteryMonitor(
         }
 
         val voltageMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1)
-        val currentUa = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: Int.MIN_VALUE
-        val wattage = if (isCharging && voltageMv > 0 && currentUa != Int.MIN_VALUE && abs(currentUa) > 10_000) {
-            val amps = abs(currentUa) / 1_000_000f
-            val volts = voltageMv / 1000f
-            (volts * amps).takeIf { it in 0.5f..150f }
-        } else {
-            null
+        if (voltageMv > 0) lastVoltageMv = voltageMv
+
+        val now = System.currentTimeMillis()
+        if (isCharging && chargeStartedAtMs == 0L) {
+            chargeStartedAtMs = now
+            chargeStartPercent = pct
+        } else if (!isCharging) {
+            chargeStartedAtMs = 0L
         }
+
+        val currentUa = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: Int.MIN_VALUE
+        val instantWatts = if (isCharging) computeWatts(currentUa, lastVoltageMv) else null
+        if (instantWatts != null) {
+            smoothedWatts = if (smoothedWatts == null) instantWatts else smoothedWatts!! * (1f - EMA_ALPHA) + instantWatts * EMA_ALPHA
+            lastValidWattsAtMs = now
+        } else if (!isCharging || now - lastValidWattsAtMs > STALE_WATTS_MS) {
+            smoothedWatts = null
+        }
+
+        val wattsOut = if (isCharging) smoothedWatts else null
+        val isTrickle = isCharging && wattsOut != null && wattsOut < 0.5f
+        val displayWatts = if (isTrickle) null else wattsOut
+        val (etaMin, estimating) = if (isCharging) computeEtaMinutes(pct, isFull, displayWatts, now) else (null to false)
 
         val lowWarningActive = !isCharging && pct <= 15
         _state.value = BatteryUiState(
@@ -160,7 +344,10 @@ class BatteryMonitor(
             isCharging = isCharging,
             isFull = isFull,
             pluggedLabel = pluggedLabel,
-            wattageWatts = wattage
+            wattageWatts = displayWatts,
+            isTrickleCharging = isTrickle,
+            estimatedMinutesToFull = etaMin,
+            isEstimatingChargeTime = estimating
         )
         islandController.updateBatteryTelemetry(
             levelPercent = pct,
@@ -172,15 +359,18 @@ class BatteryMonitor(
         lastChargingState = isCharging
 
         if (isCharging) {
+            unplugDebounceJob?.cancel()
             shownLow20 = false
             shownLow15 = false
             shownLow10 = false
+            ensureSamplingLoop()
             if (wasCharging == false) {
-                emitChargingCapsule(pct, isFull, wattage, pluggedLabel, isFreshConnect = true)
+                emitChargingCapsule(pct, isFull, displayWatts, isTrickle, pluggedLabel, etaMin, estimating, isFreshConnect = true)
             } else if (islandController.state.value.activityQueue.any { it.id == "battery_charging" }) {
-                emitChargingCapsule(pct, isFull, wattage, pluggedLabel, isFreshConnect = false)
+                emitChargingCapsule(pct, isFull, displayWatts, isTrickle, pluggedLabel, etaMin, estimating, isFreshConnect = false)
             }
         } else {
+            stopSamplingLoop()
             if (pct > 22) {
                 shownLow20 = false
                 shownLow15 = false
@@ -249,20 +439,26 @@ class BatteryMonitor(
         pct: Int,
         isFull: Boolean,
         wattage: Float?,
+        isTrickle: Boolean,
         pluggedLabel: String,
+        etaMin: Int?,
+        isEstimating: Boolean,
         isFreshConnect: Boolean
     ) {
         val cfg = latestSettings.eventConfig(EventKind.CHARGING)
         if (!latestSettings.batteryEnabled || !cfg.enabled) return
         if (isFreshConnect) onChargingSound()
-        val capsuleDuration = 2000L
+        val capsuleDuration = 2800L
         islandController.upsertActivity(
             IslandActivity.Charging(
                 levelPercent = pct,
                 isCharging = true,
                 isFull = isFull,
                 wattageWatts = wattage,
-                pluggedLabel = pluggedLabel
+                isTrickleCharging = isTrickle,
+                pluggedLabel = pluggedLabel,
+                estimatedMinutesToFull = etaMin,
+                isEstimatingChargeTime = isEstimating
             ),
             autoShowCompact = isFreshConnect,
             autoDismissMs = if (isFreshConnect) capsuleDuration else null,

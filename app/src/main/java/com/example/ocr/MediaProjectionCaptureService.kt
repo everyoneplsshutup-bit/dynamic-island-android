@@ -50,6 +50,22 @@ class MediaProjectionCaptureService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         const val ACTION_STOP_RECORDING = "com.example.action.STOP_SCREEN_RECORDING"
         private const val NOTIF_ID = 3042
+
+        fun formatScreenRecordingFilename(
+            date: java.util.Date = java.util.Date(),
+            existingNames: Set<String> = emptySet()
+        ): String {
+            val base = "Screen_" + java.text.SimpleDateFormat("yyyy-MM-dd_HHmm", java.util.Locale.US)
+                .format(date)
+            val firstCandidate = "$base.mp4"
+            if (firstCandidate !in existingNames) return firstCandidate
+            var suffix = 2
+            while (true) {
+                val candidate = "${base}_${suffix}.mp4"
+                if (candidate !in existingNames) return candidate
+                suffix++
+            }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -115,8 +131,44 @@ class MediaProjectionCaptureService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun hasMinimumRecordingSpace(): Boolean {
+        return runCatching {
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+                ?.takeIf { it.exists() } ?: filesDir
+            val stat = android.os.StatFs(dir.absolutePath)
+            stat.availableBytes >= 200L * 1024L * 1024L
+        }.getOrDefault(true)
+    }
+
+    private fun buildUniqueScreenRecordFilename(): String {
+        val date = java.util.Date()
+        val base = "Screen_" + java.text.SimpleDateFormat("yyyy-MM-dd_HHmm", java.util.Locale.US)
+            .format(date)
+        val existingNames = runCatching {
+            val cols = arrayOf(MediaStore.Video.Media.DISPLAY_NAME)
+            val sel = "${MediaStore.Video.Media.DISPLAY_NAME} LIKE ?"
+            val args = arrayOf("${base}%")
+            buildSet<String> {
+                contentResolver.query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cols, sel, args, null)?.use { c ->
+                    val idx = c.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
+                    while (idx >= 0 && c.moveToNext()) {
+                        c.getString(idx)?.let { add(it) }
+                    }
+                }
+            }
+        }.getOrDefault(emptySet())
+
+        return formatScreenRecordingFilename(date = date, existingNames = existingNames)
+    }
+
     private fun startScreenRecording(mp: MediaProjection) {
         val app = applicationContext as? DynamicIslandApp
+        if (!hasMinimumRecordingSpace()) {
+            app?.soundManager?.playError()
+            app?.islandController?.showTransientBanner("Low storage (<200 MB free)")
+            cleanupAndStop()
+            return
+        }
         val mainHandler = Handler(Looper.getMainLooper())
         val callback = object : MediaProjection.Callback() {
             override fun onStop() {
@@ -168,6 +220,8 @@ class MediaProjectionCaptureService : Service() {
         }
     }
 
+    private var savedRecordingFileName: String = ""
+
     @Suppress("DEPRECATION")
     private fun beginMediaRecorder(mp: MediaProjection): Boolean {
         return runCatching {
@@ -176,7 +230,8 @@ class MediaProjectionCaptureService : Service() {
             val rawH = (dm.heightPixels.coerceAtLeast(640) / 2) * 2
             val density = dm.densityDpi
 
-            val fileName = "DynamicIsland_${System.currentTimeMillis()}.mp4"
+            val fileName = buildUniqueScreenRecordFilename()
+            savedRecordingFileName = fileName
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -224,38 +279,63 @@ class MediaProjectionCaptureService : Service() {
         recordingJob?.cancel()
         recordingJob = null
         val hadRecorder = mediaRecorder != null
+        // Strict teardown order: MediaRecorder -> VirtualDisplay -> MediaProjection -> PFD
         runCatching { mediaRecorder?.stop() }
         runCatching { mediaRecorder?.reset() }
         runCatching { mediaRecorder?.release() }
         mediaRecorder = null
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+
+        val mp = projection
+        val cb = projectionCallback
+        projection = null
+        projectionCallback = null
+        if (mp != null && cb != null) {
+            runCatching { mp.unregisterCallback(cb) }
+        }
+        runCatching { mp?.stop() }
+
         runCatching { outputPfd?.close() }
         outputPfd = null
 
         val uri = outputUri
         outputUri = null
-        if (uri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            runCatching {
-                val values = ContentValues().apply {
-                    put(MediaStore.Video.Media.IS_PENDING, 0)
+        var validFile = false
+        if (uri != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Video.Media.IS_PENDING, 0)
+                    }
+                    contentResolver.update(uri, values, null, null)
                 }
-                contentResolver.update(uri, values, null, null)
+            }
+            val sizeBytes = runCatching {
+                contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+            }.getOrDefault(0L)
+            if (sizeBytes <= 0L) {
+                runCatching { contentResolver.delete(uri, null, null) }
+            } else {
+                validFile = true
             }
         }
 
         val app = applicationContext as? DynamicIslandApp
         app?.islandController?.removeActivity("screen_rec")
         app?.islandController?.setScreenRecording(false)
-        if (notifySaved && hadRecorder) {
+        if (notifySaved && hadRecorder && validFile) {
             app?.soundManager?.playSuccess()
+            val label = savedRecordingFileName.ifBlank { "Movies/DynamicIsland" }
             app?.islandController?.upsertActivity(
                 IslandActivity.Alert(
                     id = "screen_rec_saved_${System.currentTimeMillis()}",
                     kind = AlertKind.GENERAL,
                     title = "Recording saved",
-                    subtitle = "Saved to Movies/DynamicIsland"
+                    subtitle = label
                 ),
                 autoShowCompact = true,
-                autoDismissMs = 2200L
+                autoDismissMs = 2400L
             )
         }
         cleanupAndStop()

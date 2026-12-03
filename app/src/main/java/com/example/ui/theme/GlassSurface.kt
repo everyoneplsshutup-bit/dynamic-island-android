@@ -188,7 +188,7 @@ fun Modifier.islandGlassChrome(
                         shader.setFloatUniform("iResolution", size.width, size.height)
                         shader.setFloatUniform("iLightPos", size.width * 0.25f, size.height * 0.12f)
                         shader.setFloatUniform("iRefractStrength", 10.5f)
-                        shader.setFloatUniform("iBendScale", -145f)
+                        shader.setFloatUniform("iBendScale", -112f)
                         renderEffect = AndroidRenderEffect
                             .createRuntimeShaderEffect(shader, "content")
                             .asComposeRenderEffect()

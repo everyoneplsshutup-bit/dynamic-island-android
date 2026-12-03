@@ -90,6 +90,9 @@ class IslandService : AccessibilityService() {
     private var screenshotCheckJob: Job? = null
     private var lastTreePromptTimeMs: Long = 0L
     private var postedInitialWelcome = false
+    private var landscapeDebounceJob: Job? = null
+    private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
+    private var keyguardLockedListener: KeyguardManager.KeyguardLockedStateListener? = null
 
     private var screenReceiverRegistered = false
     private val lockReceiver = object : BroadcastReceiver() {
@@ -128,6 +131,8 @@ class IslandService : AccessibilityService() {
         app.mediaHub.start()
         measureDisplayCutout()
         registerLockReceiver()
+        registerKeyguardStateListener(app)
+        registerDisplayListener(app)
         registerScreenshotObserver(app)
         IslandKeepAliveService.start(this)
 
@@ -138,7 +143,9 @@ class IslandService : AccessibilityService() {
             app.settingsRepository.update { it.copy(accessibilityWasEnabled = true) }
 
             measureDisplayCutout()
-            if (initialSettings.islandEnabled) {
+            val landscapeBlocked = isLandscapeHideActive(initialSettings, latestState)
+            app.islandController.setLandscapeHidden(landscapeBlocked)
+            if (initialSettings.islandEnabled && !landscapeBlocked) {
                 val attached = overlayHost?.attach(app, latestSettings, latestState, latestKeepAwake) == true
                 _isHostingOverlay.value = attached
                 if (attached && !postedInitialWelcome) {
@@ -157,8 +164,134 @@ class IslandService : AccessibilityService() {
             }
             val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
             app.islandController.setDeviceLocked(km?.isKeyguardLocked == true)
+            updateTiltMonitorGuards(app)
             observeStateAndSettings(app)
         }
+    }
+
+    private fun isLandscapeHideActive(settings: IslandSettings, state: IslandState): Boolean {
+        val zone = _liveExclusionZone.value ?: DeadZoneGeometry.measureLive(this, settings)
+        return settings.hideInLandscape && zone.isLandscape && !state.isCalibrationPreview
+    }
+
+    private fun handleOrientationChangedDebounced(app: DynamicIslandApp, immediate: Boolean = false) {
+        landscapeDebounceJob?.cancel()
+        landscapeDebounceJob = serviceScope.launch {
+            if (!immediate) delay(300L)
+            measureDisplayCutout()
+            val shouldHide = isLandscapeHideActive(latestSettings, latestState)
+            val wasHidden = latestState.isLandscapeHidden
+            if (shouldHide) {
+                if (overlayHost?.isAttached?.value == true) {
+                    overlayHost?.detach()
+                    _isHostingOverlay.value = false
+                }
+                app.islandController.setLandscapeHidden(true)
+                app.islandController.setHiddenReason("Hidden in landscape", serviceAlive = true)
+            } else {
+                app.islandController.setLandscapeHidden(false)
+                if (latestSettings.islandEnabled && overlayHost?.isAttached?.value != true) {
+                    val attached = overlayHost?.attach(app, latestSettings, latestState, latestKeepAwake) == true
+                    _isHostingOverlay.value = attached
+                }
+                overlayHost?.updateLayout(
+                    state = latestState,
+                    settings = latestSettings,
+                    keepAwake = latestKeepAwake,
+                    zone = _liveExclusionZone.value,
+                    forceTouch = true
+                )
+                if (wasHidden) {
+                    replayQueuedLandscapeNotifications(app)
+                }
+            }
+            updateTiltMonitorGuards(app)
+        }
+    }
+
+    private fun replayQueuedLandscapeNotifications(app: DynamicIslandApp) {
+        val activeKeys = com.example.notifications.NotificationActionBridge.getActiveNotificationKeys()
+        val (toReplay, missed) = app.islandController.drainQueuedAfterPortraitReturn(activeKeys)
+        toReplay.forEach { queued ->
+            app.islandController.upsertActivity(
+                queued.activity,
+                autoShowCompact = true,
+                autoDismissMs = queued.dwellMs,
+                autoExpandToFull = queued.autoExpand
+            )
+        }
+        if (missed.isNotEmpty()) {
+            serviceScope.launch(Dispatchers.IO) {
+                missed.forEach { m ->
+                    app.database.notificationDao().insert(
+                        com.example.notifications.NotificationEntity(
+                            notificationKey = m.activity.notificationKey.ifBlank { m.activity.id },
+                            packageName = m.activity.packageName,
+                            appName = m.activity.appName,
+                            title = m.activity.title,
+                            text = m.activity.text,
+                            channelId = m.activity.channelId,
+                            channelName = m.activity.channelName,
+                            timestamp = m.queuedAtMs,
+                            statusBadge = "Missed while rotated"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun updateTiltMonitorGuards(app: DynamicIslandApp) {
+        val zone = _liveExclusionZone.value
+        val isPortrait = !(zone?.isLandscape ?: (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE))
+        app.tiltRotateMonitor.updateGuards(
+            featureEnabled = latestSettings.autoRotateButtonEnabled,
+            portraitScreen = isPortrait,
+            landscapeHidden = latestState.isLandscapeHidden,
+            activeOtpVisible = latestState.hasActiveVisibleOtp
+        )
+    }
+
+    private fun registerDisplayListener(app: DynamicIslandApp) {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager ?: return
+        val listener = object : android.hardware.display.DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == Display.DEFAULT_DISPLAY) {
+                    handleOrientationChangedDebounced(app, immediate = false)
+                }
+            }
+        }
+        displayListener = listener
+        dm.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+    }
+
+    private fun unregisterDisplayListener() {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager ?: return
+        displayListener?.let { runCatching { dm.unregisterDisplayListener(it) } }
+        displayListener = null
+    }
+
+    private fun registerKeyguardStateListener(app: DynamicIslandApp) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val listener = KeyguardManager.KeyguardLockedStateListener { isLocked ->
+                serviceScope.launch(Dispatchers.Main.immediate) {
+                    app.islandController.setDeviceLocked(isLocked)
+                }
+            }
+            keyguardLockedListener = listener
+            runCatching { km.addKeyguardLockedStateListener(mainExecutor, listener) }
+        }
+    }
+
+    private fun unregisterKeyguardStateListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return
+        keyguardLockedListener?.let { runCatching { km.removeKeyguardLockedStateListener(it) } }
+        keyguardLockedListener = null
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -175,19 +308,27 @@ class IslandService : AccessibilityService() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        measureDisplayCutout()
-        overlayHost?.updateLayout(
-            state = latestState,
-            settings = latestSettings,
-            keepAwake = latestKeepAwake,
-            zone = _liveExclusionZone.value,
-            forceTouch = true
-        )
+        val app = applicationContext as? DynamicIslandApp
+        if (app != null) {
+            handleOrientationChangedDebounced(app, immediate = false)
+        } else {
+            measureDisplayCutout()
+            overlayHost?.updateLayout(
+                state = latestState,
+                settings = latestSettings,
+                keepAwake = latestKeepAwake,
+                zone = _liveExclusionZone.value,
+                forceTouch = true
+            )
+        }
     }
 
     override fun onDestroy() {
         _isRunning.value = false
         _isHostingOverlay.value = false
+        landscapeDebounceJob?.cancel()
+        unregisterDisplayListener()
+        unregisterKeyguardStateListener()
         unregisterLockReceiver()
         unregisterScreenshotObserver()
         overlayHost?.detach()
@@ -208,7 +349,10 @@ class IslandService : AccessibilityService() {
                 latestSettings = settings
                 measureDisplayCutout()
                 val host = overlayHost ?: return@collectLatest
-                if (settings.islandEnabled) {
+                val landscapeBlocked = isLandscapeHideActive(settings, latestState)
+                app.islandController.setLandscapeHidden(landscapeBlocked)
+                updateTiltMonitorGuards(app)
+                if (settings.islandEnabled && !landscapeBlocked) {
                     if (!host.isAttached.value) {
                         val attached = host.attach(app, settings, latestState, latestKeepAwake)
                         _isHostingOverlay.value = attached
@@ -232,7 +376,8 @@ class IslandService : AccessibilityService() {
                         host.detach()
                         _isHostingOverlay.value = false
                     }
-                    app.islandController.setHiddenReason("Master switch turned OFF in Home Hub", serviceAlive = true)
+                    val reason = if (landscapeBlocked) "Hidden in landscape" else "Master switch turned OFF in Home Hub"
+                    app.islandController.setHiddenReason(reason, serviceAlive = true)
                 }
             }
         }
@@ -242,9 +387,13 @@ class IslandService : AccessibilityService() {
                 app.clipboardMonitor.setForegroundActive(
                     state.mode == IslandMode.EXPANDED && latestSettings.clipboardHistoryEnabled
                 )
-                overlayHost?.updateLayout(state, latestSettings, latestKeepAwake, _liveExclusionZone.value)
+                updateTiltMonitorGuards(app)
+                if (!isLandscapeHideActive(latestSettings, state)) {
+                    overlayHost?.updateLayout(state, latestSettings, latestKeepAwake, _liveExclusionZone.value)
+                }
                 val updatedReason = when {
                     !latestSettings.islandEnabled -> "Master switch turned OFF in Home Hub"
+                    state.isLandscapeHidden -> "Hidden in landscape"
                     overlayHost?.isAttached?.value != true -> "Overlay permission blocked"
                     state.isDeviceLocked && latestSettings.lockScreenPreset == com.example.system.LockScreenPreset.HIDDEN ->
                         "Hidden on lock screen"

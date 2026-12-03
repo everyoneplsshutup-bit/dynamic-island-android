@@ -80,6 +80,8 @@ class IslandKeepAliveService : Service() {
     private var latestSettings: IslandSettings = IslandSettings()
     private var latestState: IslandState = IslandState()
     private var latestKeepAwake: Boolean = false
+    private var landscapeDebounceJob: Job? = null
+    private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -97,6 +99,7 @@ class IslandKeepAliveService : Service() {
         }
 
         ensureFallbackHostInitialized()
+        registerDisplayListener()
         startMonitor()
         startFallbackOverlayLoop()
         return START_STICKY
@@ -104,9 +107,68 @@ class IslandKeepAliveService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        val zone = DeadZoneGeometry.measureLive(this, latestSettings)
+        scheduleLandscapeSync()
+    }
+
+    private fun isLandscapeBlocked(settings: IslandSettings, state: IslandState): Boolean {
+        val zone = DeadZoneGeometry.measureLive(this, settings)
         localExclusionZone.value = zone
-        fallbackHost?.updateLayout(latestState, latestSettings, latestKeepAwake, zone, forceTouch = true)
+        return settings.hideInLandscape && zone.isLandscape && !state.isCalibrationPreview
+    }
+
+    private fun scheduleLandscapeSync() {
+        val app = applicationContext as? DynamicIslandApp ?: return
+        landscapeDebounceJob?.cancel()
+        landscapeDebounceJob = scope.launch {
+            delay(300L)
+            val blocked = isLandscapeBlocked(latestSettings, latestState)
+            val wasHidden = latestState.isLandscapeHidden
+            app.islandController.setLandscapeHidden(blocked)
+            if (blocked) {
+                fallbackHost?.detach()
+                _isFallbackHosting.value = false
+                app.islandController.setHiddenReason("Hidden in landscape", serviceAlive = true)
+            } else {
+                val accHosting = IslandService.isHostingOverlay.value
+                val host = fallbackHost
+                if (host != null && !accHosting && latestSettings.islandEnabled && Settings.canDrawOverlays(this@IslandKeepAliveService)) {
+                    if (!host.isAttached.value) {
+                        val ok = host.attach(app, latestSettings, latestState, latestKeepAwake)
+                        _isFallbackHosting.value = ok
+                    } else {
+                        host.updateLayout(latestState, latestSettings, latestKeepAwake, localExclusionZone.value, forceTouch = true)
+                    }
+                    if (wasHidden) {
+                        val activeKeys = com.example.notifications.NotificationActionBridge.getActiveNotificationKeys()
+                        val (toReplay, _) = app.islandController.drainQueuedAfterPortraitReturn(activeKeys)
+                        toReplay.forEach { q ->
+                            app.islandController.upsertActivity(
+                                q.activity,
+                                autoShowCompact = true,
+                                autoDismissMs = q.dwellMs,
+                                autoExpandToFull = q.autoExpand
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun registerDisplayListener() {
+        if (displayListener != null) return
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager ?: return
+        val listener = object : android.hardware.display.DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == android.view.Display.DEFAULT_DISPLAY) {
+                    scheduleLandscapeSync()
+                }
+            }
+        }
+        displayListener = listener
+        dm.registerDisplayListener(listener, android.os.Handler(android.os.Looper.getMainLooper()))
     }
 
     private fun ensureFallbackHostInitialized() {
@@ -141,12 +203,15 @@ class IslandKeepAliveService : Service() {
                     accHosting to settings
                 }.collectLatest { (accHosting, settings) ->
                     latestSettings = settings
-                    val zone = DeadZoneGeometry.measureLive(this@IslandKeepAliveService, settings)
-                    localExclusionZone.value = zone
+                    val blockedByLandscape = isLandscapeBlocked(settings, latestState)
+                    if (!accHosting) {
+                        app.islandController.setLandscapeHidden(blockedByLandscape)
+                    }
 
                     val host = fallbackHost ?: return@collectLatest
                     val shouldHostFallback = !accHosting &&
                         settings.islandEnabled &&
+                        !blockedByLandscape &&
                         Settings.canDrawOverlays(this@IslandKeepAliveService)
 
                     if (shouldHostFallback) {
@@ -158,7 +223,7 @@ class IslandKeepAliveService : Service() {
                                 serviceAlive = true
                             )
                         } else {
-                            host.updateLayout(latestState, settings, latestKeepAwake, zone, forceTouch = true)
+                            host.updateLayout(latestState, settings, latestKeepAwake, localExclusionZone.value, forceTouch = true)
                             val reason = when {
                                 latestState.isDeviceLocked && settings.lockScreenPreset == com.example.system.LockScreenPreset.HIDDEN ->
                                     "Hidden on lock screen"
@@ -171,12 +236,15 @@ class IslandKeepAliveService : Service() {
                     } else if (host.isAttached.value) {
                         host.detach()
                         _isFallbackHosting.value = false
-                        if (!accHosting && !settings.islandEnabled) {
+                        if (!accHosting && blockedByLandscape) {
+                            app.islandController.setHiddenReason("Hidden in landscape", serviceAlive = true)
+                        } else if (!accHosting && !settings.islandEnabled) {
                             app.islandController.setHiddenReason("Master switch turned OFF in Home Hub", serviceAlive = true)
                         }
                     } else if (!accHosting) {
                         val reason = when {
                             !settings.islandEnabled -> "Master switch turned OFF in Home Hub"
+                            blockedByLandscape -> "Hidden in landscape"
                             !Settings.canDrawOverlays(this@IslandKeepAliveService) ->
                                 "Draw-over-other-apps & Accessibility both inactive"
                             else -> "Waiting for overlay host"
@@ -189,7 +257,9 @@ class IslandKeepAliveService : Service() {
             launch {
                 app.islandController.state.collectLatest { state ->
                     latestState = state
-                    fallbackHost?.updateLayout(state, latestSettings, latestKeepAwake, localExclusionZone.value)
+                    if (!isLandscapeBlocked(latestSettings, state)) {
+                        fallbackHost?.updateLayout(state, latestSettings, latestKeepAwake, localExclusionZone.value)
+                    }
                 }
             }
 
@@ -216,13 +286,19 @@ class IslandKeepAliveService : Service() {
                 val wasEnabled = settings.accessibilityWasEnabled
                 val accHosting = IslandService.isHostingOverlay.value
                 val host = fallbackHost
+                val blockedByLandscape = isLandscapeBlocked(settings, latestState)
 
-                if (host != null && !accHosting && settings.islandEnabled && Settings.canDrawOverlays(this@IslandKeepAliveService)) {
+                if (host != null && !accHosting && settings.islandEnabled && !blockedByLandscape &&
+                    Settings.canDrawOverlays(this@IslandKeepAliveService)
+                ) {
                     if (!host.isAttached.value) {
                         localExclusionZone.value = DeadZoneGeometry.measureLive(this@IslandKeepAliveService, settings)
                         val ok = host.attach(app, settings, latestState, latestKeepAwake)
                         _isFallbackHosting.value = ok
                     }
+                } else if (host != null && blockedByLandscape && host.isAttached.value) {
+                    host.detach()
+                    _isFallbackHosting.value = false
                 }
 
                 if (active) {
@@ -282,6 +358,12 @@ class IslandKeepAliveService : Service() {
     override fun onDestroy() {
         monitorJob?.cancel()
         overlaySyncJob?.cancel()
+        landscapeDebounceJob?.cancel()
+        displayListener?.let { listener ->
+            (getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager)
+                ?.let { dm -> runCatching { dm.unregisterDisplayListener(listener) } }
+        }
+        displayListener = null
         fallbackHost?.detach()
         fallbackHost = null
         _isFallbackHosting.value = false

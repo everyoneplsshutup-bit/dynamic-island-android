@@ -70,6 +70,12 @@ class DynamicIslandApp : Application() {
         private set
     lateinit var audioSystemMonitor: AudioSystemMonitor
         private set
+    lateinit var spamSuppressionEngine: com.example.notifications.SpamSuppressionEngine
+        private set
+    lateinit var calendarMonitor: com.example.system.CalendarMonitor
+        private set
+    lateinit var tiltRotateMonitor: com.example.system.TiltRotateMonitor
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -108,14 +114,35 @@ class DynamicIslandApp : Application() {
             settingsRepository = settingsRepository,
             onRingerFeedbackSound = { soundManager.playTap() }
         )
+        spamSuppressionEngine = com.example.notifications.SpamSuppressionEngine(packageName)
+        calendarMonitor = com.example.system.CalendarMonitor(this, appScope)
+        tiltRotateMonitor = com.example.system.TiltRotateMonitor(this, appScope)
 
         batteryMonitor.start()
         privacyOpsMonitor.start()
         audioSystemMonitor.start()
+        calendarMonitor.start()
         publishDirectShareShortcuts()
 
         appScope.launch {
             vaultManager.processExpirations()
+        }
+        appScope.launch(Dispatchers.Main.immediate) {
+            calendarMonitor.upcomingEvent.collect { event ->
+                islandController.syncCalendarEvent(event)
+            }
+        }
+        appScope.launch(Dispatchers.Main.immediate) {
+            tiltRotateMonitor.state.collect { tiltState ->
+                islandController.updateTiltRotateState(tiltState)
+            }
+        }
+        appScope.launch {
+            settingsRepository.settingsFlow.collect { s ->
+                calendarMonitor.setEnabled(
+                    s.calendarEventsEnabled && s.eventConfig(com.example.system.EventKind.CALENDAR).enabled
+                )
+            }
         }
     }
 
@@ -178,6 +205,9 @@ class DynamicIslandApp : Application() {
     suspend fun deleteAllUserData() {
         database.notificationDao().clearAll()
         database.appRuleDao().clearAll()
+        database.channelRuleDao().clearAll()
+        database.taskDao().clearAll()
+        database.appIconAccentDao().clearAll()
         database.noteDao().clearAll()
         database.voiceMemoDao().clearAll()
         database.clipboardDao().clearAll()

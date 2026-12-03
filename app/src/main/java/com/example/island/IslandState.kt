@@ -175,7 +175,10 @@ sealed interface IslandActivity {
         val isCharging: Boolean,
         val isFull: Boolean,
         val wattageWatts: Float? = null,
-        val pluggedLabel: String = "Fast AC"
+        val isTrickleCharging: Boolean = false,
+        val pluggedLabel: String = "Fast AC",
+        val estimatedMinutesToFull: Int? = null,
+        val isEstimatingChargeTime: Boolean = false
     ) : IslandActivity
 
     data class NotificationPreview(
@@ -187,8 +190,22 @@ sealed interface IslandActivity {
         val title: String,
         val text: String,
         val hasPicture: Boolean = false,
-        val actions: List<NotificationActionItem> = emptyList()
-    ) : IslandActivity
+        val actions: List<NotificationActionItem> = emptyList(),
+        val channelId: String = "",
+        val channelName: String = "",
+        val iconAccentArgb: Int? = null,
+        val notificationKey: String = "",
+        val otpCode: String? = null,
+        val otpExpiresAtMs: Long = 0L,
+        val isOtpRedacted: Boolean = false,
+        val suppressedCount: Int = 0,
+        val statusBadge: String = "",
+        val isOngoing: Boolean = false,
+        val isGroupChild: Boolean = false,
+        val groupKey: String? = null
+    ) : IslandActivity {
+        val hasVisibleOtp: Boolean get() = !otpCode.isNullOrBlank() && !isOtpRedacted
+    }
 
     data class Alert(
         override val id: String,
@@ -217,7 +234,8 @@ sealed interface IslandActivity {
         val max: Int,
         val indeterminate: Boolean,
         val speedText: String = "",
-        val etaText: String = ""
+        val etaText: String = "",
+        val iconAccentArgb: Int? = null
     ) : IslandActivity
 
     data class ScreenRecording(
@@ -236,6 +254,20 @@ sealed interface IslandActivity {
         val streamPercent: Int,
         val isMuted: Boolean,
         val outputLabel: String = "Speaker"
+    ) : IslandActivity
+
+    data class CalendarEvent(
+        override val id: String,
+        override val priority: Int = 82,
+        override val timestamp: Long = System.currentTimeMillis(),
+        val eventId: Long,
+        val title: String,
+        val startTimeMs: Long,
+        val endTimeMs: Long,
+        val location: String = "",
+        val joinUrl: String? = null,
+        val minutesUntilStart: Int = 0,
+        val isJoinEnabled: Boolean = minutesUntilStart <= 5
     ) : IslandActivity
 }
 
@@ -269,11 +301,17 @@ data class IslandState(
     val diagnostics: DiagnosticsSnapshot = DiagnosticsSnapshot(),
     val privacyIndicator: PrivacyIndicatorState = PrivacyIndicatorState(),
     val isScreenRecording: Boolean = false,
+    val isLandscapeHidden: Boolean = false,
+    val pendingRotateRotation: Int? = null,
+    val tiltRotateUi: com.example.system.TiltRotateUiState = com.example.system.TiltRotateUiState(),
+    val suppressedLastHourCount: Int = 0,
     val dwellTargetActivityId: String? = null,
     val dwellTotalMs: Long = 0L,
     val dwellRemainingMs: Long = 0L,
     val isDwellPaused: Boolean = false
 ) {
+    val hasActiveVisibleOtp: Boolean
+        get() = activityQueue.any { it is IslandActivity.NotificationPreview && it.hasVisibleOtp }
     val primaryActivity: IslandActivity?
         get() {
             val promoted = promotedPrimaryId?.let { id -> activityQueue.firstOrNull { it.id == id } }

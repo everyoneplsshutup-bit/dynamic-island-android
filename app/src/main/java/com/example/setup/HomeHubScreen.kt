@@ -588,7 +588,7 @@ fun HomeHubScreen(
                         fontSize = 11.sp
                     )
                     Text(
-                        "Last Notif: ${diag.lastNotificationApp} · Suppressed: ${diag.lastSuppressionReason}",
+                        "Last Notif: ${diag.lastNotificationApp} · Suppressed: ${diag.lastSuppressionReason} (${islandState.suppressedLastHourCount}/1h)",
                         color = IslandColors.TextTertiary,
                         fontSize = 11.sp,
                         maxLines = 1,

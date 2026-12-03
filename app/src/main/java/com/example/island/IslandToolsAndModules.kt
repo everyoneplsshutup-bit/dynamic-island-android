@@ -175,6 +175,7 @@ private enum class VaultFilter(val label: String) {
     ALL("All"),
     SCREENSHOTS("Screenshots"),
     PHOTOS("Photos"),
+    VIDEOS("Videos"),
     TRASH("Trash")
 }
 
@@ -282,14 +283,20 @@ fun SearchIslandPanel(
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf(SearchResults()) }
     var allInstalledApps by remember { mutableStateOf<List<LaunchableApp>>(emptyList()) }
+    var foregroundClipSnippet by remember { mutableStateOf<String?>(null) }
     val appsVersion by app.searchEngine.appsVersion.collectAsState()
     val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var activeScrubLetter by remember { mutableStateOf<Char?>(null) }
 
     LaunchedEffect(Unit) {
         app.islandController.setKeyboardFocusNeeded(true)
+        foregroundClipSnippet = runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
     }
     LaunchedEffect(appsVersion) {
         allInstalledApps = app.searchEngine.getInstalledApps()
@@ -359,40 +366,57 @@ fun SearchIslandPanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 152.dp, max = 230.dp)
-            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .heightIn(min = 152.dp, max = 216.dp)
+            .drawBehind {
+                if (useGlass) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(accentColor.copy(alpha = 0.16f), Color.Transparent),
+                            center = Offset(size.width * 0.16f, 20f),
+                            radius = size.width * 0.48f
+                        ),
+                        center = Offset(size.width * 0.16f, 20f),
+                        radius = size.width * 0.48f
+                    )
+                }
+            }
+            .padding(horizontal = 12.dp, vertical = 5.dp)
     ) {
-        // Frosted Specular Search Capsule
+        // Spotlight Liquid Glass Search Bar + 1-tap Clipboard Paste + Math Badge
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(38.dp)
+                .height(36.dp)
                 .clip(CircleShape)
-                .background(if (!useGlass) Color(0xFF1F222A) else Color(0x1EFFFFFF))
+                .background(
+                    if (!useGlass) Brush.verticalGradient(listOf(Color(0xFF20232C), Color(0xFF171922)))
+                    else Brush.linearGradient(listOf(Color(0x26FFFFFF), Color(0x140E111B), accentColor.copy(alpha = 0.14f)))
+                )
                 .border(
                     width = 0.9.dp,
                     brush = Brush.linearGradient(
-                        colors = listOf(Color.White.copy(alpha = 0.36f), accentColor.copy(alpha = 0.54f))
+                        colors = listOf(Color.White.copy(alpha = 0.44f), accentColor.copy(alpha = 0.60f), Color.White.copy(alpha = 0.16f))
                     ),
                     shape = CircleShape
                 )
-                .padding(horizontal = 10.dp)
+                .padding(horizontal = 8.dp)
         ) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(24.dp)
+                    .size(22.dp)
                     .clip(CircleShape)
-                    .background(accentColor.copy(alpha = 0.22f))
+                    .background(Brush.radialGradient(listOf(accentColor.copy(alpha = 0.40f), accentColor.copy(alpha = 0.16f))))
+                    .border(0.6.dp, accentColor.copy(alpha = 0.65f), CircleShape)
             ) {
-                Icon(Icons.Filled.Search, contentDescription = "Search", tint = accentColor, modifier = Modifier.size(14.dp))
+                Icon(Icons.Filled.Search, contentDescription = "Search", tint = Color.White, modifier = Modifier.size(13.dp))
             }
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(7.dp))
             Box(contentAlignment = Alignment.CenterStart, modifier = Modifier.weight(1f)) {
                 if (query.isEmpty()) {
                     Text(
-                        text = "Search apps, math, notes...",
+                        text = "Spotlight apps, math, notes…",
                         color = IslandColors.TextTertiary,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -403,7 +427,7 @@ fun SearchIslandPanel(
                     value = query,
                     onValueChange = { query = it },
                     singleLine = true,
-                    textStyle = TextStyle(color = IslandColors.TextPrimary, fontSize = 13.sp),
+                    textStyle = TextStyle(color = IslandColors.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
                     cursorBrush = SolidColor(accentColor),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = {
@@ -421,8 +445,8 @@ fun SearchIslandPanel(
                 Box(
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(accentColor.copy(alpha = 0.28f))
-                        .border(0.75.dp, accentColor.copy(alpha = 0.65f), CircleShape)
+                        .background(accentColor.copy(alpha = 0.30f))
+                        .border(0.75.dp, accentColor.copy(alpha = 0.72f), CircleShape)
                         .clickable {
                             app.soundManager.playTap()
                             app.clipboardMonitor.copyToClipboard(results.inlineMathResult!!)
@@ -433,46 +457,63 @@ fun SearchIslandPanel(
                     Text("= ${results.inlineMathResult}", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.width(4.dp))
+            } else if (query.isEmpty() && !foregroundClipSnippet.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.14f))
+                        .border(0.7.dp, accentColor.copy(alpha = 0.45f), CircleShape)
+                        .clickable {
+                            app.soundManager.playTap()
+                            query = foregroundClipSnippet.orEmpty().take(48)
+                        }
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                        .testTag("search_paste_chip")
+                ) {
+                    Text("Paste", color = accentColor, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(Modifier.width(4.dp))
             }
             if (query.isNotEmpty()) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(26.dp)
+                        .size(24.dp)
                         .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.10f))
+                        .background(Color.White.copy(alpha = 0.12f))
                         .clickable { query = "" }
                 ) {
-                    Icon(Icons.Filled.Close, contentDescription = "Clear search", tint = IslandColors.TextSecondary, modifier = Modifier.size(14.dp))
+                    Icon(Icons.Filled.Close, contentDescription = "Clear search", tint = IslandColors.TextSecondary, modifier = Modifier.size(13.dp))
                 }
             }
         }
 
         if (pinnedApps.isNotEmpty()) {
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(5.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(30.dp)
+                    .height(28.dp)
                     .horizontalScroll(rememberScrollState())
                     .testTag("search_pinned_section")
             ) {
-                Text(
-                    text = "PINNED",
-                    color = accentColor,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 2.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(accentColor.copy(alpha = 0.18f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text("PINNED", color = accentColor, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                }
                 pinnedApps.forEach { pinned ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
-                            .height(28.dp)
+                            .height(26.dp)
                             .clip(CircleShape)
-                            .background(Color(0x20FFFFFF))
+                            .background(Brush.horizontalGradient(listOf(Color(0x24FFFFFF), accentColor.copy(alpha = 0.14f))))
                             .border(0.8.dp, accentColor.copy(alpha = 0.56f), CircleShape)
                             .combinedClickable(
                                 onClick = {
@@ -491,7 +532,7 @@ fun SearchIslandPanel(
                                     onCollapse()
                                 }
                             )
-                            .padding(horizontal = 8.dp)
+                            .padding(horizontal = 7.dp)
                             .testTag("search_pinned_chip_${pinned.packageName}")
                     ) {
                         val bmp = pinned.iconBitmap
@@ -499,12 +540,12 @@ fun SearchIslandPanel(
                             Image(
                                 bitmap = bmp,
                                 contentDescription = pinned.label,
-                                modifier = Modifier.size(16.dp).clip(CircleShape)
+                                modifier = Modifier.size(15.dp).clip(CircleShape)
                             )
                         } else {
-                            Box(Modifier.size(16.dp).clip(CircleShape).background(accentColor.copy(alpha = 0.32f)))
+                            Box(Modifier.size(15.dp).clip(CircleShape).background(accentColor.copy(alpha = 0.32f)))
                         }
-                        Spacer(Modifier.width(5.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text(
                             text = pinned.label,
                             color = IslandColors.TextPrimary,
@@ -519,7 +560,7 @@ fun SearchIslandPanel(
                             contentDescription = "Unpin ${pinned.label}",
                             tint = IslandColors.TextSecondary,
                             modifier = Modifier
-                                .size(13.dp)
+                                .size(12.dp)
                                 .clickable { togglePin(pinned.packageName) }
                         )
                     }
@@ -527,7 +568,7 @@ fun SearchIslandPanel(
             }
         }
 
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(5.dp))
 
         Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
             LazyColumn(
@@ -535,7 +576,7 @@ fun SearchIslandPanel(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(end = if (!isTyping && availableLetters.size > 1) 28.dp else 0.dp)
+                    .padding(end = if (!isTyping && availableLetters.size > 1) 26.dp else 0.dp)
                     .testTag("search_app_opener_list")
             ) {
                 if (isTyping) {
@@ -555,12 +596,17 @@ fun SearchIslandPanel(
                                 .testTag("search_google_row")
                         ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 9.dp),
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Google Search", tint = accentColor, modifier = Modifier.size(16.dp))
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.size(22.dp).clip(CircleShape).background(accentColor.copy(alpha = 0.28f))
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Google Search", tint = Color.White, modifier = Modifier.size(13.dp))
+                                }
                                 Spacer(Modifier.width(8.dp))
-                                Text("Google \"$query\"", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("Google \"$query\"", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -572,7 +618,7 @@ fun SearchIslandPanel(
                             text = "No matches for \"$query\"",
                             color = IslandColors.TextSecondary,
                             fontSize = 12.sp,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                         )
                     }
                 }
@@ -591,7 +637,7 @@ fun SearchIslandPanel(
                             Text(
                                 text = row.letter.toString(),
                                 color = accentColor,
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -625,20 +671,29 @@ fun SearchIslandPanel(
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp)
                                 ) {
-                                    val bmp = launchApp.iconBitmap
-                                    if (bmp != null) {
-                                        Image(bitmap = bmp, contentDescription = launchApp.label, modifier = Modifier.size(26.dp).clip(CircleShape))
-                                    } else {
-                                        Box(Modifier.size(26.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.16f)))
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.12f))
+                                            .border(0.75.dp, if (isPinned) accentColor.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.20f), CircleShape)
+                                    ) {
+                                        val bmp = launchApp.iconBitmap
+                                        if (bmp != null) {
+                                            Image(bitmap = bmp, contentDescription = launchApp.label, modifier = Modifier.size(24.dp).clip(CircleShape))
+                                        } else {
+                                            Text(launchApp.label.take(1).uppercase(), color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
                                     }
-                                    Spacer(Modifier.width(9.dp))
+                                    Spacer(Modifier.width(8.dp))
                                     Text(
                                         text = launchApp.label,
                                         color = IslandColors.TextPrimary,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
@@ -647,9 +702,9 @@ fun SearchIslandPanel(
                                         Box(
                                             contentAlignment = Alignment.Center,
                                             modifier = Modifier
-                                                .size(30.dp)
+                                                .size(28.dp)
                                                 .clip(CircleShape)
-                                                .background(Color.White.copy(alpha = 0.10f))
+                                                .background(Color.White.copy(alpha = 0.12f))
                                                 .clickable {
                                                     app.soundManager.playExpand()
                                                     val res = app.floatingWindowManager.launchAppInFloatingWindow(launchApp.packageName)
@@ -662,7 +717,7 @@ fun SearchIslandPanel(
                                                 imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                                                 contentDescription = "Open ${launchApp.label} in floating window",
                                                 tint = accentColor,
-                                                modifier = Modifier.size(14.dp)
+                                                modifier = Modifier.size(13.dp)
                                             )
                                         }
                                         Spacer(Modifier.width(4.dp))
@@ -670,9 +725,9 @@ fun SearchIslandPanel(
                                     Box(
                                         contentAlignment = Alignment.Center,
                                         modifier = Modifier
-                                            .size(30.dp)
+                                            .size(28.dp)
                                             .clip(CircleShape)
-                                            .background(if (isPinned) accentColor.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.10f))
+                                            .background(if (isPinned) accentColor.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.12f))
                                             .clickable { togglePin(launchApp.packageName) }
                                             .testTag("search_pin_${launchApp.packageName}")
                                     ) {
@@ -680,16 +735,9 @@ fun SearchIslandPanel(
                                             imageVector = if (isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
                                             contentDescription = if (isPinned) "Unpin ${launchApp.label}" else "Pin ${launchApp.label}",
                                             tint = if (isPinned) accentColor else IslandColors.TextSecondary,
-                                            modifier = Modifier.size(14.dp)
+                                            modifier = Modifier.size(13.dp)
                                         )
                                     }
-                                    Spacer(Modifier.width(2.dp))
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                        contentDescription = null,
-                                        tint = IslandColors.TextSecondary.copy(alpha = 0.65f),
-                                        modifier = Modifier.size(16.dp)
-                                    )
                                 }
                             }
                         }
@@ -710,7 +758,7 @@ fun SearchIslandPanel(
                             }
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text("Note: ${note.title}", color = IslandColors.TextPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -726,7 +774,7 @@ fun SearchIslandPanel(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -754,7 +802,7 @@ fun SearchIslandPanel(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .padding(end = 1.dp)
-                        .width(22.dp)
+                        .width(21.dp)
                         .fillMaxHeight()
                         .clip(CircleShape)
                         .background(accentColor.copy(alpha = 0.16f))
@@ -785,10 +833,10 @@ fun SearchIslandPanel(
                     displayedLetters.forEach { letter ->
                         Text(
                             text = letter.toString(),
-                            fontSize = 11.sp,
+                            fontSize = 10.5.sp,
                             fontWeight = if (activeScrubLetter == letter) FontWeight.Bold else FontWeight.Medium,
                             color = if (activeScrubLetter == letter) Color.White else accentColor,
-                            lineHeight = 12.sp,
+                            lineHeight = 11.sp,
                             maxLines = 1
                         )
                     }
@@ -799,7 +847,7 @@ fun SearchIslandPanel(
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .size(42.dp)
+                        .size(40.dp)
                         .drawBehind {
                             drawCircle(
                                 brush = Brush.radialGradient(colors = listOf(accentColor.copy(alpha = 0.50f), Color.Transparent)),
@@ -813,7 +861,7 @@ fun SearchIslandPanel(
                     Text(
                         text = activeScrubLetter.toString(),
                         color = Color.White,
-                        fontSize = 18.sp,
+                        fontSize = 17.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -870,7 +918,7 @@ fun ToolsIslandPanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(max = 232.dp)
+            .heightIn(max = 220.dp)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 12.dp, vertical = 5.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
@@ -1446,6 +1494,10 @@ fun VaultIslandPanel(
     var cropTop by remember { mutableFloatStateOf(0.10f) }
     var cropRight by remember { mutableFloatStateOf(0.90f) }
     var cropBottom by remember { mutableFloatStateOf(0.90f) }
+    var shelfVideos by remember { mutableStateOf<List<com.example.vault.VaultManager.ShelfVideoItem>>(emptyList()) }
+    var renamingVideo by remember { mutableStateOf<com.example.vault.VaultManager.ShelfVideoItem?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
+    var confirmDeleteVideoUri by remember { mutableStateOf<Uri?>(null) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -1454,6 +1506,12 @@ fun VaultIslandPanel(
         while (isActive) {
             nowMs = System.currentTimeMillis()
             delay(1000L)
+        }
+    }
+
+    LaunchedEffect(selectedFilter) {
+        if (selectedFilter == VaultFilter.VIDEOS) {
+            shelfVideos = app.vaultManager.queryShelfVideos()
         }
     }
 
@@ -1492,6 +1550,7 @@ fun VaultIslandPanel(
             VaultFilter.ALL -> active
             VaultFilter.SCREENSHOTS -> active.filter { it.sourceType.contains("SCREENSHOT", ignoreCase = true) }
             VaultFilter.PHOTOS -> active.filter { !it.sourceType.contains("SCREENSHOT", ignoreCase = true) }
+            VaultFilter.VIDEOS -> emptyList()
             VaultFilter.TRASH -> trashed
         }
     }
@@ -1499,8 +1558,8 @@ fun VaultIslandPanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 152.dp, max = 230.dp)
-            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .heightIn(min = 152.dp, max = 216.dp)
+            .padding(horizontal = 12.dp, vertical = 5.dp)
     ) {
         val cropTarget = croppingItem
         val inspectTarget = detailItem
@@ -1811,6 +1870,7 @@ fun VaultIslandPanel(
                         VaultFilter.ALL -> active.size
                         VaultFilter.SCREENSHOTS -> active.count { it.sourceType.contains("SCREENSHOT", ignoreCase = true) }
                         VaultFilter.PHOTOS -> active.count { !it.sourceType.contains("SCREENSHOT", ignoreCase = true) }
+                        VaultFilter.VIDEOS -> shelfVideos.size
                         VaultFilter.TRASH -> trashed.size
                     }
                     Box(
@@ -1833,7 +1893,7 @@ fun VaultIslandPanel(
                             .testTag("vault_filter_${filter.name.lowercase()}")
                     ) {
                         Text(
-                            text = "${filter.label} ($count)",
+                            text = if (filter == VaultFilter.VIDEOS && shelfVideos.isEmpty()) filter.label else "${filter.label} ($count)",
                             color = if (isSelected) Color.White else IslandColors.TextSecondary,
                             fontSize = 11.sp,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
@@ -1846,6 +1906,199 @@ fun VaultIslandPanel(
 
             Spacer(Modifier.height(5.dp))
 
+            if (selectedFilter == VaultFilter.VIDEOS) {
+                val renameTarget = renamingVideo
+                if (renameTarget != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(34.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x22FFFFFF))
+                            .border(0.85.dp, accentColor.copy(alpha = 0.72f), CircleShape)
+                            .padding(horizontal = 10.dp)
+                    ) {
+                        BasicTextField(
+                            value = renameDraft,
+                            onValueChange = { renameDraft = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = Color.White, fontSize = 12.sp),
+                            cursorBrush = SolidColor(accentColor),
+                            modifier = Modifier
+                                .weight(1f)
+                                .onFocusChanged { if (it.isFocused) app.islandController.setKeyboardFocusNeeded(true) }
+                                .testTag("shelf_video_rename_input")
+                        )
+                        Text(
+                            text = "Save",
+                            color = accentColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable {
+                                scope.launch {
+                                    val ok = app.vaultManager.renameShelfVideo(renameTarget.contentUri, renameDraft)
+                                    if (ok) {
+                                        app.soundManager.playSuccess()
+                                        shelfVideos = app.vaultManager.queryShelfVideos()
+                                    } else {
+                                        app.soundManager.playError()
+                                    }
+                                    renamingVideo = null
+                                    app.islandController.setKeyboardFocusNeeded(false)
+                                }
+                            }
+                        )
+                        Text(
+                            text = "Cancel",
+                            color = IslandColors.TextSecondary,
+                            fontSize = 11.sp,
+                            modifier = Modifier.clickable {
+                                renamingVideo = null
+                                app.islandController.setKeyboardFocusNeeded(false)
+                            }
+                        )
+                    }
+                    Spacer(Modifier.height(5.dp))
+                }
+
+                if (shelfVideos.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(vertical = 2.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        ModuleGlassSurface(
+                            accentColor = accentColor,
+                            useGlass = useGlass,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "No screen recordings yet · Tap Record in Tools",
+                                    color = IslandColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .testTag("vault_videos_list")
+                    ) {
+                        items(shelfVideos, key = { it.mediaStoreId }) { vid ->
+                            val isPendingDelete = confirmDeleteVideoUri == vid.contentUri
+                            val sizeMb = if (vid.sizeBytes >= 1_048_576L) {
+                                String.format(Locale.US, "%.1f MB", vid.sizeBytes / 1_048_576.0)
+                            } else {
+                                "${(vid.sizeBytes / 1024L).coerceAtLeast(1L)} KB"
+                            }
+                            ModuleGlassSurface(
+                                accentColor = accentColor,
+                                useGlass = useGlass,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color(0x33000000))
+                                            .border(0.75.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                app.soundManager.playTap()
+                                                app.vaultManager.playShelfVideo(vid.contentUri)
+                                            }
+                                    ) {
+                                        if (vid.thumbnail != null && !vid.thumbnail.isRecycled) {
+                                            Image(
+                                                bitmap = vid.thumbnail.asImageBitmap(),
+                                                contentDescription = vid.displayName,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        } else {
+                                            Icon(Icons.Filled.Videocam, contentDescription = null, tint = accentColor, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = vid.displayName,
+                                            color = IslandColors.TextPrimary,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${TimerEngine.formatDuration(vid.durationMs)} · $sizeMb",
+                                            color = IslandColors.TextSecondary,
+                                            fontSize = 10.sp,
+                                            maxLines = 1
+                                        )
+                                        Spacer(Modifier.height(4.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                            ModuleGlassCapsule(text = "Play", accentColor = accentColor, active = true, heightDp = 24.dp) {
+                                                app.soundManager.playTap()
+                                                app.vaultManager.playShelfVideo(vid.contentUri)
+                                                onCollapse()
+                                            }
+                                            ModuleGlassCapsule(text = "Share", accentColor = accentColor, active = false, heightDp = 24.dp) {
+                                                app.soundManager.playTap()
+                                                app.vaultManager.shareShelfVideo(vid.contentUri, vid.displayName)
+                                                onCollapse()
+                                            }
+                                            ModuleGlassCapsule(text = "Rename", accentColor = accentColor, active = false, heightDp = 24.dp) {
+                                                app.soundManager.playTap()
+                                                renamingVideo = vid
+                                                renameDraft = vid.displayName.removeSuffix(".mp4")
+                                                app.islandController.setKeyboardFocusNeeded(true)
+                                            }
+                                            ModuleGlassCapsule(
+                                                text = if (isPendingDelete) "Confirm?" else "Delete",
+                                                accentColor = IslandColors.AccentRed,
+                                                active = isPendingDelete,
+                                                heightDp = 24.dp
+                                            ) {
+                                                if (!isPendingDelete) {
+                                                    confirmDeleteVideoUri = vid.contentUri
+                                                } else {
+                                                    confirmDeleteVideoUri = null
+                                                    scope.launch {
+                                                        val ok = app.vaultManager.deleteShelfVideo(vid.contentUri)
+                                                        if (ok) {
+                                                            app.soundManager.playCollapse()
+                                                            shelfVideos = app.vaultManager.queryShelfVideos()
+                                                        } else {
+                                                            app.soundManager.playError()
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
             Row(
                 modifier = Modifier.fillMaxWidth().height(28.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -2136,6 +2389,7 @@ fun VaultIslandPanel(
                     }
                 }
             }
+            }
         }
     }
 }
@@ -2155,7 +2409,7 @@ fun ClipsIslandPanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 152.dp, max = 230.dp)
+            .heightIn(min = 152.dp, max = 216.dp)
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
         Row(
@@ -2236,15 +2490,17 @@ fun NotesIslandPanel(
 ) {
     val notes by app.database.noteDao().observeAll().collectAsState(initial = emptyList())
     val links by app.database.savedLinkDao().observeAll().collectAsState(initial = emptyList())
+    val incompleteTasks by app.database.taskDao().observeIncomplete().collectAsState(initial = emptyList())
     var editingId by remember { mutableStateOf<Long?>(null) }
     var isEditing by remember { mutableStateOf(false) }
+    var showTasksMode by remember { mutableStateOf(false) }
     var draftText by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
-    LaunchedEffect(isEditing) {
-        app.islandController.setKeyboardFocusNeeded(isEditing)
+    LaunchedEffect(isEditing, showTasksMode) {
+        app.islandController.setKeyboardFocusNeeded(isEditing || showTasksMode)
     }
 
     fun persistDraft(text: String) {
@@ -2276,7 +2532,7 @@ fun NotesIslandPanel(
         label = "notes_mode_switch",
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 152.dp, max = 230.dp)
+            .heightIn(min = 152.dp, max = 216.dp)
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) { editing ->
         if (editing) {
@@ -2341,16 +2597,71 @@ fun NotesIslandPanel(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(text = "${notes.size} Notes", color = IslandColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    ModuleGlassCapsule(text = "New note", icon = Icons.Filled.Add, accentColor = IslandColors.AccentLime, active = true, heightDp = 28.dp) {
-                        app.soundManager.playTap()
-                        editingId = null; draftText = ""; isEditing = true
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color(0x18FFFFFF))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                            .padding(2.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (!showTasksMode) accentColor.copy(alpha = 0.30f) else Color.Transparent)
+                                .clickable {
+                                    app.soundManager.playTap()
+                                    showTasksMode = false
+                                }
+                                .padding(horizontal = 9.dp, vertical = 3.dp)
+                                .testTag("island_notes_tab_pill")
+                        ) {
+                            Text("Notes (${notes.size})", color = if (!showTasksMode) Color.White else IslandColors.TextSecondary, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (showTasksMode) accentColor.copy(alpha = 0.30f) else Color.Transparent)
+                                .clickable {
+                                    app.soundManager.playTap()
+                                    showTasksMode = true
+                                }
+                                .padding(horizontal = 9.dp, vertical = 3.dp)
+                                .testTag("island_tasks_tab_pill")
+                        ) {
+                            Text("Tasks (${incompleteTasks.size})", color = if (showTasksMode) Color.White else IslandColors.TextSecondary, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    if (!showTasksMode) {
+                        ModuleGlassCapsule(text = "New note", icon = Icons.Filled.Add, accentColor = IslandColors.AccentLime, active = true, heightDp = 28.dp) {
+                            app.soundManager.playTap()
+                            editingId = null; draftText = ""; isEditing = true
+                        }
                     }
                 }
 
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(5.dp))
 
-                if (notes.isEmpty() && links.isEmpty()) {
+                if (showTasksMode) {
+                    Box(modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) {
+                        com.example.notes.TasksIslandCompactSection(
+                            app = app,
+                            accentColor = accentColor,
+                            useGlass = useGlass,
+                            onOpenFullTasks = {
+                                app.soundManager.playTap()
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(context, com.example.MainActivity::class.java).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                        }
+                                    )
+                                }
+                            }
+                        )
+                    }
+                } else if (notes.isEmpty() && links.isEmpty()) {
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         Text("No notes yet", color = IslandColors.TextSecondary, fontSize = 12.sp)
                     }
@@ -2446,7 +2757,7 @@ fun MemoIslandPanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 152.dp, max = 230.dp)
+            .heightIn(min = 152.dp, max = 216.dp)
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
         val recAccent = if (ui.isRecording) IslandColors.AccentRed else accentColor
@@ -2623,7 +2934,7 @@ fun AlertsIslandPanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 152.dp, max = 234.dp)
+            .heightIn(min = 152.dp, max = 216.dp)
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
         Row(
@@ -2896,9 +3207,9 @@ fun AlertsIslandPanel(
                                                             active = true,
                                                             heightDp = 28.dp
                                                         ) {
-                                                            app.soundManager.playCopy()
-                                                            app.clipboardMonitor.copyToClipboard(otp)
-                                                            app.islandController.showTransientBanner("Copied OTP")
+                                                             app.soundManager.playCopy()
+                                                             app.clipboardMonitor.copySensitiveOtp(otp)
+                                                             app.islandController.showTransientBanner("Sensitive verification code copied")
                                                         }
                                                     }
                                                 }

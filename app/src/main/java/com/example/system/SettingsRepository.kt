@@ -129,7 +129,8 @@ enum class EventKind(val label: String, val subtitle: String, val group: EventGr
     MUSIC("Music Playback", "Show art + animated visualizer in compact pill", EventGroup.MUSIC),
     NOTIFICATIONS("Notifications", "Show incoming notification preview pill (app icon + name only)", EventGroup.NOTIFICATIONS),
     VAULT("Shelf Expiry & Capture", "Show confirmation & expiry alerts from 10-min Shelf", EventGroup.TIMERS_SHELF),
-    VOICE_MEMO("Voice Memo", "Show live recording elapsed badge in island", EventGroup.SYSTEM)
+    VOICE_MEMO("Voice Memo", "Show live recording elapsed badge in island", EventGroup.SYSTEM),
+    CALENDAR("Calendar Meetings", "Show upcoming meeting <=60 min before start with 1-tap Join", EventGroup.SYSTEM)
 }
 
 @Serializable
@@ -227,6 +228,13 @@ data class IslandSettings(
     val swipeUpDismissEnabled: Boolean = true,
     val hideNotifInForegroundApp: Boolean = true,
     val notifInboxGrouped: Boolean = true,
+    val adaptiveAppAccentEnabled: Boolean = true,
+    val antiSpamEnabled: Boolean = true,
+    val antiSpamCooldownMs: Long = 4000L,
+    val calendarEventsEnabled: Boolean = true,
+    val hideInLandscape: Boolean = true,
+    val autoRotateButtonEnabled: Boolean = true,
+    val neverSuppressPackages: Set<String> = emptySet(),
 
     // 4. Music & Lyrics
     val lyricsFromInternet: Boolean = true,
@@ -375,6 +383,13 @@ class SettingsRepository(private val context: Context) {
         val SWIPE_UP_DISMISS_ENABLED = booleanPreferencesKey("swipe_up_dismiss_enabled")
         val HIDE_NOTIF_IN_FG = booleanPreferencesKey("hide_notif_in_fg")
         val NOTIF_INBOX_GROUPED = booleanPreferencesKey("notif_inbox_grouped")
+        val ADAPTIVE_APP_ACCENT = booleanPreferencesKey("adaptive_app_accent")
+        val ANTI_SPAM_ENABLED = booleanPreferencesKey("anti_spam_enabled")
+        val ANTI_SPAM_COOLDOWN_MS = longPreferencesKey("anti_spam_cooldown_ms")
+        val CALENDAR_EVENTS_ENABLED = booleanPreferencesKey("calendar_events_enabled")
+        val HIDE_IN_LANDSCAPE = booleanPreferencesKey("hide_in_landscape")
+        val AUTO_ROTATE_BUTTON_ENABLED = booleanPreferencesKey("auto_rotate_button_enabled")
+        val NEVER_SUPPRESS_PACKAGES = stringPreferencesKey("never_suppress_packages_json")
         val PER_EVENT_CONFIG = stringPreferencesKey("per_event_config_json")
 
         val LYRICS_FROM_INTERNET = booleanPreferencesKey("lyrics_from_internet")
@@ -487,6 +502,15 @@ class SettingsRepository(private val context: Context) {
             swipeUpDismissEnabled = prefs[Keys.SWIPE_UP_DISMISS_ENABLED] ?: default.swipeUpDismissEnabled,
             hideNotifInForegroundApp = prefs[Keys.HIDE_NOTIF_IN_FG] ?: default.hideNotifInForegroundApp,
             notifInboxGrouped = prefs[Keys.NOTIF_INBOX_GROUPED] ?: default.notifInboxGrouped,
+            adaptiveAppAccentEnabled = prefs[Keys.ADAPTIVE_APP_ACCENT] ?: default.adaptiveAppAccentEnabled,
+            antiSpamEnabled = prefs[Keys.ANTI_SPAM_ENABLED] ?: default.antiSpamEnabled,
+            antiSpamCooldownMs = (prefs[Keys.ANTI_SPAM_COOLDOWN_MS] ?: default.antiSpamCooldownMs).coerceIn(1500L, 15000L),
+            calendarEventsEnabled = prefs[Keys.CALENDAR_EVENTS_ENABLED] ?: default.calendarEventsEnabled,
+            hideInLandscape = prefs[Keys.HIDE_IN_LANDSCAPE] ?: default.hideInLandscape,
+            autoRotateButtonEnabled = prefs[Keys.AUTO_ROTATE_BUTTON_ENABLED] ?: default.autoRotateButtonEnabled,
+            neverSuppressPackages = prefs[Keys.NEVER_SUPPRESS_PACKAGES]?.let {
+                runCatching { json.decodeFromString<Set<String>>(it) }.getOrNull()
+            } ?: default.neverSuppressPackages,
 
             lyricsFromInternet = prefs[Keys.LYRICS_FROM_INTERNET] ?: default.lyricsFromInternet,
             lyricsOffsetMs = (prefs[Keys.LYRICS_OFFSET_MS] ?: default.lyricsOffsetMs).coerceIn(-5000, 5000),
@@ -607,6 +631,13 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.SWIPE_UP_DISMISS_ENABLED] = s.swipeUpDismissEnabled
             prefs[Keys.HIDE_NOTIF_IN_FG] = s.hideNotifInForegroundApp
             prefs[Keys.NOTIF_INBOX_GROUPED] = s.notifInboxGrouped
+            prefs[Keys.ADAPTIVE_APP_ACCENT] = s.adaptiveAppAccentEnabled
+            prefs[Keys.ANTI_SPAM_ENABLED] = s.antiSpamEnabled
+            prefs[Keys.ANTI_SPAM_COOLDOWN_MS] = s.antiSpamCooldownMs.coerceIn(1500L, 15000L)
+            prefs[Keys.CALENDAR_EVENTS_ENABLED] = s.calendarEventsEnabled
+            prefs[Keys.HIDE_IN_LANDSCAPE] = s.hideInLandscape
+            prefs[Keys.AUTO_ROTATE_BUTTON_ENABLED] = s.autoRotateButtonEnabled
+            prefs[Keys.NEVER_SUPPRESS_PACKAGES] = json.encodeToString(s.neverSuppressPackages)
             prefs[Keys.PER_EVENT_CONFIG] = json.encodeToString(s.perEventConfig)
 
             prefs[Keys.LYRICS_FROM_INTERNET] = s.lyricsFromInternet

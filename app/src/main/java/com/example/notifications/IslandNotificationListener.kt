@@ -37,6 +37,7 @@ class IslandNotificationListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        NotificationActionBridge.attachListener(this)
         val app = applicationContext as? DynamicIslandApp ?: return
         scope.launch(Dispatchers.Main) {
             app.mediaHub.refreshSessions()
@@ -65,6 +66,7 @@ class IslandNotificationListener : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
+        NotificationActionBridge.detachListener(this)
         staleReaperJob?.cancel()
         staleReaperJob = null
         lastPostedFingerprints.clear()
@@ -183,6 +185,19 @@ class IslandNotificationListener : NotificationListenerService() {
 
         if (title.isEmpty() && text.isEmpty()) return
 
+        // F1 group summary deduplication: suppress bare summary banner when group children arrive individually
+        val isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0
+        if (isGroupSummary && !sbn.groupKey.isNullOrBlank()) {
+            val hasChildrenInSameGroup = runCatching {
+                activeNotifications?.any {
+                    it.groupKey == sbn.groupKey &&
+                        it.key != sbn.key &&
+                        (it.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0
+                } == true
+            }.getOrDefault(false)
+            if (hasChildrenInSameGroup) return
+        }
+
         // Ajitpal no-flicker rule: skip identical re-posts before hitting DB or controller
         val resolvedTitle = title
         val resolvedText = text.ifEmpty { subText }
@@ -212,8 +227,101 @@ class IslandNotificationListener : NotificationListenerService() {
                 return@launch
             }
 
+            val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                notification.channelId.orEmpty()
+            } else {
+                ""
+            }
+            val channelName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && channelId.isNotBlank()) {
+                NotificationActionBridge.getChannelsForPackage(pkg)
+                    .firstOrNull { it.channelId == channelId }
+                    ?.channelName
+                    .orEmpty()
+            } else {
+                ""
+            }
+
             val notifId = "notif_${sbn.key}"
             val notifTitle = resolvedTitle.ifEmpty { appName }
+
+            // F10: Local-only per-channel mute check (read-only system channels)
+            val channelRule = if (channelId.isNotBlank()) {
+                app.database.channelRuleDao().getByKey("$pkg|$channelId")
+            } else {
+                null
+            } ?: app.database.channelRuleDao().getByKey("$pkg|")
+            val isChannelMuted = channelRule?.muted == true
+
+            // F3: OTP extraction (notification-only, never stored in Clipboard DB)
+            val detectedOtp = OtpExtractor.extract(notifTitle, resolvedText)
+            val isOtp = !detectedOtp.isNullOrBlank()
+
+            if (isChannelMuted && !isOtp) {
+                app.database.notificationDao().insert(
+                    NotificationEntity(
+                        notificationKey = sbn.key,
+                        packageName = pkg,
+                        appName = appName,
+                        title = notifTitle,
+                        text = resolvedText,
+                        category = notification.category ?: "",
+                        channelId = channelId,
+                        channelName = channelName,
+                        timestamp = sbn.postTime,
+                        statusBadge = "Muted channel"
+                    )
+                )
+                app.islandController.recordNotificationDiagnostic(
+                    appName = appName,
+                    title = notifTitle,
+                    timeMs = sbn.postTime,
+                    suppressionReason = "Muted channel (${channelName.ifBlank { channelId }})"
+                )
+                return@launch
+            }
+
+            // F6: Spam suppression engine
+            val isAlertingNotif = (notification.flags and Notification.FLAG_ONLY_ALERT_ONCE) == 0 ||
+                detectedOtp == null
+            val spamDecision = app.spamSuppressionEngine.evaluate(
+                input = SpamEvaluationInput(
+                    packageName = pkg,
+                    title = notifTitle,
+                    text = resolvedText,
+                    category = notification.category ?: "",
+                    isOtp = isOtp,
+                    isAlerting = isAlertingNotif
+                ),
+                antiSpamEnabled = settings.antiSpamEnabled,
+                neverSuppressPackages = settings.neverSuppressPackages
+            )
+            app.islandController.updateSuppressedLastHour(app.spamSuppressionEngine.suppressedCountLastHour())
+
+            if (spamDecision.shouldSuppress && !spamDecision.isFirstTriggerOfBurst) {
+                app.database.notificationDao().insert(
+                    NotificationEntity(
+                        notificationKey = sbn.key,
+                        packageName = pkg,
+                        appName = appName,
+                        title = notifTitle,
+                        text = resolvedText,
+                        category = notification.category ?: "",
+                        channelId = channelId,
+                        channelName = channelName,
+                        timestamp = sbn.postTime,
+                        statusBadge = "Suppressed ×${spamDecision.suppressedCountForApp}",
+                        suppressedCount = spamDecision.suppressedCountForApp
+                    )
+                )
+                app.islandController.recordNotificationDiagnostic(
+                    appName = appName,
+                    title = notifTitle,
+                    timeMs = sbn.postTime,
+                    suppressionReason = "Anti-spam (${spamDecision.reason})"
+                )
+                return@launch
+            }
+
             val entity = NotificationEntity(
                 notificationKey = sbn.key,
                 packageName = pkg,
@@ -221,13 +329,17 @@ class IslandNotificationListener : NotificationListenerService() {
                 title = notifTitle,
                 text = resolvedText,
                 category = notification.category ?: "",
-                timestamp = sbn.postTime
+                channelId = channelId,
+                channelName = channelName,
+                timestamp = sbn.postTime,
+                statusBadge = if (spamDecision.shouldSuppress) "Suppressed ×${spamDecision.suppressedCountForApp}" else "",
+                suppressedCount = if (spamDecision.shouldSuppress) spamDecision.suppressedCountForApp else 0
             )
             app.database.notificationDao().insert(entity)
 
             // Polite rules: hide banner if user is currently inside that exact app
             val fgPkg = app.islandController.state.value.currentForegroundPackage
-            if (settings.hideNotifInForegroundApp && fgPkg == pkg) {
+            if (settings.hideNotifInForegroundApp && fgPkg == pkg && !isOtp) {
                 app.islandController.recordNotificationDiagnostic(
                     appName = appName,
                     title = notifTitle,
@@ -237,9 +349,10 @@ class IslandNotificationListener : NotificationListenerService() {
                 return@launch
             }
 
-            // Lock-screen privacy rules
-            val isLocked = app.islandController.state.value.isDeviceLocked
-            if (isLocked && settings.lockScreenPreset == LockScreenPreset.HIDDEN) {
+            // Lock-screen privacy rules (F3 & general)
+            val km = getSystemService(android.app.KeyguardManager::class.java)
+            val isLocked = (km?.isKeyguardLocked == true) || app.islandController.state.value.isDeviceLocked
+            if (isLocked && settings.lockScreenPreset == LockScreenPreset.HIDDEN && !isOtp) {
                 app.islandController.recordNotificationDiagnostic(
                     appName = appName,
                     title = notifTitle,
@@ -248,10 +361,16 @@ class IslandNotificationListener : NotificationListenerService() {
                 )
                 return@launch
             }
-            val visibleText = if (isLocked && settings.lockScreenPreset == LockScreenPreset.PRIVACY_HIDE_TEXT) {
-                "Notification content hidden"
-            } else {
-                resolvedText
+            val visibleText = when {
+                isOtp && isLocked -> "Unlock device to view"
+                isLocked && settings.lockScreenPreset == LockScreenPreset.PRIVACY_HIDE_TEXT -> "Notification content hidden"
+                else -> resolvedText
+            }
+            val displayTitle = when {
+                isOtp && isLocked -> "Verification code received"
+                spamDecision.shouldSuppress && spamDecision.isFirstTriggerOfBurst ->
+                    "$appName • ${spamDecision.suppressedCountForApp} more"
+                else -> notifTitle
             }
 
             // Extract rich BigPicture + non-reply actions + contentIntent for opened notification card
@@ -259,10 +378,23 @@ class IslandNotificationListener : NotificationListenerService() {
             NotificationMediaCache.putPicture(notifId, bigPicture)
             NotificationMediaCache.putContentIntent(notifId, notification.contentIntent)
 
+            // F5: Palette extraction off main thread cached by packageName|versionCode
+            val iconAccent = if (settings.adaptiveAppAccentEnabled) {
+                com.example.ui.theme.IslandColors.extractAppIconAccentCached(
+                    context = this@IslandNotificationListener,
+                    packageName = pkg,
+                    dao = app.database.appIconAccentDao(),
+                    fallbackColorInt = notification.color
+                )
+            } else {
+                null
+            }
+            val iconAccentArgb = iconAccent?.let { (it.value shr 32).toInt() }
+
             // Rule §9: NO inline reply — exclude actions that attach RemoteInput
             val safeActions = notification.actions.orEmpty()
                 .filter { action -> action.remoteInputs.isNullOrEmpty() && !action.title.isNullOrBlank() }
-                .take(3)
+                .take(4)
                 .mapIndexed { idx, action ->
                     NotificationActionItem(
                         index = idx,
@@ -270,6 +402,42 @@ class IslandNotificationListener : NotificationListenerService() {
                         pendingIntent = action.actionIntent
                     )
                 }
+
+            val preview = IslandActivity.NotificationPreview(
+                id = notifId,
+                packageName = pkg,
+                appName = appName,
+                title = displayTitle,
+                text = visibleText,
+                hasPicture = bigPicture != null,
+                actions = safeActions,
+                channelId = channelId,
+                channelName = channelName,
+                iconAccentArgb = iconAccentArgb,
+                notificationKey = sbn.key,
+                otpCode = if (isOtp && !isLocked) detectedOtp else null,
+                otpExpiresAtMs = if (isOtp) System.currentTimeMillis() + 60_000L else 0L,
+                isOtpRedacted = isOtp && isLocked,
+                suppressedCount = if (spamDecision.shouldSuppress) spamDecision.suppressedCountForApp else 0,
+                statusBadge = if (spamDecision.shouldSuppress) "Suppressed ×${spamDecision.suppressedCountForApp}" else "",
+                isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0,
+                isGroupChild = !sbn.groupKey.isNullOrBlank() && !isGroupSummary,
+                groupKey = sbn.groupKey,
+                timestamp = sbn.postTime
+            )
+
+            val dwellMs = if (isOtp) 60_000L else settings.alertsDwellMs.coerceIn(1500L, 10000L)
+
+            // F14: Queue while hidden in landscape instead of popping over fullscreen landscape apps
+            if (app.islandController.state.value.isLandscapeHidden) {
+                app.islandController.queueWhileLandscape(
+                    activity = preview,
+                    dwellMs = dwellMs,
+                    autoExpand = notifCfg.autoExpand && !spamDecision.shouldSuppress,
+                    isOtp = isOtp
+                )
+                return@launch
+            }
 
             app.islandController.recordNotificationDiagnostic(
                 appName = appName,
@@ -279,21 +447,21 @@ class IslandNotificationListener : NotificationListenerService() {
             )
 
             app.islandController.upsertActivity(
-                IslandActivity.NotificationPreview(
-                    id = notifId,
-                    packageName = pkg,
-                    appName = appName,
-                    title = notifTitle,
-                    text = visibleText,
-                    hasPicture = bigPicture != null,
-                    actions = safeActions,
-                    timestamp = sbn.postTime
-                ),
+                preview,
                 autoShowCompact = true,
-                autoDismissMs = settings.alertsDwellMs.coerceIn(1500L, 10000L),
-                autoExpandToFull = notifCfg.autoExpand
+                autoDismissMs = dwellMs,
+                autoExpandToFull = notifCfg.autoExpand && !spamDecision.shouldSuppress
             )
         }
+    }
+
+    private fun androidx.compose.ui.graphics.Color.toArgbCompat(): Int {
+        return android.graphics.Color.argb(
+            (alpha * 255f).toInt().coerceIn(0, 255),
+            (red * 255f).toInt().coerceIn(0, 255),
+            (green * 255f).toInt().coerceIn(0, 255),
+            (blue * 255f).toInt().coerceIn(0, 255)
+        )
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
