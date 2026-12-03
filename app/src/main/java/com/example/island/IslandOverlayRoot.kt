@@ -12,6 +12,8 @@ import android.provider.Settings
 import android.util.Log
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
@@ -109,6 +111,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
@@ -161,9 +164,12 @@ import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import com.example.BuildConfig
 import com.example.DynamicIslandApp
+import com.example.media.LocalIslandAnimatedVisibilityScope
+import com.example.media.LocalIslandSharedTransitionScope
 import com.example.media.MediaUiState
 import com.example.media.MusicCompactWaveform
 import com.example.media.MusicExpandedView
+import com.example.media.musicHeroSharedElementModifier
 import com.example.notifications.ChannelRuleEntity
 import com.example.notifications.NotificationActionBridge
 import com.example.notifications.OtpExtractor
@@ -881,28 +887,52 @@ fun IslandOverlayRoot(
         var mediumOriginPx by remember { mutableStateOf(Offset.Zero) }
         var lineOriginPx by remember { mutableStateOf(Offset.Zero) }
 
-        Box(
+        @OptIn(ExperimentalSharedTransitionApi::class)
+        val stageKey = when {
+            !isCalibratedOrPreview && state.mode != IslandMode.EXPANDED && state.mode != IslandMode.MEDIUM && state.mode != IslandMode.LINE -> 0
+            showExpandedCard -> 1
+            showMediumStage -> 2
+            showLineStage -> 3
+            state.mode == IslandMode.IDLE -> 4
+            else -> 5
+        }
+
+        @OptIn(ExperimentalSharedTransitionApi::class)
+        SharedTransitionLayout(
             modifier = Modifier
                 .align(anchorAlign)
                 .offset(x = anchorOffsetX, y = anchorOffsetY)
-                .then(appleInteractiveGestureModifier),
-            contentAlignment = anchorAlign
+                .then(appleInteractiveGestureModifier)
         ) {
-            when {
-                !isCalibratedOrPreview && state.mode != IslandMode.EXPANDED && state.mode != IslandMode.MEDIUM && state.mode != IslandMode.LINE -> {
-                    IdlePillView(
-                        settings = settings,
-                        state = state,
-                        exclusionZone = exclusionZone,
-                        accentColor = accentColor,
-                        isCalibrationPreview = false,
-                        isDragOverIsland = state.isDragOverIsland,
-                        isLowBatteryWarning = state.isLowBatteryWarning
-                    )
-                }
+            val sharedScope = this
+            AnimatedContent(
+                targetState = stageKey,
+                transitionSpec = {
+                    val ms = if (effectiveStyle == AnimationStyle.NONE) 0 else 110
+                    fadeIn(tween(ms)) togetherWith fadeOut(tween((ms * 2) / 3))
+                },
+                contentAlignment = anchorAlign,
+                label = "island_hero_stage_transition"
+            ) { currentStage ->
+                CompositionLocalProvider(
+                    LocalIslandSharedTransitionScope provides sharedScope,
+                    LocalIslandAnimatedVisibilityScope provides this@AnimatedContent
+                ) {
+                    when (currentStage) {
+                        0 -> {
+                            IdlePillView(
+                                settings = settings,
+                                state = state,
+                                exclusionZone = exclusionZone,
+                                accentColor = accentColor,
+                                isCalibrationPreview = false,
+                                isDragOverIsland = state.isDragOverIsland,
+                                isLowBatteryWarning = state.isLowBatteryWarning
+                            )
+                        }
 
-                showExpandedCard -> {
-                    Box(
+                        1 -> {
+                            Box(
                         modifier = Modifier
                             .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                             .onGloballyPositioned { expandedOriginPx = it.positionInRoot() }
@@ -973,8 +1003,8 @@ fun IslandOverlayRoot(
                     }
                 }
 
-                showMediumStage -> {
-                    Box(
+                        2 -> {
+                            Box(
                         modifier = Modifier
                             .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                             .onGloballyPositioned { mediumOriginPx = it.positionInRoot() }
@@ -1042,8 +1072,8 @@ fun IslandOverlayRoot(
                     }
                 }
 
-                showLineStage -> {
-                    Box(
+                        3 -> {
+                            Box(
                         modifier = Modifier
                             .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                             .onGloballyPositioned { lineOriginPx = it.positionInRoot() }
@@ -1102,8 +1132,8 @@ fun IslandOverlayRoot(
                     }
                 }
 
-                state.mode == IslandMode.IDLE -> {
-                    Box(
+                        4 -> {
+                            Box(
                         modifier = Modifier
                             .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                             .graphicsLayer {
@@ -1220,6 +1250,8 @@ fun IslandOverlayRoot(
                         )
                         if (settings.companionPosition == CompanionPosition.RIGHT) {
                             companionView()
+                        }
+                    }
                         }
                     }
                 }
@@ -2276,17 +2308,18 @@ private fun CompactLeftGlyph(
 ) {
     when (activity) {
         is IslandActivity.Music -> {
+            val sharedArtMod = musicHeroSharedElementModifier("music_hero_album_art")
             if (albumArt != null) {
                 Image(
                     bitmap = albumArt.asImageBitmap(),
                     contentDescription = "Album art",
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier
+                    modifier = sharedArtMod
                         .size(26.dp)
                         .clip(RoundedCornerShape(8.dp))
                 )
             } else {
-                Icon(Icons.Filled.MusicNote, contentDescription = "Music", tint = musicAccent, modifier = Modifier.size(20.dp))
+                Icon(Icons.Filled.MusicNote, contentDescription = "Music", tint = musicAccent, modifier = sharedArtMod.size(20.dp))
             }
         }
         is IslandActivity.Timer -> {
@@ -2699,12 +2732,13 @@ fun LineExpandedPillView(
         ) {
             when (activity) {
                 is IslandActivity.Music -> {
+                    val sharedArtMod = musicHeroSharedElementModifier("music_hero_album_art")
                     if (mediaState.albumArt != null) {
                         Image(
                             bitmap = mediaState.albumArt.asImageBitmap(),
                             contentDescription = "Album art",
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier
+                            modifier = sharedArtMod
                                 .size(24.dp)
                                 .clip(RoundedCornerShape(7.dp))
                                 .border(0.8.dp, musicAccent.copy(alpha = 0.75f), RoundedCornerShape(7.dp))
@@ -2712,7 +2746,7 @@ fun LineExpandedPillView(
                     } else {
                         Box(
                             contentAlignment = Alignment.Center,
-                            modifier = Modifier
+                            modifier = sharedArtMod
                                 .size(24.dp)
                                 .clip(RoundedCornerShape(7.dp))
                                 .background(musicAccent.copy(alpha = 0.28f))
@@ -2932,7 +2966,7 @@ fun LineExpandedPillView(
                 is IslandActivity.Charging -> {
                     val etaLabel = when {
                         activity.isFull || activity.levelPercent >= 100 -> "Full"
-                        activity.estimatedMinutesToFull != null -> "≈${activity.estimatedMinutesToFull}m"
+                        activity.estimatedMinutesToFull != null -> "≈${activity.estimatedMinutesToFull}m (estimate)"
                         else -> "..."
                     }
                     Text(
