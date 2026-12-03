@@ -185,18 +185,7 @@ class IslandNotificationListener : NotificationListenerService() {
 
         if (title.isEmpty() && text.isEmpty()) return
 
-        // F1 group summary deduplication: suppress bare summary banner when group children arrive individually
         val isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0
-        if (isGroupSummary && !sbn.groupKey.isNullOrBlank()) {
-            val hasChildrenInSameGroup = runCatching {
-                activeNotifications?.any {
-                    it.groupKey == sbn.groupKey &&
-                        it.key != sbn.key &&
-                        (it.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0
-                } == true
-            }.getOrDefault(false)
-            if (hasChildrenInSameGroup) return
-        }
 
         // Ajitpal no-flicker rule: skip identical re-posts before hitting DB or controller
         val resolvedTitle = title
@@ -290,12 +279,16 @@ class IslandNotificationListener : NotificationListenerService() {
                     text = resolvedText,
                     category = notification.category ?: "",
                     isOtp = isOtp,
-                    isAlerting = isAlertingNotif
+                    isAlerting = isAlertingNotif,
+                    appName = appName
                 ),
                 antiSpamEnabled = settings.antiSpamEnabled,
                 neverSuppressPackages = settings.neverSuppressPackages
             )
-            app.islandController.updateSuppressedLastHour(app.spamSuppressionEngine.suppressedCountLastHour())
+            app.islandController.updateSuppressedLastHour(
+                count = app.spamSuppressionEngine.suppressedCountLastHour(),
+                perApp = app.spamSuppressionEngine.suppressedPerAppLastHour()
+            )
 
             if (spamDecision.shouldSuppress && !spamDecision.isFirstTriggerOfBurst) {
                 app.database.notificationDao().insert(
@@ -453,15 +446,6 @@ class IslandNotificationListener : NotificationListenerService() {
                 autoExpandToFull = notifCfg.autoExpand && !spamDecision.shouldSuppress
             )
         }
-    }
-
-    private fun androidx.compose.ui.graphics.Color.toArgbCompat(): Int {
-        return android.graphics.Color.argb(
-            (alpha * 255f).toInt().coerceIn(0, 255),
-            (red * 255f).toInt().coerceIn(0, 255),
-            (green * 255f).toInt().coerceIn(0, 255),
-            (blue * 255f).toInt().coerceIn(0, 255)
-        )
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {

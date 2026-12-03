@@ -145,7 +145,7 @@ interface TaskDao {
     @Query("SELECT * FROM local_tasks ORDER BY isDone ASC, sortOrder ASC, createdAt DESC")
     fun observeAll(): Flow<List<LocalTaskEntity>>
 
-    @Query("SELECT * FROM local_tasks WHERE isDone = 0 ORDER BY sortOrder ASC, createdAt DESC")
+    @Query("SELECT * FROM local_tasks WHERE isDone = 0 ORDER BY isDone ASC, sortOrder ASC, createdAt DESC")
     fun observeIncomplete(): Flow<List<LocalTaskEntity>>
 
     @Query("SELECT COUNT(*) FROM local_tasks")
@@ -159,6 +159,9 @@ interface TaskDao {
 
     @Query("UPDATE local_tasks SET isDone = :done WHERE id = :id")
     suspend fun setDone(id: String, done: Boolean)
+
+    @Query("DELETE FROM local_tasks WHERE isDone = 1 AND createdAt < :cutoffMs")
+    suspend fun deleteCompletedOlderThan(cutoffMs: Long): Int
 
     @Query("DELETE FROM local_tasks WHERE id = :id")
     suspend fun deleteById(id: String)

@@ -67,8 +67,10 @@ import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Download
@@ -143,6 +145,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
@@ -180,14 +183,17 @@ import com.example.system.TimerStopwatchPanel
 import com.example.system.TimerUiState
 import com.example.system.WhenIdleMode
 import com.example.ui.theme.IslandColors
+import com.example.ui.theme.LiveBackdropSnapshot
 import com.example.ui.theme.LocalAppBackdrop
+import com.example.ui.theme.LocalLiveBackdropSnapshot
 import com.example.ui.theme.MotionTokens
+import com.example.ui.theme.ReusableLiquidRefractionPainter
 import com.example.ui.theme.WavyProgressBar
+import com.example.ui.theme.drawLiveMorphBackdrop
 import com.example.ui.theme.islandGlassChrome
 import com.example.ui.theme.metaballParentLayer
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur as backdropBlur
-import com.kyant.backdrop.effects.lens
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -235,7 +241,10 @@ private fun DrawScope.drawMorphCapsuleChrome(
     reduceGlass: Boolean,
     solidFallback: Boolean,
     accentColor: Color,
-    isHighlighted: Boolean
+    isHighlighted: Boolean,
+    livePainter: ReusableLiquidRefractionPainter? = null,
+    liveBackdrop: LiveBackdropSnapshot? = null,
+    originInScreenPx: Offset = Offset.Zero
 ) {
     val w = (widthDp * density).coerceIn(1f, size.width.coerceAtLeast(1f))
     val h = (heightDp * density).coerceIn(1f, size.height.coerceAtLeast(1f))
@@ -269,6 +278,20 @@ private fun DrawScope.drawMorphCapsuleChrome(
     val obsidianUnderlayAlpha = if (isLiquid) (0.34f * (1f - g) + targetBaseAlpha * g) else (0.94f * (1f - g) + targetBaseAlpha * g)
     val underlayColor = if (isLiquid) Color(0xFF1A2230) else IslandColors.PillBlack
 
+    // For LIQUID_GLASS: refract ONLY the live MediaProjection background bitmap behind the pill,
+    // never the pill's own gradient/border/foreground content.
+    if (isLiquid && !reduceGlass && g > 0.01f) {
+        drawLiveMorphBackdrop(
+            painter = livePainter,
+            snapshot = liveBackdrop,
+            originInScreenPx = originInScreenPx,
+            left = left,
+            widthPx = w,
+            heightPx = h,
+            cornerRadius = corner
+        )
+    }
+
     // Continuous core smoothly liquefies into translucent glass so background/blur shines through
     drawRoundRect(
         color = underlayColor.copy(alpha = obsidianUnderlayAlpha),
@@ -278,14 +301,13 @@ private fun DrawScope.drawMorphCapsuleChrome(
     )
 
     if (g > 0.01f) {
-        val topTintAlpha = if (isLiquid) (0.12f + d * 0.08f) else 0.12f
-        val botTintAlpha = if (isLiquid) (0.08f + d * 0.06f) else 0.07f
+        // Crisp optical glass sheen without top radial color blobs (prevents weird top color tinting)
         drawRoundRect(
             brush = Brush.verticalGradient(
                 colors = listOf(
-                    Color.White.copy(alpha = 0.14f * g),
-                    accentColor.copy(alpha = topTintAlpha * g),
-                    accentColor.copy(alpha = botTintAlpha * g)
+                    Color.White.copy(alpha = (if (isLiquid) 0.10f else 0.11f) * g),
+                    Color.White.copy(alpha = 0.02f * g),
+                    Color.Black.copy(alpha = (if (isLiquid) 0.10f else 0.06f) * g)
                 ),
                 startY = 0f,
                 endY = h
@@ -294,36 +316,6 @@ private fun DrawScope.drawMorphCapsuleChrome(
             size = Size(w, h),
             cornerRadius = corner
         )
-        if (isLiquid && !reduceGlass) {
-            drawRoundRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.16f * g),
-                        accentColor.copy(alpha = 0.14f * g),
-                        Color.Transparent
-                    ),
-                    center = Offset(left + w * 0.24f, h * 0.14f),
-                    radius = (maxOf(w, h) * 0.88f).coerceAtLeast(1f)
-                ),
-                topLeft = Offset(left, 0f),
-                size = Size(w, h),
-                cornerRadius = corner
-            )
-            drawRoundRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color(0x2890E0FF).copy(alpha = 0.16f * g),
-                        accentColor.copy(alpha = 0.10f * g),
-                        Color.Transparent
-                    ),
-                    center = Offset(left + w * 0.80f, h * 0.84f),
-                    radius = (maxOf(w, h) * 0.70f).coerceAtLeast(1f)
-                ),
-                topLeft = Offset(left, 0f),
-                size = Size(w, h),
-                cornerRadius = corner
-            )
-        }
     }
 
     val borderBrush = if (isHighlighted) {
@@ -331,9 +323,9 @@ private fun DrawScope.drawMorphCapsuleChrome(
     } else {
         Brush.verticalGradient(
             colors = listOf(
-                Color.White.copy(alpha = 0.24f + (if (isLiquid) 0.44f else 0.16f) * g),
-                accentColor.copy(alpha = (if (isLiquid) 0.48f else 0.22f) * g + 0.10f),
-                Color.White.copy(alpha = 0.16f + (if (isLiquid) 0.24f else 0.14f) * g)
+                Color.White.copy(alpha = 0.24f + (if (isLiquid) 0.40f else 0.16f) * g),
+                Color.White.copy(alpha = 0.10f + (if (isLiquid) 0.14f else 0.08f) * g),
+                accentColor.copy(alpha = (if (isLiquid) 0.28f else 0.16f) * g + 0.06f)
             ),
             startY = 0f,
             endY = h
@@ -344,7 +336,7 @@ private fun DrawScope.drawMorphCapsuleChrome(
         topLeft = Offset(left, 0f),
         size = Size(w, h),
         cornerRadius = corner,
-        style = Stroke(width = (if (isHighlighted) 1.5f else if (isLiquid) 1.25f else 0.9f).dp.toPx())
+        style = Stroke(width = (if (isHighlighted) 1.5f else if (isLiquid) 1.15f else 0.9f).dp.toPx())
     )
 }
 
@@ -881,28 +873,13 @@ fun IslandOverlayRoot(
             Modifier
         }
 
-        val morphBackdrop = LocalAppBackdrop.current
-        val morphBackdropMod = if (
-            morphBackdrop != null &&
-            effectivePillStyle == PillStyle.LIQUID_GLASS &&
-            !settings.reduceGlass &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-        ) {
-            Modifier.drawBackdrop(
-                backdrop = morphBackdrop,
-                shape = { morphCapsuleShape },
-                effects = {
-                    backdropBlur(radius = 12.dp.toPx())
-                    lens(
-                        refractionHeight = 18.dp.toPx(),
-                        refractionAmount = 32.dp.toPx(),
-                        depthEffect = true
-                    )
-                }
-            )
-        } else {
-            Modifier
+        val liveBackdrop = LocalLiveBackdropSnapshot.current
+        val liquidPainter = remember {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) ReusableLiquidRefractionPainter() else null
         }
+        var expandedOriginPx by remember { mutableStateOf(Offset.Zero) }
+        var mediumOriginPx by remember { mutableStateOf(Offset.Zero) }
+        var lineOriginPx by remember { mutableStateOf(Offset.Zero) }
 
         Box(
             modifier = Modifier
@@ -928,6 +905,7 @@ fun IslandOverlayRoot(
                     Box(
                         modifier = Modifier
                             .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
+                            .onGloballyPositioned { expandedOriginPx = it.positionInRoot() }
                             .graphicsLayer {
                                 val pull = (pullDownProgressProvider() + localPullProgress.value).coerceIn(0f, 1f)
                                 val hold = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f)
@@ -947,7 +925,6 @@ fun IslandOverlayRoot(
                                 translationX = dx * densityPx
                                 translationY = pull * 14f + dy * densityPx * 0.55f
                             }
-                            .then(morphBackdropMod)
                             .drawBehind {
                                 val holdGlow = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f) > 0.12f
                                 drawMorphCapsuleChrome(
@@ -960,7 +937,10 @@ fun IslandOverlayRoot(
                                     reduceGlass = settings.reduceGlass,
                                     solidFallback = settings.solidFallback,
                                     accentColor = effectiveAccentColor,
-                                    isHighlighted = state.isDragOverIsland || holdGlow
+                                    isHighlighted = state.isDragOverIsland || holdGlow,
+                                    livePainter = liquidPainter,
+                                    liveBackdrop = liveBackdrop,
+                                    originInScreenPx = expandedOriginPx
                                 )
                             }
                             .onSizeChanged { sz ->
@@ -997,6 +977,7 @@ fun IslandOverlayRoot(
                     Box(
                         modifier = Modifier
                             .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
+                            .onGloballyPositioned { mediumOriginPx = it.positionInRoot() }
                             .graphicsLayer {
                                 val pull = (pullDownProgressProvider() + localPullProgress.value).coerceIn(0f, 1f)
                                 val hold = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f)
@@ -1017,7 +998,6 @@ fun IslandOverlayRoot(
                                 translationY = pull * 16f + dy * densityPx * 0.65f
                                 rotationZ = (dx / 26f).coerceIn(-1f, 1f) * 1.1f
                             }
-                            .then(morphBackdropMod)
                             .drawBehind {
                                 val holdGlow = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f) > 0.12f
                                 drawMorphCapsuleChrome(
@@ -1030,7 +1010,10 @@ fun IslandOverlayRoot(
                                     reduceGlass = settings.reduceGlass,
                                     solidFallback = settings.solidFallback,
                                     accentColor = effectiveAccentColor,
-                                    isHighlighted = state.isDragOverIsland || holdGlow
+                                    isHighlighted = state.isDragOverIsland || holdGlow,
+                                    livePainter = liquidPainter,
+                                    liveBackdrop = liveBackdrop,
+                                    originInScreenPx = mediumOriginPx
                                 )
                             }
                             .onSizeChanged { sz ->
@@ -1063,6 +1046,7 @@ fun IslandOverlayRoot(
                     Box(
                         modifier = Modifier
                             .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
+                            .onGloballyPositioned { lineOriginPx = it.positionInRoot() }
                             .graphicsLayer {
                                 val pull = (pullDownProgressProvider() + localPullProgress.value).coerceIn(0f, 1f)
                                 val hold = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f)
@@ -1083,7 +1067,6 @@ fun IslandOverlayRoot(
                                 translationY = pull * 18f + dy * densityPx * 0.72f
                                 rotationZ = (dx / 26f).coerceIn(-1f, 1f) * 1.4f
                             }
-                            .then(morphBackdropMod)
                             .drawBehind {
                                 val holdGlow = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f) > 0.12f
                                 drawMorphCapsuleChrome(
@@ -1096,7 +1079,10 @@ fun IslandOverlayRoot(
                                     reduceGlass = settings.reduceGlass,
                                     solidFallback = settings.solidFallback,
                                     accentColor = effectiveAccentColor,
-                                    isHighlighted = state.isDragOverIsland || holdGlow
+                                    isHighlighted = state.isDragOverIsland || holdGlow,
+                                    livePainter = liquidPainter,
+                                    liveBackdrop = liveBackdrop,
+                                    originInScreenPx = lineOriginPx
                                 )
                             }
                     ) {
@@ -1316,7 +1302,11 @@ fun IslandOverlayRoot(
                     modifier = Modifier.size(16.dp)
                 )
                 Text(
-                    text = if (state.tiltRotateUi.isLockedLandscape) "Locked" else "Rotate",
+                    text = when {
+                        state.tiltRotateUi.isLockedLandscape -> "Unlock"
+                        state.tiltRotateUi.isVerifyingRotation -> "Lock rotation"
+                        else -> "Rotate"
+                    },
                     color = Color.White,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold
@@ -1990,9 +1980,9 @@ fun CompactPillView(
                         }
                     }
                     is IslandActivity.Charging -> {
-                        // §3 P0-3 Glimpse: single live value (e.g. "100% · 99W" or "92%") cleanly right of camera
+                        // §3 P0-3 Glimpse: single live value (e.g. "67% · 18.4W" or "92%") cleanly right of camera
                         val wattsText = activity.wattageWatts?.takeIf { it > 0.5f && activity.levelPercent < 100 }
-                            ?.let { " · ${it.roundToInt()}W" }.orEmpty()
+                            ?.let { " · ${String.format(Locale.US, "%.1fW", it)}" }.orEmpty()
                         val barColor = if (isLowBattery) IslandColors.AccentRed else IslandColors.AccentGreen
                         Text(
                             text = "${activity.levelPercent}%$wattsText",
@@ -2545,10 +2535,12 @@ private fun LiquidGlassActionCapsule(
     accentColor: Color,
     highlighted: Boolean = false,
     solidDark: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val fill = when {
+        !enabled -> Brush.verticalGradient(colors = listOf(Color(0x14FFFFFF), Color(0x0E121722)))
         highlighted -> Brush.horizontalGradient(
             colors = listOf(accentColor.copy(alpha = 0.88f), accentColor.copy(alpha = 0.58f))
         )
@@ -2556,10 +2548,10 @@ private fun LiquidGlassActionCapsule(
         else -> Brush.verticalGradient(colors = listOf(Color(0x2AFFFFFF), Color(0x16121722)))
     }
     val border = Brush.linearGradient(
-        colors = if (highlighted) {
-            listOf(Color.White.copy(alpha = 0.56f), accentColor.copy(alpha = 0.80f))
-        } else {
-            listOf(Color.White.copy(alpha = 0.36f), Color.White.copy(alpha = 0.12f))
+        colors = when {
+            !enabled -> listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.06f))
+            highlighted -> listOf(Color.White.copy(alpha = 0.56f), accentColor.copy(alpha = 0.80f))
+            else -> listOf(Color.White.copy(alpha = 0.36f), Color.White.copy(alpha = 0.12f))
         }
     )
     Box(
@@ -2569,14 +2561,14 @@ private fun LiquidGlassActionCapsule(
             .clip(CircleShape)
             .background(fill)
             .border(0.85.dp, border, CircleShape)
-            .clickable(onClick = onClick)
+            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 13.dp)
     ) {
         Text(
             text = label,
-            color = Color.White,
+            color = if (enabled) Color.White else Color.White.copy(alpha = 0.42f),
             fontSize = 12.sp,
-            fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
+            fontWeight = if (highlighted && enabled) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1
         )
     }
@@ -2795,7 +2787,7 @@ fun LineExpandedPillView(
                     }
                     Text(
                         text = if (activity.wattageWatts != null && activity.wattageWatts > 0.5f) {
-                            "${activity.levelPercent}% · ${activity.wattageWatts.roundToInt()}W"
+                            "${activity.levelPercent}% · ${String.format(Locale.US, "%.1f W", activity.wattageWatts)}"
                         } else if (activity.isTrickleCharging) {
                             "${activity.levelPercent}% · Trickle"
                         } else {
@@ -3364,6 +3356,8 @@ fun MediumPillView(
                         else primary.otpCode ?: OtpExtractor.extract(primary.title, primary.text)
                     }
                     var confirmingActionIndex by remember(primary.id) { mutableStateOf<Int?>(null) }
+                    var inlineActionFeedback by remember(primary.id) { mutableStateOf<String?>(null) }
+                    var inlineFeedbackIsError by remember(primary.id) { mutableStateOf(false) }
                     var showSnoozeChoices by remember(primary.id) { mutableStateOf(false) }
                     var showChannelMuteRow by remember(primary.id) { mutableStateOf(false) }
                     var otpRemainingSec by remember(primary.id, primary.otpExpiresAtMs) {
@@ -3377,7 +3371,10 @@ fun MediumPillView(
                             while (isActive) {
                                 val rem = ((primary.otpExpiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
                                 otpRemainingSec = rem
-                                if (rem <= 0L) break
+                                if (rem <= 0L) {
+                                    app.islandController.expireOtp(primary.id)
+                                    break
+                                }
                                 delay(1000L)
                             }
                         }
@@ -3547,149 +3544,280 @@ fun MediumPillView(
                             )
                         }
 
-                        if (!hideTextOnLock && primary.actions.isNotEmpty()) {
-                            val actionList = primary.actions.take(4)
-                            actionList.chunked(2).forEach { rowActs ->
+                        if (inlineActionFeedback != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (inlineFeedbackIsError) IslandColors.AccentRed.copy(alpha = 0.22f)
+                                        else IslandColors.AccentGreen.copy(alpha = 0.20f)
+                                    )
+                                    .border(
+                                        0.8.dp,
+                                        if (inlineFeedbackIsError) IslandColors.AccentRed.copy(alpha = 0.65f)
+                                        else IslandColors.AccentGreen.copy(alpha = 0.65f),
+                                        RoundedCornerShape(12.dp)
+                                    )
+                                    .padding(horizontal = 11.dp, vertical = 7.dp)
+                                    .testTag("notif_inline_feedback")
+                            ) {
+                                Text(
+                                    text = inlineActionFeedback.orEmpty(),
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        if (!hideTextOnLock) {
+                            val approveAct = primary.actions.firstOrNull { NotificationActionBridge.isApproveAction(it.title) }
+                            val denyAct = primary.actions.firstOrNull { NotificationActionBridge.isDenyAction(it.title) }
+                            val extraActs = primary.actions.filter {
+                                it.index != approveAct?.index && it.index != denyAct?.index
+                            }.take(2)
+
+                            val fireApproveOrDeny: (com.example.island.NotificationActionItem, Boolean) -> Unit = { act, isApprove ->
+                                onRequestHaptic()
+                                val needsDouble = NotificationActionBridge.requiresDoubleConfirm(act.title, primary.title, primary.text)
+                                val isConfirming = confirmingActionIndex == act.index
+                                if (needsDouble && !isConfirming) {
+                                    confirmingActionIndex = act.index
+                                } else {
+                                    confirmingActionIndex = null
+                                    val res = NotificationActionBridge.executeAction(act)
+                                    if (!res.success) {
+                                        inlineFeedbackIsError = true
+                                        inlineActionFeedback = "Couldn't act — open the app"
+                                    } else {
+                                        inlineFeedbackIsError = false
+                                        inlineActionFeedback = if (isApprove) "✓ Approved" else "✕ Denied"
+                                        notifScope.launch {
+                                            if (primary.notificationKey.isNotBlank()) {
+                                                NotificationActionBridge.cancelAndVerify(primary.notificationKey, notifScope) {
+                                                    app.islandController.markOngoingNotification(primary.id)
+                                                }
+                                            }
+                                            delay(1200L)
+                                            app.islandController.dismissNotificationById(primary.id)
+                                            app.islandController.collapse()
+                                        }
+                                    }
+                                }
+                            }
+
+                            val triggerSnooze: (Long) -> Unit = { durationMs ->
+                                onRequestHaptic()
+                                val ok = if (primary.notificationKey.isNotBlank()) {
+                                    NotificationActionBridge.snoozeNotification(primary.notificationKey, durationMs)
+                                } else false
+                                showSnoozeChoices = false
+                                if (ok) {
+                                    val untilStr = SimpleDateFormat("HH:mm", Locale.getDefault())
+                                        .format(Date(System.currentTimeMillis() + durationMs))
+                                    inlineFeedbackIsError = false
+                                    inlineActionFeedback = "Snoozed until $untilStr"
+                                    notifScope.launch {
+                                        delay(2000L)
+                                        app.islandController.dismissNotificationById(primary.id)
+                                        app.islandController.collapse()
+                                    }
+                                } else {
+                                    inlineFeedbackIsError = true
+                                    inlineActionFeedback = "Snooze unavailable for this alert"
+                                }
+                            }
+
+                            // Mandatory F1 2x2 action grid: [✓ Approve] [✕ Deny] / [⏰ Snooze 15m] [🗑 Dismiss]
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("notif_action_grid_2x2"),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    rowActs.forEach { act ->
-                                        val isApprove = NotificationActionBridge.isApproveAction(act.title)
-                                        val isDeny = NotificationActionBridge.isDenyAction(act.title)
-                                        val needsDouble = NotificationActionBridge.requiresDoubleConfirm(act.title, primary.title, primary.text)
-                                        val isConfirming = confirmingActionIndex == act.index
-                                        val actAccent = when {
-                                            isApprove -> IslandColors.AccentGreen
-                                            isDeny -> IslandColors.AccentRed
-                                            else -> accentColor
-                                        }
-                                        LiquidGlassActionCapsule(
-                                            label = if (isConfirming) "Tap again: ${act.title}" else act.title,
-                                            accentColor = actAccent,
-                                            highlighted = isApprove || isDeny || isConfirming,
-                                            solidDark = solidDark,
-                                            onClick = {
-                                                onRequestHaptic()
-                                                if (needsDouble && !isConfirming) {
-                                                    confirmingActionIndex = act.index
-                                                } else {
-                                                    confirmingActionIndex = null
-                                                    val res = NotificationActionBridge.executeAction(act)
-                                                    if (!res.success) {
-                                                        app.islandController.showTransientBanner(res.message ?: "Action expired")
-                                                    } else {
-                                                        app.islandController.collapse()
-                                                    }
+                                    val approveConfirming = approveAct != null && confirmingActionIndex == approveAct.index
+                                    LiquidGlassActionCapsule(
+                                        label = when {
+                                            approveConfirming -> "Tap again: ✓ Approve"
+                                            else -> "✓ Approve"
+                                        },
+                                        accentColor = IslandColors.AccentGreen,
+                                        highlighted = approveAct != null,
+                                        solidDark = solidDark,
+                                        enabled = approveAct != null,
+                                        onClick = { approveAct?.let { fireApproveOrDeny(it, true) } },
+                                        modifier = Modifier.weight(1f).testTag("notif_grid_approve")
+                                    )
+                                    val denyConfirming = denyAct != null && confirmingActionIndex == denyAct.index
+                                    LiquidGlassActionCapsule(
+                                        label = when {
+                                            denyConfirming -> "Tap again: ✕ Deny"
+                                            else -> "✕ Deny"
+                                        },
+                                        accentColor = IslandColors.AccentRed,
+                                        highlighted = denyAct != null,
+                                        solidDark = solidDark,
+                                        enabled = denyAct != null,
+                                        onClick = { denyAct?.let { fireApproveOrDeny(it, false) } },
+                                        modifier = Modifier.weight(1f).testTag("notif_grid_deny")
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    LiquidGlassActionCapsule(
+                                        label = "⏰ Snooze 15m",
+                                        accentColor = IslandColors.AccentCyan,
+                                        highlighted = showSnoozeChoices,
+                                        solidDark = solidDark,
+                                        enabled = primary.notificationKey.isNotBlank(),
+                                        onClick = { triggerSnooze(15 * 60_000L) },
+                                        modifier = Modifier.weight(1f).testTag("notif_grid_snooze")
+                                    )
+                                    LiquidGlassActionCapsule(
+                                        label = "🗑 Dismiss",
+                                        accentColor = accentColor,
+                                        highlighted = false,
+                                        solidDark = solidDark,
+                                        enabled = true,
+                                        onClick = {
+                                            onRequestHaptic()
+                                            if (primary.notificationKey.isNotBlank()) {
+                                                NotificationActionBridge.cancelAndVerify(primary.notificationKey, notifScope) {
+                                                    app.islandController.markOngoingNotification(primary.id)
                                                 }
-                                            },
+                                            }
+                                            app.islandController.dismissNotificationById(primary.id)
+                                        },
+                                        modifier = Modifier.weight(1f).testTag("notif_grid_dismiss")
+                                    )
+                                }
+
+                                if (extraActs.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        extraActs.forEach { act ->
+                                            val isConfirming = confirmingActionIndex == act.index
+                                            val needsDouble = NotificationActionBridge.requiresDoubleConfirm(act.title, primary.title, primary.text)
+                                            LiquidGlassActionCapsule(
+                                                label = if (isConfirming) "Tap again: ${act.title}" else act.title,
+                                                accentColor = accentColor,
+                                                highlighted = isConfirming,
+                                                solidDark = solidDark,
+                                                onClick = {
+                                                    onRequestHaptic()
+                                                    if (needsDouble && !isConfirming) {
+                                                        confirmingActionIndex = act.index
+                                                    } else {
+                                                        confirmingActionIndex = null
+                                                        val res = NotificationActionBridge.executeAction(act)
+                                                        if (!res.success) {
+                                                            inlineFeedbackIsError = true
+                                                            inlineActionFeedback = "Couldn't act — open the app"
+                                                        } else {
+                                                            app.islandController.collapse()
+                                                        }
+                                                    }
+                                                },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (showSnoozeChoices) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    listOf("15m" to 15 * 60_000L, "30m" to 30 * 60_000L, "1h" to 60 * 60_000L).forEach { (lbl, ms) ->
+                                        LiquidGlassActionCapsule(
+                                            label = "Snooze $lbl",
+                                            accentColor = IslandColors.AccentCyan,
+                                            highlighted = true,
+                                            solidDark = solidDark,
+                                            onClick = { triggerSnooze(ms) },
                                             modifier = Modifier.weight(1f)
                                         )
                                     }
                                 }
                             }
-                        }
 
-                        if (showSnoozeChoices) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                listOf("15m" to 15 * 60_000L, "30m" to 30 * 60_000L, "1h" to 60 * 60_000L).forEach { (lbl, ms) ->
+                                if (otpMatch != null) {
                                     LiquidGlassActionCapsule(
-                                        label = "Snooze $lbl",
-                                        accentColor = IslandColors.AccentCyan,
+                                        label = "Copy $otpMatch",
+                                        accentColor = accentColor,
                                         highlighted = true,
                                         solidDark = solidDark,
                                         onClick = {
                                             onRequestHaptic()
-                                            val ok = NotificationActionBridge.snoozeNotification(primary.notificationKey, ms)
-                                            showSnoozeChoices = false
-                                            if (ok) {
-                                                app.islandController.showTransientBanner("Snoozed for $lbl")
-                                                app.islandController.dismissNotificationById(primary.id)
-                                            } else {
-                                                app.islandController.showTransientBanner("Snooze unavailable for this alert")
-                                            }
-                                        },
-                                        modifier = Modifier.weight(1f)
+                                            app.clipboardMonitor.copySensitiveOtp(otpMatch)
+                                            app.soundManager.playCopy()
+                                            app.islandController.showTransientBanner("OTP copied · clears in 60s")
+                                        }
                                     )
                                 }
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (otpMatch != null) {
+                                if (primary.notificationKey.isNotBlank()) {
+                                    LiquidGlassOrbButton(
+                                        onClick = {
+                                            onRequestHaptic()
+                                            showSnoozeChoices = !showSnoozeChoices
+                                        },
+                                        sizeDp = 34f,
+                                        accentColor = IslandColors.AccentCyan,
+                                        highlighted = showSnoozeChoices,
+                                        solidDark = solidDark,
+                                        contentDescription = "More snooze durations"
+                                    ) {
+                                        Icon(Icons.Filled.Snooze, contentDescription = "More snooze durations", tint = Color.White, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                Spacer(Modifier.weight(1f))
                                 LiquidGlassActionCapsule(
-                                    label = "Copy $otpMatch",
+                                    label = "Open",
                                     accentColor = accentColor,
                                     highlighted = true,
                                     solidDark = solidDark,
                                     onClick = {
                                         onRequestHaptic()
-                                        app.clipboardMonitor.copySensitiveOtp(otpMatch)
-                                        app.soundManager.playCopy()
-                                        app.islandController.showTransientBanner("OTP copied · clears in 60s")
+                                        val pi = NotificationMediaCache.getContentIntent(primary.id)
+                                        if (pi != null) {
+                                            runCatching { pi.send() }
+                                        } else {
+                                            runCatching {
+                                                context.packageManager.getLaunchIntentForPackage(primary.packageName)?.let {
+                                                    it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    context.startActivity(it)
+                                                }
+                                            }
+                                        }
+                                        app.islandController.collapse()
                                     }
                                 )
                             }
-                            if (primary.notificationKey.isNotBlank()) {
-                                LiquidGlassOrbButton(
-                                    onClick = {
-                                        onRequestHaptic()
-                                        showSnoozeChoices = !showSnoozeChoices
-                                    },
-                                    sizeDp = 34f,
-                                    accentColor = IslandColors.AccentCyan,
-                                    highlighted = showSnoozeChoices,
-                                    solidDark = solidDark,
-                                    contentDescription = "Snooze notification"
-                                ) {
-                                    Icon(Icons.Filled.Snooze, contentDescription = "Snooze", tint = Color.White, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                            Spacer(Modifier.weight(1f))
-                            LiquidGlassActionCapsule(
-                                label = "Clear",
-                                accentColor = accentColor,
-                                solidDark = solidDark,
-                                onClick = {
-                                    onRequestHaptic()
-                                    if (primary.notificationKey.isNotBlank()) {
-                                        NotificationActionBridge.cancelAndVerify(primary.notificationKey, notifScope) {
-                                            app.islandController.markOngoingNotification(primary.id)
-                                        }
-                                    }
-                                    app.islandController.dismissNotificationById(primary.id)
-                                }
-                            )
-                            LiquidGlassActionCapsule(
-                                label = "Open",
-                                accentColor = accentColor,
-                                highlighted = true,
-                                solidDark = solidDark,
-                                onClick = {
-                                    onRequestHaptic()
-                                    val pi = NotificationMediaCache.getContentIntent(primary.id)
-                                    if (pi != null) {
-                                        runCatching { pi.send() }
-                                    } else {
-                                        runCatching {
-                                            context.packageManager.getLaunchIntentForPackage(primary.packageName)?.let {
-                                                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                context.startActivity(it)
-                                            }
-                                        }
-                                    }
-                                    app.islandController.collapse()
-                                }
-                            )
                         }
                     }
                 }
@@ -3819,7 +3947,7 @@ fun MediumPillView(
                                             .border(0.75.dp, chargeColor.copy(alpha = 0.60f), CircleShape)
                                             .padding(horizontal = 8.dp, vertical = 3.dp)
                                     ) {
-                                        Text("${primary.wattageWatts.roundToInt()} W", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        Text("${String.format(Locale.US, "%.1f W", primary.wattageWatts)}", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
                                 } else if (primary.isTrickleCharging) {
                                     Box(
@@ -3850,7 +3978,14 @@ fun MediumPillView(
                             }
                             val timeToFullText = when {
                                 primary.isFull || primary.levelPercent >= 100 -> "Battery Full · 100%"
-                                primary.estimatedMinutesToFull != null -> "≈ ${primary.estimatedMinutesToFull} min to full"
+                                primary.estimatedMinutesToFull != null -> {
+                                    val mins = primary.estimatedMinutesToFull
+                                    if (mins >= 60) {
+                                        "Full in ~${mins / 60} h ${"%02d".format(mins % 60)} min (estimate)"
+                                    } else {
+                                        "≈ $mins min to full (estimate)"
+                                    }
+                                }
                                 primary.isEstimatingChargeTime -> "Calculating time to full…"
                                 else -> primary.pluggedLabel
                             }
@@ -3908,8 +4043,18 @@ fun MediumPillView(
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
+                            if (!primary.isJoinEnabled) {
+                                Text(
+                                    text = "Starts in ${primary.minutesUntilStart.coerceAtLeast(1)} min",
+                                    color = Color.White.copy(alpha = 0.68f),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                             LiquidGlassActionCapsule(
                                 label = "Dismiss",
                                 accentColor = IslandColors.AccentCyan,
@@ -3921,10 +4066,11 @@ fun MediumPillView(
                                 }
                             )
                             LiquidGlassActionCapsule(
-                                label = if (primary.isJoinEnabled) "Join" else "Open",
+                                label = "Join",
                                 accentColor = IslandColors.AccentCyan,
                                 highlighted = primary.isJoinEnabled,
                                 solidDark = solidDark,
+                                enabled = primary.isJoinEnabled,
                                 onClick = {
                                     onRequestHaptic()
                                     val url = primary.joinUrl
@@ -3934,7 +4080,8 @@ fun MediumPillView(
                                         context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                                     }
                                     app.islandController.collapse()
-                                }
+                                },
+                                modifier = Modifier.testTag("calendar_join_capsule")
                             )
                         }
                     }
@@ -4204,11 +4351,10 @@ private fun stageAccentForTab(
 }
 
 /**
- * Rebuilt Stage-2 Expanded Dynamic Island Card in Batch-3 Liquid Glass UI language:
- * - Camera-clear frosted bevel header with backlit collapse orb, active tab badge, live pill, and settings orb
- * - Newly rebuilt ExpandedTabBodyStage with specular frosted viewport, per-tab ambient glow,
- *   contextual live-activity quick-peek bar, and freshly rebuilt liquid-glass tab panels
- * - Luminous liquid-glass BottomChooserBar dock below
+ * Stage-2 Expanded Dynamic Island Card rebuilt genuinely new in Liquid Glass UI language:
+ * - Optical camera-clear top bezel dock with backlit collapse orb, active tab glass pill, live status peek, and settings orb
+ * - Dual-layer frosted stage viewport with specular rim glint, horizontal swipe navigation, and shared 216dp content budget
+ * - Luminous single BottomChooserBar dock below
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -4237,11 +4383,11 @@ fun ExpandedIslandCard(
 
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
-    val outerShape = RoundedCornerShape(IslandColors.ExpandedOuterRadius)
-    val useGlass = effectivePillStyle != PillStyle.BLACK
-    val solidDark = !useGlass
-    val stageAccent = stageAccentForTab(state.activeTab, accentColor, musicAccent)
-    val boundedMaxW = remember(exclusionZone.screenWidthPx, exclusionZone.density) {
+    val cardShape = RoundedCornerShape(IslandColors.ExpandedOuterRadius)
+    val useGlassSurface = effectivePillStyle != PillStyle.BLACK
+    val solidSurface = !useGlassSurface
+    val tabAccent = stageAccentForTab(state.activeTab, accentColor, musicAccent)
+    val maxCardWidthDp = remember(exclusionZone.screenWidthPx, exclusionZone.density) {
         DeadZoneGeometry.boundedCardWidthDp(
             screenWidthPx = exclusionZone.screenWidthPx,
             density = exclusionZone.density,
@@ -4249,14 +4395,14 @@ fun ExpandedIslandCard(
         )
     }
 
-    val chromeMod = if (drawOwnChrome) {
+    val outerShellChrome = if (drawOwnChrome) {
         Modifier.islandGlassChrome(
-            shape = outerShape,
+            shape = cardShape,
             pillStyle = effectivePillStyle,
             glassDensity = settings.glassDensity,
             reduceGlass = settings.reduceGlass,
             solidFallback = settings.solidFallback,
-            accentColor = stageAccent,
+            accentColor = tabAccent,
             isHighlighted = state.isDragOverIsland,
             backdrop = LocalAppBackdrop.current,
             crossWindowBlurActive = crossWindowBlurSupported
@@ -4269,28 +4415,20 @@ fun ExpandedIslandCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = if (drawOwnChrome) 12.dp else 0.dp)
-            .widthIn(max = boundedMaxW.dp)
+            .widthIn(max = maxCardWidthDp.dp)
             .heightIn(max = DeadZoneGeometry.FULL_MAX_HEIGHT_DP.dp)
-            .then(chromeMod)
+            .then(outerShellChrome)
             .drawBehind {
-                if (!solidDark) {
+                if (!solidSurface) {
+                    // Subtle optical rim aura near bottom corners only (never washes the top bezel)
                     drawCircle(
                         brush = Brush.radialGradient(
-                            colors = listOf(stageAccent.copy(alpha = 0.20f), Color.Transparent),
-                            center = Offset(size.width * 0.18f, size.height * 0.22f),
-                            radius = size.width * 0.54f
+                            colors = listOf(tabAccent.copy(alpha = 0.14f), Color.Transparent),
+                            center = Offset(size.width * 0.84f, size.height * 0.88f),
+                            radius = size.width * 0.44f
                         ),
-                        center = Offset(size.width * 0.18f, size.height * 0.22f),
-                        radius = size.width * 0.54f
-                    )
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(musicAccent.copy(alpha = 0.14f), Color.Transparent),
-                            center = Offset(size.width * 0.86f, size.height * 0.84f),
-                            radius = size.width * 0.46f
-                        ),
-                        center = Offset(size.width * 0.86f, size.height * 0.84f),
-                        radius = size.width * 0.46f
+                        center = Offset(size.width * 0.84f, size.height * 0.88f),
+                        radius = size.width * 0.44f
                     )
                 }
             }
@@ -4308,142 +4446,37 @@ fun ExpandedIslandCard(
                     }
                 }
             )
-            .padding(bottom = 4.dp)
+            .padding(bottom = 5.dp)
             .testTag("expanded_island_card")
     ) {
-        // Rebuilt Camera-Aware Top Glass Header Row
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height((holeH + 10f).coerceAtLeast(42f).dp)
-                .padding(horizontal = 12.dp)
-                .graphicsLayer {
-                    val a = headerAlphaProvider()
-                    alpha = a
-                    translationY = (1f - a) * -5.dp.toPx()
-                },
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                modifier = Modifier
-                    .widthIn(max = 114.dp)
-                    .debugCameraDeadZoneGuard(exclusionZone, "expanded_header_left")
-            ) {
-                LiquidGlassOrbButton(
-                    onClick = {
-                        onRequestHaptic()
-                        app.islandController.collapse()
-                    },
-                    sizeDp = 28f,
-                    accentColor = stageAccent,
-                    solidDark = solidDark
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.KeyboardArrowUp,
-                        contentDescription = "Collapse island",
-                        tint = Color.White,
-                        modifier = Modifier.size(17.dp)
-                    )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(if (solidDark) Color(0xFF1F222B) else Color(0x20FFFFFF))
-                        .border(0.75.dp, stageAccent.copy(alpha = 0.52f), CircleShape)
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    Icon(tabIcon(state.activeTab), contentDescription = null, tint = stageAccent, modifier = Modifier.size(12.dp))
-                    Text(
-                        text = state.activeTab.title,
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+        ExpandedTopGlassBezel(
+            holeW = holeW,
+            holeH = holeH,
+            exclusionZone = exclusionZone,
+            activeTab = state.activeTab,
+            primaryActivity = state.primaryActivity,
+            mediaState = mediaState,
+            accentColor = accentColor,
+            musicAccent = musicAccent,
+            stageAccent = tabAccent,
+            solidSurface = solidSurface,
+            headerAlphaProvider = headerAlphaProvider,
+            onCollapse = {
+                onRequestHaptic()
+                app.islandController.collapse()
+            },
+            onSelectLiveTab = { tab ->
+                onRequestHaptic()
+                app.islandController.selectTab(tab)
+            },
+            onOpenSettings = {
+                onRequestHaptic()
+                app.soundManager.playTap()
+                app.islandController.collapse()
+                onOpenAppSettings()
             }
+        )
 
-            Spacer(Modifier.width((holeW + 16f).dp))
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
-                modifier = Modifier
-                    .widthIn(max = 152.dp)
-                    .debugCameraDeadZoneGuard(exclusionZone, "expanded_header_right")
-            ) {
-                val primaryLive = state.primaryActivity
-                if (primaryLive != null) {
-                    val liveTab = when (primaryLive) {
-                        is IslandActivity.Music -> IslandTab.MUSIC
-                        is IslandActivity.Timer -> IslandTab.TIMER
-                        is IslandActivity.VoiceRecording -> IslandTab.MEMO
-                        is IslandActivity.ScreenRecording, is IslandActivity.Volume -> IslandTab.TOOLS
-                        is IslandActivity.Alert, is IslandActivity.NotificationPreview, is IslandActivity.DownloadProgress, is IslandActivity.CalendarEvent -> IslandTab.ALERTS
-                        else -> state.activeTab
-                    }
-                    val liveText = when (primaryLive) {
-                        is IslandActivity.Music -> if (mediaState.isPlaying) "Playing" else "Paused"
-                        is IslandActivity.Timer -> TimerEngine.formatDuration(primaryLive.remainingMs)
-                        is IslandActivity.Charging -> "${primaryLive.levelPercent}%"
-                        is IslandActivity.NotificationPreview -> primaryLive.appName.ifBlank { primaryLive.title }
-                        is IslandActivity.Alert -> primaryLive.title
-                        is IslandActivity.VoiceRecording -> TimerEngine.formatDuration(primaryLive.elapsedMs)
-                        is IslandActivity.DownloadProgress -> if (primaryLive.max > 0) "${(primaryLive.progress * 100 / primaryLive.max).coerceIn(0, 100)}%" else "Saving"
-                        is IslandActivity.ScreenRecording -> if (primaryLive.isCountdown) "REC ${primaryLive.countdownSec}" else TimerEngine.formatDuration(primaryLive.elapsedMs)
-                        is IslandActivity.Volume -> if (primaryLive.isMuted) "Muted" else "${primaryLive.streamPercent}%"
-                        is IslandActivity.CalendarEvent -> if (primaryLive.minutesUntilStart <= 0) "Now" else "${primaryLive.minutesUntilStart}m"
-                    }
-                    val liveColor = activityAccent(primaryLive, accentColor, musicAccent)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .widthIn(max = 114.dp)
-                            .clip(CircleShape)
-                            .background(if (solidDark) Color(0xFF1F222B) else liveColor.copy(alpha = 0.24f))
-                            .border(0.75.dp, liveColor.copy(alpha = 0.58f), CircleShape)
-                            .clickable {
-                                onRequestHaptic()
-                                app.islandController.selectTab(liveTab)
-                            }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Box(Modifier.size(5.dp).clip(CircleShape).background(liveColor))
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = liveText,
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                LiquidGlassOrbButton(
-                    onClick = {
-                        onRequestHaptic()
-                        app.soundManager.playTap()
-                        app.islandController.collapse()
-                        onOpenAppSettings()
-                    },
-                    sizeDp = 28f,
-                    accentColor = stageAccent,
-                    solidDark = solidDark
-                ) {
-                    Icon(Icons.Filled.Settings, contentDescription = "Open Settings", tint = Color.White.copy(alpha = 0.90f), modifier = Modifier.size(15.dp))
-                }
-            }
-        }
-
-        // Rebuilt Liquid-Glass Tab Body Stage (Frosted Refraction Viewport + Tab Bodies)
         ExpandedTabBodyStage(
             app = app,
             state = state,
@@ -4452,8 +4485,8 @@ fun ExpandedIslandCard(
             timerState = timerState,
             accentColor = accentColor,
             musicAccent = musicAccent,
-            stageAccent = stageAccent,
-            useGlass = useGlass,
+            stageAccent = tabAccent,
+            useGlass = useGlassSurface,
             effectiveStyle = effectiveStyle,
             contentAlphaProvider = contentAlphaProvider,
             contentOffsetYDProvider = contentOffsetYDProvider,
@@ -4468,7 +4501,6 @@ fun ExpandedIslandCard(
 
         Spacer(Modifier.height(4.dp))
 
-        // Luminous Liquid Glass Single-Row Bottom Chooser Dock
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -4482,8 +4514,8 @@ fun ExpandedIslandCard(
                 settings = settings,
                 activeTab = state.activeTab,
                 isMoreOpen = state.isMoreRowOpen,
-                accentColor = stageAccent,
-                useLightGlass = useGlass,
+                accentColor = tabAccent,
+                useLightGlass = useGlassSurface,
                 onSelectTab = { tab ->
                     onRequestHaptic()
                     app.islandController.selectTab(tab)
@@ -4493,6 +4525,147 @@ fun ExpandedIslandCard(
                     app.islandController.toggleMoreRow()
                 }
             )
+        }
+    }
+}
+
+@Composable
+private fun ExpandedTopGlassBezel(
+    holeW: Float,
+    holeH: Float,
+    exclusionZone: ExclusionZone,
+    activeTab: IslandTab,
+    primaryActivity: IslandActivity?,
+    mediaState: MediaUiState,
+    accentColor: Color,
+    musicAccent: Color,
+    stageAccent: Color,
+    solidSurface: Boolean,
+    headerAlphaProvider: () -> Float,
+    onCollapse: () -> Unit,
+    onSelectLiveTab: (IslandTab) -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height((holeH + 10f).coerceAtLeast(42f).dp)
+            .padding(horizontal = 12.dp)
+            .graphicsLayer {
+                val reveal = headerAlphaProvider()
+                alpha = reveal
+                translationY = (1f - reveal) * -4.dp.toPx()
+            },
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier
+                .widthIn(max = 118.dp)
+                .debugCameraDeadZoneGuard(exclusionZone, "expanded_header_left")
+        ) {
+            LiquidGlassOrbButton(
+                onClick = onCollapse,
+                sizeDp = 28f,
+                accentColor = stageAccent,
+                solidDark = solidSurface,
+                contentDescription = "Collapse island"
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.KeyboardArrowUp,
+                    contentDescription = "Collapse island",
+                    tint = Color.White,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(
+                        if (solidSurface) SolidColor(Color(0xFF1E222B))
+                        else Brush.horizontalGradient(listOf(stageAccent.copy(alpha = 0.22f), Color(0x16FFFFFF)))
+                    )
+                    .border(0.75.dp, stageAccent.copy(alpha = 0.56f), CircleShape)
+                    .padding(horizontal = 9.dp, vertical = 4.dp)
+            ) {
+                Icon(tabIcon(activeTab), contentDescription = null, tint = stageAccent, modifier = Modifier.size(12.dp))
+                Text(
+                    text = activeTab.title,
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(Modifier.width((holeW + 16f).dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+            modifier = Modifier
+                .widthIn(max = 154.dp)
+                .debugCameraDeadZoneGuard(exclusionZone, "expanded_header_right")
+        ) {
+            if (primaryActivity != null) {
+                val liveTab = when (primaryActivity) {
+                    is IslandActivity.Music -> IslandTab.MUSIC
+                    is IslandActivity.Timer -> IslandTab.TIMER
+                    is IslandActivity.VoiceRecording -> IslandTab.MEMO
+                    is IslandActivity.ScreenRecording, is IslandActivity.Volume -> IslandTab.TOOLS
+                    else -> IslandTab.ALERTS
+                }
+                val liveLabel = when (primaryActivity) {
+                    is IslandActivity.Music -> if (mediaState.isPlaying) "Playing" else "Paused"
+                    is IslandActivity.Timer -> TimerEngine.formatDuration(primaryActivity.remainingMs)
+                    is IslandActivity.Charging -> "${primaryActivity.levelPercent}%"
+                    is IslandActivity.NotificationPreview -> primaryActivity.appName.ifBlank { primaryActivity.title }
+                    is IslandActivity.Alert -> primaryActivity.title
+                    is IslandActivity.VoiceRecording -> TimerEngine.formatDuration(primaryActivity.elapsedMs)
+                    is IslandActivity.DownloadProgress -> if (primaryActivity.max > 0) "${(primaryActivity.progress * 100 / primaryActivity.max).coerceIn(0, 100)}%" else "Saving"
+                    is IslandActivity.ScreenRecording -> if (primaryActivity.isCountdown) "REC ${primaryActivity.countdownSec}" else TimerEngine.formatDuration(primaryActivity.elapsedMs)
+                    is IslandActivity.Volume -> if (primaryActivity.isMuted) "Muted" else "${primaryActivity.streamPercent}%"
+                    is IslandActivity.CalendarEvent -> if (primaryActivity.minutesUntilStart <= 0) "Now" else "${primaryActivity.minutesUntilStart}m"
+                }
+                val liveTint = activityAccent(primaryActivity, accentColor, musicAccent)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .widthIn(max = 114.dp)
+                        .clip(CircleShape)
+                        .background(if (solidSurface) Color(0xFF1E222B) else liveTint.copy(alpha = 0.22f))
+                        .border(0.75.dp, liveTint.copy(alpha = 0.62f), CircleShape)
+                        .clickable { onSelectLiveTab(liveTab) }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Box(Modifier.size(5.dp).clip(CircleShape).background(liveTint))
+                    Text(
+                        text = liveLabel,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            LiquidGlassOrbButton(
+                onClick = onOpenSettings,
+                sizeDp = 28f,
+                accentColor = stageAccent,
+                solidDark = solidSurface,
+                contentDescription = "Open Settings"
+            ) {
+                Icon(Icons.Filled.Settings, contentDescription = "Open Settings", tint = Color.White.copy(alpha = 0.90f), modifier = Modifier.size(15.dp))
+            }
         }
     }
 }
@@ -4515,39 +4688,39 @@ private fun ExpandedTabBodyStage(
     onOpenAppSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val innerStageShape = RoundedCornerShape(IslandColors.ExpandedInnerSheetRadius)
-    val stageFill = if (!useGlass) {
-        Brush.verticalGradient(colors = listOf(Color(0xFF191B22), Color(0xFF13151B)))
+    val viewportShape = RoundedCornerShape(IslandColors.ExpandedInnerSheetRadius)
+    val viewportBrush = if (!useGlass) {
+        Brush.verticalGradient(colors = listOf(Color(0xFF191C24), Color(0xFF12141A)))
     } else {
-        Brush.linearGradient(
+        Brush.verticalGradient(
             colors = listOf(
-                stageAccent.copy(alpha = 0.14f),
-                Color(0x1CFFFFFF),
-                Color(0x2810141F)
+                Color(0x1EFFFFFF),
+                Color(0x12121622),
+                stageAccent.copy(alpha = 0.08f)
             )
         )
     }
-    val stageRim = Brush.linearGradient(
+    val viewportBorder = Brush.linearGradient(
         colors = if (!useGlass) {
-            listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.06f))
+            listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.05f))
         } else {
-            listOf(Color.White.copy(alpha = 0.36f), stageAccent.copy(alpha = 0.44f), Color.White.copy(alpha = 0.10f))
+            listOf(Color.White.copy(alpha = 0.34f), stageAccent.copy(alpha = 0.38f), Color.White.copy(alpha = 0.10f))
         }
     )
 
-    val swipeGestureMod = if (state.activeTab == IslandTab.ALERTS || state.primaryActivity is IslandActivity.NotificationPreview) {
+    val swipeModifier = if (state.activeTab == IslandTab.ALERTS || state.primaryActivity is IslandActivity.NotificationPreview) {
         Modifier.pointerInput(state.activeTab, state.primaryActivity?.id, settings.expandedSwipeLeftGesture, settings.expandedSwipeRightGesture) {
-            var dragDx = 0f
+            var accumulatedDx = 0f
             detectHorizontalDragGestures(
-                onDragStart = { dragDx = 0f },
-                onHorizontalDrag = { _, delta -> dragDx += delta },
+                onDragStart = { accumulatedDx = 0f },
+                onHorizontalDrag = { _, delta -> accumulatedDx += delta },
                 onDragEnd = {
-                    val action = when {
-                        dragDx > 90f -> settings.expandedSwipeRightGesture
-                        dragDx < -90f -> settings.expandedSwipeLeftGesture
+                    val chosen = when {
+                        accumulatedDx > 90f -> settings.expandedSwipeRightGesture
+                        accumulatedDx < -90f -> settings.expandedSwipeLeftGesture
                         else -> ExpandedSwipeAction.NONE
                     }
-                    when (action) {
+                    when (chosen) {
                         ExpandedSwipeAction.NEXT_NOTIFICATION -> {
                             onRequestHaptic()
                             app.islandController.nextNotification()
@@ -4571,30 +4744,30 @@ private fun ExpandedTabBodyStage(
 
     Box(
         modifier = modifier
-            .clip(innerStageShape)
-            .background(stageFill)
-            .border(0.9.dp, stageRim, innerStageShape)
+            .clip(viewportShape)
+            .background(viewportBrush)
+            .border(0.85.dp, viewportBorder, viewportShape)
             .drawBehind {
                 if (useGlass) {
                     drawLine(
                         brush = Brush.horizontalGradient(
-                            colors = listOf(Color.Transparent, Color.White.copy(alpha = 0.42f), stageAccent.copy(alpha = 0.60f), Color.Transparent)
+                            colors = listOf(Color.Transparent, Color.White.copy(alpha = 0.38f), Color.Transparent)
                         ),
-                        start = Offset(size.width * 0.08f, 1.dp.toPx()),
-                        end = Offset(size.width * 0.92f, 1.dp.toPx()),
-                        strokeWidth = 1.dp.toPx()
+                        start = Offset(size.width * 0.10f, 1.dp.toPx()),
+                        end = Offset(size.width * 0.90f, 1.dp.toPx()),
+                        strokeWidth = 0.9.dp.toPx()
                     )
                 }
             }
             .graphicsLayer {
-                val a = contentAlphaProvider()
-                val s = 0.96f + 0.04f * a
-                alpha = a
-                scaleX = s
-                scaleY = s
+                val reveal = contentAlphaProvider()
+                val scale = 0.96f + 0.04f * reveal
+                alpha = reveal
+                scaleX = scale
+                scaleY = scale
                 translationY = contentOffsetYDProvider() * density
             }
-            .then(swipeGestureMod)
+            .then(swipeModifier)
     ) {
         AnimatedContent(
             targetState = state.activeTab,
@@ -4603,8 +4776,8 @@ private fun ExpandedTabBodyStage(
                     MotionTokens.tabSwitchExitTransition(effectiveStyle)
             },
             label = "island_tab_content"
-        ) { tab ->
-            when (tab) {
+        ) { activeTab ->
+            when (activeTab) {
                 IslandTab.MUSIC -> MusicExpandedView(
                     state = mediaState,
                     accentColor = musicAccent,

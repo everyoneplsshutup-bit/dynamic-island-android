@@ -176,7 +176,7 @@ sealed interface IslandActivity {
         val isFull: Boolean,
         val wattageWatts: Float? = null,
         val isTrickleCharging: Boolean = false,
-        val pluggedLabel: String = "Fast AC",
+        val pluggedLabel: String = "Charging",
         val estimatedMinutesToFull: Int? = null,
         val isEstimatingChargeTime: Boolean = false
     ) : IslandActivity
@@ -305,6 +305,7 @@ data class IslandState(
     val pendingRotateRotation: Int? = null,
     val tiltRotateUi: com.example.system.TiltRotateUiState = com.example.system.TiltRotateUiState(),
     val suppressedLastHourCount: Int = 0,
+    val suppressedPerAppLastHour: List<com.example.notifications.AppSuppressionSummary> = emptyList(),
     val dwellTargetActivityId: String? = null,
     val dwellTotalMs: Long = 0L,
     val dwellRemainingMs: Long = 0L,

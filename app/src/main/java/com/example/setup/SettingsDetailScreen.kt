@@ -131,10 +131,12 @@ fun SettingsGroupDetailScreen(
 ) {
     val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
     val islandState by app.islandController.state.collectAsState()
+    val liveBackdropState by app.liveBackdropManager.snapshot.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
     var showOcrDisclosure by remember { mutableStateOf(false) }
+    var showLiveGlassConsentDialog by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
     var showDeleteAllConfirm by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
@@ -143,6 +145,16 @@ fun SettingsGroupDetailScreen(
     var backupText by remember { mutableStateOf("") }
     var showAppMultiPickerFor by remember { mutableStateOf<String?>(null) }
     var testLandscapeLocked by remember { mutableStateOf(false) }
+
+    fun selectPillStyle(style: PillStyle) {
+        app.soundManager.playTap()
+        scope.launch {
+            app.settingsRepository.update { it.copy(pillStyle = style) }
+        }
+        if (style == PillStyle.LIQUID_GLASS && !settings.liveBackdropConsentAsked && !liveBackdropState.isProjectionSessionActive) {
+            showLiveGlassConsentDialog = true
+        }
+    }
 
     val calendarPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         scope.launch {
@@ -202,10 +214,7 @@ fun SettingsGroupDetailScreen(
                                     PillStyle.entries.forEachIndexed { idx, style ->
                                         SegmentedButton(
                                             selected = settings.pillStyle == style,
-                                            onClick = {
-                                                app.soundManager.playTap()
-                                                scope.launch { app.settingsRepository.update { it.copy(pillStyle = style) } }
-                                            },
+                                            onClick = { selectPillStyle(style) },
                                             shape = SegmentedButtonDefaults.itemShape(idx, PillStyle.entries.size),
                                             modifier = Modifier.testTag("look_style_${style.name.lowercase()}")
                                         ) {
@@ -259,10 +268,7 @@ fun SettingsGroupDetailScreen(
                                                         isHighlighted = selected,
                                                         backdrop = previewStripBackdrop
                                                     )
-                                                    .clickable {
-                                                        app.soundManager.playTap()
-                                                        scope.launch { app.settingsRepository.update { it.copy(pillStyle = style) } }
-                                                    }
+                                                    .clickable { selectPillStyle(style) }
                                                     .padding(horizontal = 8.dp)
                                                     .testTag("look_preview_${style.name.lowercase()}"),
                                                 contentAlignment = Alignment.Center
@@ -285,6 +291,63 @@ fun SettingsGroupDetailScreen(
                                                         maxLines = 1
                                                     )
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (settings.pillStyle == PillStyle.LIQUID_GLASS && !settings.solidFallback) {
+                                    Spacer(Modifier.height(10.dp))
+                                    val nowElapsed = remember(liveBackdropState) { android.os.SystemClock.elapsedRealtime() }
+                                    val liveBendActive = liveBackdropState.isUsableAt(nowElapsed)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(Color.White.copy(alpha = 0.06f))
+                                            .border(
+                                                0.8.dp,
+                                                (if (liveBendActive) IslandColors.AccentGreen else IslandColors.AccentAmber).copy(alpha = 0.48f),
+                                                RoundedCornerShape(14.dp)
+                                            )
+                                            .padding(horizontal = 12.dp, vertical = 9.dp)
+                                            .testTag("look_live_bend_status")
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = if (liveBendActive) "Live background bend active" else "Blur-only fallback active",
+                                                color = Color.White,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = if (liveBendActive) {
+                                                    "Refracting captured live background at the rim (iBendScale -112)."
+                                                } else {
+                                                    liveBackdropState.fallbackReason
+                                                        ?: "Liquid Glass falls back to blur-only without screen capture permission, while locked, or over secure/video windows."
+                                                },
+                                                color = IslandColors.TextSecondary,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                        if (!liveBendActive) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    app.soundManager.playTap()
+                                                    scope.launch {
+                                                        app.settingsRepository.update {
+                                                            it.copy(liveBackdropConsentAsked = true, liveBackdropDeclined = false)
+                                                        }
+                                                    }
+                                                    app.liveBackdropManager.onConsentGranted()
+                                                    com.example.ocr.MediaProjectionPromptActivity.launchForLiveBackdrop(context)
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.testTag("look_live_bend_allow_btn")
+                                            ) {
+                                                Text("Allow", fontSize = 11.sp)
                                             }
                                         }
                                     }
@@ -1086,6 +1149,41 @@ fun SettingsGroupDetailScreen(
                                 testTag = "pill_antispam_switch"
                             )
                         }
+                        if (islandState.suppressedPerAppLastHour.isNotEmpty()) {
+                            item {
+                                ObsidianGlassCard(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("pill_antispam_per_app_list")
+                                ) {
+                                    SettingsSectionHeader("Suppressed in Last Hour")
+                                    Spacer(Modifier.height(6.dp))
+                                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        islandState.suppressedPerAppLastHour.forEach { summary ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = summary.appName,
+                                                    color = Color.White,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Text(
+                                                    text = "Suppressed ${summary.countLastHour} in last hour",
+                                                    color = IslandColors.AccentAmber,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         item {
                             ActionRow(
                                 title = "Never Suppress Apps (${settings.neverSuppressPackages.size})",
@@ -1633,6 +1731,66 @@ fun SettingsGroupDetailScreen(
             settings = settings,
             app = app,
             onDismiss = { showMotionDemoDialog = false }
+        )
+    }
+
+    if (showLiveGlassConsentDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showLiveGlassConsentDialog = false
+                scope.launch {
+                    app.settingsRepository.update {
+                        it.copy(liveBackdropConsentAsked = true, liveBackdropDeclined = true)
+                    }
+                }
+                app.liveBackdropManager.onConsentDeclined()
+            },
+            containerColor = IslandColors.ObsidianCardElevated,
+            titleContentColor = Color.White,
+            textContentColor = Color.White,
+            title = { Text("Liquid Glass Live Backdrop") },
+            text = {
+                Text(
+                    "Liquid Glass bends the live background — allow screen capture so the glass can see it.",
+                    fontSize = 14.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showLiveGlassConsentDialog = false
+                        scope.launch {
+                            app.settingsRepository.update {
+                                it.copy(
+                                    pillStyle = PillStyle.LIQUID_GLASS,
+                                    liveBackdropConsentAsked = true,
+                                    liveBackdropDeclined = false
+                                )
+                            }
+                        }
+                        app.liveBackdropManager.onConsentGranted()
+                        com.example.ocr.MediaProjectionPromptActivity.launchForLiveBackdrop(context)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = IslandColors.CrimsonPrimary)
+                ) { Text("Allow") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showLiveGlassConsentDialog = false
+                        scope.launch {
+                            app.settingsRepository.update {
+                                it.copy(
+                                    pillStyle = PillStyle.LIQUID_GLASS,
+                                    liveBackdropConsentAsked = true,
+                                    liveBackdropDeclined = true
+                                )
+                            }
+                        }
+                        app.liveBackdropManager.onConsentDeclined()
+                    }
+                ) { Text("Blur-only") }
+            }
         )
     }
 }

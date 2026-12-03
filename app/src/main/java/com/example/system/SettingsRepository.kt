@@ -230,11 +230,12 @@ data class IslandSettings(
     val notifInboxGrouped: Boolean = true,
     val adaptiveAppAccentEnabled: Boolean = true,
     val antiSpamEnabled: Boolean = true,
-    val antiSpamCooldownMs: Long = 4000L,
     val calendarEventsEnabled: Boolean = true,
     val hideInLandscape: Boolean = true,
     val autoRotateButtonEnabled: Boolean = true,
     val neverSuppressPackages: Set<String> = emptySet(),
+    val liveBackdropConsentAsked: Boolean = false,
+    val liveBackdropDeclined: Boolean = false,
 
     // 4. Music & Lyrics
     val lyricsFromInternet: Boolean = true,
@@ -385,11 +386,12 @@ class SettingsRepository(private val context: Context) {
         val NOTIF_INBOX_GROUPED = booleanPreferencesKey("notif_inbox_grouped")
         val ADAPTIVE_APP_ACCENT = booleanPreferencesKey("adaptive_app_accent")
         val ANTI_SPAM_ENABLED = booleanPreferencesKey("anti_spam_enabled")
-        val ANTI_SPAM_COOLDOWN_MS = longPreferencesKey("anti_spam_cooldown_ms")
         val CALENDAR_EVENTS_ENABLED = booleanPreferencesKey("calendar_events_enabled")
         val HIDE_IN_LANDSCAPE = booleanPreferencesKey("hide_in_landscape")
         val AUTO_ROTATE_BUTTON_ENABLED = booleanPreferencesKey("auto_rotate_button_enabled")
         val NEVER_SUPPRESS_PACKAGES = stringPreferencesKey("never_suppress_packages_json")
+        val LIVE_BACKDROP_CONSENT_ASKED = booleanPreferencesKey("live_backdrop_consent_asked")
+        val LIVE_BACKDROP_DECLINED = booleanPreferencesKey("live_backdrop_declined")
         val PER_EVENT_CONFIG = stringPreferencesKey("per_event_config_json")
 
         val LYRICS_FROM_INTERNET = booleanPreferencesKey("lyrics_from_internet")
@@ -504,13 +506,14 @@ class SettingsRepository(private val context: Context) {
             notifInboxGrouped = prefs[Keys.NOTIF_INBOX_GROUPED] ?: default.notifInboxGrouped,
             adaptiveAppAccentEnabled = prefs[Keys.ADAPTIVE_APP_ACCENT] ?: default.adaptiveAppAccentEnabled,
             antiSpamEnabled = prefs[Keys.ANTI_SPAM_ENABLED] ?: default.antiSpamEnabled,
-            antiSpamCooldownMs = (prefs[Keys.ANTI_SPAM_COOLDOWN_MS] ?: default.antiSpamCooldownMs).coerceIn(1500L, 15000L),
             calendarEventsEnabled = prefs[Keys.CALENDAR_EVENTS_ENABLED] ?: default.calendarEventsEnabled,
             hideInLandscape = prefs[Keys.HIDE_IN_LANDSCAPE] ?: default.hideInLandscape,
             autoRotateButtonEnabled = prefs[Keys.AUTO_ROTATE_BUTTON_ENABLED] ?: default.autoRotateButtonEnabled,
             neverSuppressPackages = prefs[Keys.NEVER_SUPPRESS_PACKAGES]?.let {
                 runCatching { json.decodeFromString<Set<String>>(it) }.getOrNull()
             } ?: default.neverSuppressPackages,
+            liveBackdropConsentAsked = prefs[Keys.LIVE_BACKDROP_CONSENT_ASKED] ?: default.liveBackdropConsentAsked,
+            liveBackdropDeclined = prefs[Keys.LIVE_BACKDROP_DECLINED] ?: default.liveBackdropDeclined,
 
             lyricsFromInternet = prefs[Keys.LYRICS_FROM_INTERNET] ?: default.lyricsFromInternet,
             lyricsOffsetMs = (prefs[Keys.LYRICS_OFFSET_MS] ?: default.lyricsOffsetMs).coerceIn(-5000, 5000),
@@ -633,11 +636,12 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.NOTIF_INBOX_GROUPED] = s.notifInboxGrouped
             prefs[Keys.ADAPTIVE_APP_ACCENT] = s.adaptiveAppAccentEnabled
             prefs[Keys.ANTI_SPAM_ENABLED] = s.antiSpamEnabled
-            prefs[Keys.ANTI_SPAM_COOLDOWN_MS] = s.antiSpamCooldownMs.coerceIn(1500L, 15000L)
             prefs[Keys.CALENDAR_EVENTS_ENABLED] = s.calendarEventsEnabled
             prefs[Keys.HIDE_IN_LANDSCAPE] = s.hideInLandscape
             prefs[Keys.AUTO_ROTATE_BUTTON_ENABLED] = s.autoRotateButtonEnabled
             prefs[Keys.NEVER_SUPPRESS_PACKAGES] = json.encodeToString(s.neverSuppressPackages)
+            prefs[Keys.LIVE_BACKDROP_CONSENT_ASKED] = s.liveBackdropConsentAsked
+            prefs[Keys.LIVE_BACKDROP_DECLINED] = s.liveBackdropDeclined
             prefs[Keys.PER_EVENT_CONFIG] = json.encodeToString(s.perEventConfig)
 
             prefs[Keys.LYRICS_FROM_INTERNET] = s.lyricsFromInternet

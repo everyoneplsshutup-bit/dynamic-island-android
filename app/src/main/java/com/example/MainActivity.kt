@@ -77,6 +77,11 @@ import kotlinx.serialization.Serializable
 
 class MainActivity : ComponentActivity() {
 
+    /**
+     * Tier B in-app fallback orientation control:
+     * Activity.setRequestedOrientation() only affects this app's own Activity window;
+     * an overlay service cannot force third-party foreground apps to rotate.
+     */
     fun setRequestedLandscape(landscape: Boolean) {
         requestedOrientation = if (landscape) {
             android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -102,20 +107,28 @@ class MainActivity : ComponentActivity() {
 
             DisposableEffect(lifecycleOwner, settings.islandEnabled, isServiceRunning) {
                 val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_RESUME) {
-                        app.mediaHub.start()
-                        app.quickTogglesManager.refreshSystemStates()
-                        kotlinx.coroutines.MainScope().launch {
-                            app.calendarMonitor.refreshNow()
+                    when (event) {
+                        Lifecycle.Event.ON_RESUME -> {
+                            app.tiltRotateMonitor.attachActivityFallback(::setRequestedLandscape)
+                            app.mediaHub.start()
+                            app.quickTogglesManager.refreshSystemStates()
+                            kotlinx.coroutines.MainScope().launch {
+                                app.calendarMonitor.refreshNow()
+                            }
+                            val canDraw = Settings.canDrawOverlays(this@MainActivity)
+                            if (settings.islandEnabled && (isServiceRunning || canDraw)) {
+                                IslandKeepAliveService.start(this@MainActivity)
+                            }
                         }
-                        val canDraw = Settings.canDrawOverlays(this@MainActivity)
-                        if (settings.islandEnabled && (isServiceRunning || canDraw)) {
-                            IslandKeepAliveService.start(this@MainActivity)
+                        Lifecycle.Event.ON_PAUSE -> {
+                            app.tiltRotateMonitor.detachActivityFallback()
                         }
+                        else -> Unit
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
                 onDispose {
+                    app.tiltRotateMonitor.detachActivityFallback()
                     lifecycleOwner.lifecycle.removeObserver(observer)
                 }
             }

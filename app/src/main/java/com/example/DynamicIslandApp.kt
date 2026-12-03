@@ -76,6 +76,8 @@ class DynamicIslandApp : Application() {
         private set
     lateinit var tiltRotateMonitor: com.example.system.TiltRotateMonitor
         private set
+    lateinit var liveBackdropManager: com.example.ui.theme.LiveBackdropManager
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -117,6 +119,7 @@ class DynamicIslandApp : Application() {
         spamSuppressionEngine = com.example.notifications.SpamSuppressionEngine(packageName)
         calendarMonitor = com.example.system.CalendarMonitor(this, appScope)
         tiltRotateMonitor = com.example.system.TiltRotateMonitor(this, appScope)
+        liveBackdropManager = com.example.ui.theme.LiveBackdropManager()
 
         batteryMonitor.start()
         privacyOpsMonitor.start()
@@ -126,6 +129,7 @@ class DynamicIslandApp : Application() {
 
         appScope.launch {
             vaultManager.processExpirations()
+            database.taskDao().deleteCompletedOlderThan(System.currentTimeMillis() - 24L * 60L * 60L * 1000L)
         }
         appScope.launch(Dispatchers.Main.immediate) {
             calendarMonitor.upcomingEvent.collect { event ->
@@ -138,7 +142,15 @@ class DynamicIslandApp : Application() {
             }
         }
         appScope.launch {
+            islandController.state.collect { s ->
+                liveBackdropManager.setDeviceLocked(s.isDeviceLocked)
+            }
+        }
+        appScope.launch {
             settingsRepository.settingsFlow.collect { s ->
+                if (s.liveBackdropDeclined) {
+                    liveBackdropManager.onConsentDeclined()
+                }
                 calendarMonitor.setEnabled(
                     s.calendarEventsEnabled && s.eventConfig(com.example.system.EventKind.CALENDAR).enabled
                 )

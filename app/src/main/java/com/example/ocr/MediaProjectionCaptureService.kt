@@ -35,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -49,6 +50,7 @@ class MediaProjectionCaptureService : Service() {
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val ACTION_STOP_RECORDING = "com.example.action.STOP_SCREEN_RECORDING"
+        const val ACTION_STOP_LIVE_BACKDROP = "com.example.action.STOP_LIVE_BACKDROP"
         private const val NOTIF_ID = 3042
 
         fun formatScreenRecordingFilename(
@@ -76,6 +78,8 @@ class MediaProjectionCaptureService : Service() {
 
     private var mediaRecorder: MediaRecorder? = null
     private var recordingJob: Job? = null
+    private var liveBackdropJob: Job? = null
+    private var activeMode: String = ""
     private var outputUri: Uri? = null
     private var outputPfd: ParcelFileDescriptor? = null
 
@@ -86,11 +90,28 @@ class MediaProjectionCaptureService : Service() {
             finalizeAndStopRecording(notifySaved = true)
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_STOP_LIVE_BACKDROP) {
+            stopLiveBackdropCapture("Blur-only fallback active (stopped)")
+            return START_NOT_STICKY
+        }
 
         val mode = intent?.getStringExtra(MediaProjectionPromptActivity.EXTRA_MODE)
             ?: MediaProjectionPromptActivity.MODE_VAULT_SCREENSHOT
 
-        val notif = buildNotification(isRecording = mode == MediaProjectionPromptActivity.MODE_SCREEN_RECORD)
+        if (activeMode == MediaProjectionPromptActivity.MODE_LIVE_BACKDROP &&
+            mode != MediaProjectionPromptActivity.MODE_LIVE_BACKDROP
+        ) {
+            tearDownProjectionOnly()
+            (applicationContext as? DynamicIslandApp)?.liveBackdropManager?.onProjectionSessionStopped(
+                "Blur-only fallback active (switched to single-frame capture)"
+            )
+        }
+        activeMode = mode
+
+        val notif = buildNotification(
+            isRecording = mode == MediaProjectionPromptActivity.MODE_SCREEN_RECORD,
+            isLiveBackdrop = mode == MediaProjectionPromptActivity.MODE_LIVE_BACKDROP
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceCompat.startForeground(
                 this,
@@ -123,10 +144,10 @@ class MediaProjectionCaptureService : Service() {
         }
         projection = mp
 
-        if (mode == MediaProjectionPromptActivity.MODE_SCREEN_RECORD) {
-            startScreenRecording(mp)
-        } else {
-            captureSingleFrame(mp, mode, bounds, tapX, tapY)
+        when (mode) {
+            MediaProjectionPromptActivity.MODE_SCREEN_RECORD -> startScreenRecording(mp)
+            MediaProjectionPromptActivity.MODE_LIVE_BACKDROP -> startLiveBackdropCapture(mp)
+            else -> captureSingleFrame(mp, mode, bounds, tapX, tapY)
         }
         return START_NOT_STICKY
     }
@@ -439,7 +460,148 @@ class MediaProjectionCaptureService : Service() {
         }
     }
 
-    private fun cleanupAndStop() {
+    private fun startLiveBackdropCapture(mp: MediaProjection) {
+        val app = applicationContext as? DynamicIslandApp ?: run {
+            cleanupAndStop()
+            return
+        }
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels.coerceAtLeast(2)
+        val screenH = dm.heightPixels.coerceAtLeast(2)
+        val downW = (screenW / com.example.ui.theme.LiveBackdropManager.DOWNSCALE_FACTOR).coerceAtLeast(2)
+        val downH = (screenH / com.example.ui.theme.LiveBackdropManager.DOWNSCALE_FACTOR).coerceAtLeast(2)
+        val densityDpi = dm.densityDpi
+
+        val reader = ImageReader.newInstance(downW, downH, PixelFormat.RGBA_8888, 2)
+        imageReader = reader
+
+        val mainHandler = Handler(Looper.getMainLooper())
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                stopLiveBackdropCapture("Blur-only fallback active (capture stopped by system/lock)")
+            }
+        }
+        projectionCallback = callback
+        runCatching { mp.registerCallback(callback, mainHandler) }
+
+        virtualDisplay = runCatching {
+            mp.createVirtualDisplay(
+                "DynamicIslandLiveBackdrop",
+                downW,
+                downH,
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                mainHandler
+            )
+        }.getOrNull()
+
+        if (virtualDisplay == null) {
+            app.liveBackdropManager.onProjectionSessionStopped("Blur-only fallback active (VirtualDisplay unavailable)")
+            cleanupAndStop()
+            return
+        }
+
+        app.liveBackdropManager.onProjectionSessionStarted()
+        liveBackdropJob?.cancel()
+        liveBackdropJob = scope.launch {
+            var latestSettings = runCatching { app.settingsRepository.settingsFlow.first() }
+                .getOrDefault(com.example.system.IslandSettings())
+            val settingsCollectJob = launch {
+                app.settingsRepository.settingsFlow.collect { latestSettings = it }
+            }
+            try {
+                while (isActive && projection === mp) {
+                    val islandState = app.islandController.state.value
+                    val isGlassVisible = latestSettings.islandEnabled &&
+                        !latestSettings.solidFallback &&
+                        !latestSettings.reduceGlass &&
+                        latestSettings.pillStyle == com.example.system.PillStyle.LIQUID_GLASS &&
+                        !islandState.isDeviceLocked &&
+                        !islandState.isLandscapeHidden &&
+                        !(islandState.mode == com.example.island.IslandMode.IDLE &&
+                            latestSettings.whenIdleMode != com.example.system.WhenIdleMode.INFO_PILL)
+
+                    app.liveBackdropManager.evaluateStaleness()
+
+                    if (!isGlassVisible) {
+                        delay(260L)
+                        continue
+                    }
+
+                    val frameBmp = app.liveBackdropManager.runGuardedCapturePass {
+                        // Drain any pre-hide frame so next acquired frame is strictly post-hide background only
+                        runCatching { reader.acquireLatestImage()?.close() }
+                        delay(18L)
+                        var image = runCatching { reader.acquireLatestImage() }.getOrNull()
+                        if (image == null) {
+                            delay(24L)
+                            image = runCatching { reader.acquireLatestImage() }.getOrNull()
+                        }
+                        if (image != null) {
+                            try {
+                                copyImageToBitmap(image, downW, downH)
+                            } finally {
+                                runCatching { image.close() }
+                            }
+                        } else {
+                            null
+                        }
+                    }
+
+                    if (frameBmp != null) {
+                        app.liveBackdropManager.publishCapturedFrame(frameBmp, screenW, screenH)
+                    } else {
+                        app.liveBackdropManager.evaluateStaleness()
+                    }
+
+                    val intervalMs = when (islandState.mode) {
+                        com.example.island.IslandMode.EXPANDED,
+                        com.example.island.IslandMode.MEDIUM,
+                        com.example.island.IslandMode.LINE -> 125L
+                        else -> 190L
+                    }
+                    delay(intervalMs)
+                }
+            } finally {
+                settingsCollectJob.cancel()
+            }
+        }
+    }
+
+    private fun copyImageToBitmap(image: android.media.Image, targetW: Int, targetH: Int): Bitmap? {
+        return runCatching {
+            val plane = image.planes[0]
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val rowPadding = (rowStride - pixelStride * targetW).coerceAtLeast(0)
+            val rawBmp = Bitmap.createBitmap(
+                targetW + rowPadding / pixelStride.coerceAtLeast(1),
+                targetH,
+                Bitmap.Config.ARGB_8888
+            )
+            rawBmp.copyPixelsFromBuffer(plane.buffer)
+            if (rawBmp.width == targetW && rawBmp.height == targetH) {
+                rawBmp
+            } else {
+                val cropped = Bitmap.createBitmap(rawBmp, 0, 0, targetW, targetH)
+                rawBmp.recycle()
+                cropped
+            }
+        }.getOrNull()
+    }
+
+    private fun stopLiveBackdropCapture(reason: String) {
+        liveBackdropJob?.cancel()
+        liveBackdropJob = null
+        (applicationContext as? DynamicIslandApp)?.liveBackdropManager?.onProjectionSessionStopped(reason)
+        cleanupAndStop()
+    }
+
+    private fun tearDownProjectionOnly() {
+        liveBackdropJob?.cancel()
+        liveBackdropJob = null
         val mp = projection
         val cb = projectionCallback
         projection = null
@@ -452,15 +614,31 @@ class MediaProjectionCaptureService : Service() {
         runCatching { mp?.stop() }
         virtualDisplay = null
         imageReader = null
+    }
+
+    private fun cleanupAndStop() {
+        liveBackdropJob?.cancel()
+        liveBackdropJob = null
+        tearDownProjectionOnly()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun buildNotification(isRecording: Boolean): Notification {
+    private fun buildNotification(isRecording: Boolean, isLiveBackdrop: Boolean = false): Notification {
+        val title = when {
+            isRecording -> "Recording Screen"
+            isLiveBackdrop -> "Liquid Glass Live Refraction"
+            else -> "Single-Frame Capture"
+        }
+        val text = when {
+            isRecording -> "Tap the island pill to stop"
+            isLiveBackdrop -> "Sampling downscaled background behind Dynamic Island"
+            else -> "Capturing selected frame on-device"
+        }
         return NotificationCompat.Builder(this, DynamicIslandApp.CHANNEL_ACTIVE_RECORDING)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(if (isRecording) "Recording Screen" else "Single-Frame Capture")
-            .setContentText(if (isRecording) "Tap the island pill to stop" else "Capturing selected frame on-device")
+            .setContentTitle(title)
+            .setContentText(text)
             .setSilent(true)
             .build()
     }

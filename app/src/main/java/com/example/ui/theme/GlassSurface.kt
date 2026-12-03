@@ -1,8 +1,12 @@
 package com.example.ui.theme
 
+import android.graphics.BitmapShader
+import android.graphics.Matrix
 import android.graphics.RenderEffect as AndroidRenderEffect
 import android.graphics.RuntimeShader
+import android.graphics.Shader
 import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -19,19 +23,27 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.system.PillStyle
@@ -43,13 +55,23 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 val LocalAppBackdrop = staticCompositionLocalOf<LayerBackdrop?> { null }
+val LocalLiveBackdropSnapshot = staticCompositionLocalOf<LiveBackdropSnapshot?> { null }
 
-private const val LIQUID_EDGE_AGSL = """
-    uniform shader content;
+/**
+ * deepika-builds/liquid-glass AGSL shader:
+ * - Samples ONLY the captured live background bitmap (never the pill's own foreground/gradient/border).
+ * - Confines refraction to the superellipse rim band (~22px), leaving the center sharp/legible.
+ * - Fades the lens across short-pill centers so top/bottom rim rings never form a hard seam.
+ * - Keeps deepika defaults: iBendScale = -112f, iChroma = 6.0f.
+ * - Outputs fully opaque, premultiplied-safe refracted background pixels behind the glass tint layer.
+ */
+internal const val LIQUID_EDGE_AGSL = """
+    uniform shader backgroundTex;
     uniform float2 iResolution;
     uniform float2 iLightPos;
     uniform float iRefractStrength;
     uniform float iBendScale;
+    uniform float iChroma;
 
     float sdSuperellipse(float2 p, float2 b) {
         float2 d = abs(p) / max(b, float2(1.0));
@@ -62,24 +84,76 @@ private const val LIQUID_EDGE_AGSL = """
         float2 p = fragCoord - center;
         float dist = sdSuperellipse(p, center * 0.96);
         float edgeMask = smoothstep(-22.0, 0.0, dist);
+        float minHalf = min(center.x, center.y);
+        float seamFade = smoothstep(0.0, max(minHalf * 0.55, 4.0), length(p));
+        float lensMask = edgeMask * seamFade;
         float2 dir = normalize(p + float2(0.001));
-        float2 disp = dir * edgeMask * iRefractStrength;
-        float2 bendOffset = p * edgeMask * (iBendScale * 0.00065);
+        float2 disp = dir * lensMask * iRefractStrength;
+        float2 bendOffset = p * lensMask * (iBendScale * 0.00065);
 
-        // Optical RGB dispersion along curved glass boundary with curved dome bend
-        half4 baseCol = content.eval(fragCoord - disp + bendOffset);
-        half4 redCol = content.eval(fragCoord - disp * 1.32 + bendOffset);
-        half4 blueCol = content.eval(fragCoord - disp * 0.68 + bendOffset);
+        float2 uvCenter = clamp(fragCoord - disp + bendOffset, float2(0.0), iResolution);
+        float2 uvRed = clamp(fragCoord - disp * (1.0 + iChroma * 0.05) + bendOffset, float2(0.0), iResolution);
+        float2 uvBlue = clamp(fragCoord - disp * (1.0 - iChroma * 0.05) + bendOffset, float2(0.0), iResolution);
+
+        half4 baseCol = backgroundTex.eval(uvCenter);
+        half4 redCol = backgroundTex.eval(uvRed);
+        half4 blueCol = backgroundTex.eval(uvBlue);
         half3 refracted = half3(redCol.r, baseCol.g, blueCol.b);
 
-        // Crisp specular caustic rim oriented toward light position
         float2 lightDir = normalize(iLightPos - center + float2(0.001));
         float rimDot = clamp(dot(dir, lightDir) * 0.5 + 0.5, 0.0, 1.0);
-        float fresnel = smoothstep(-16.0, -1.0, dist) * (0.18 + 0.30 * rimDot);
+        float specular = smoothstep(-14.0, -1.0, dist) * (0.06 + 0.14 * rimDot);
 
-        return half4(clamp(refracted + half3(fresnel), 0.0, 1.0), baseCol.a);
+        return half4(clamp(refracted + half3(specular), 0.0, 1.0), 1.0);
     }
 """
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+class ReusableLiquidRefractionPainter {
+    private val runtimeShader: RuntimeShader? = runCatching { RuntimeShader(LIQUID_EDGE_AGSL) }.getOrNull()
+    private val shaderMatrix = Matrix()
+    private var cachedBitmapRef: Any? = null
+    private var cachedBitmapShader: BitmapShader? = null
+
+    fun createBrush(
+        snapshot: LiveBackdropSnapshot,
+        originInScreenPx: Offset,
+        widthPx: Float,
+        heightPx: Float,
+        localOffsetX: Float = 0f,
+        localOffsetY: Float = 0f
+    ): ShaderBrush? {
+        val shader = runtimeShader ?: return null
+        val bmp = snapshot.bitmap ?: return null
+        if (bmp.isRecycled || widthPx < 8f || heightPx < 8f) return null
+
+        val bmpShader = if (cachedBitmapRef === bmp && cachedBitmapShader != null) {
+            cachedBitmapShader!!
+        } else {
+            BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).also {
+                cachedBitmapRef = bmp
+                cachedBitmapShader = it
+            }
+        }
+
+        val scaleX = snapshot.downscaleWidthPx.toFloat() / snapshot.screenWidthPx.coerceAtLeast(1)
+        val scaleY = snapshot.downscaleHeightPx.toFloat() / snapshot.screenHeightPx.coerceAtLeast(1)
+        shaderMatrix.reset()
+        shaderMatrix.setScale(1f / scaleX.coerceAtLeast(0.01f), 1f / scaleY.coerceAtLeast(0.01f))
+        shaderMatrix.postTranslate(-(originInScreenPx.x + localOffsetX), -(originInScreenPx.y + localOffsetY))
+        bmpShader.setLocalMatrix(shaderMatrix)
+
+        return runCatching {
+            shader.setInputShader("backgroundTex", bmpShader)
+            shader.setFloatUniform("iResolution", widthPx, heightPx)
+            shader.setFloatUniform("iLightPos", widthPx * 0.25f, heightPx * 0.12f)
+            shader.setFloatUniform("iRefractStrength", 10.5f)
+            shader.setFloatUniform("iBendScale", -112f)
+            shader.setFloatUniform("iChroma", 6.0f)
+            ShaderBrush(shader)
+        }.getOrNull()
+    }
+}
 
 /**
  * Optional API 31+ RenderEffect metaball chain (gaussian soften + alpha threshold) on the parent layer
@@ -92,7 +166,7 @@ fun Modifier.metaballParentLayer(enabled: Boolean): Modifier {
             val blurEffect = AndroidRenderEffect.createBlurEffect(
                 14f,
                 14f,
-                android.graphics.Shader.TileMode.CLAMP
+                Shader.TileMode.CLAMP
             )
             val matrix = android.graphics.ColorMatrix(
                 floatArrayOf(
@@ -113,10 +187,14 @@ fun Modifier.metaballParentLayer(enabled: Boolean): Modifier {
 
 /**
  * Optical Liquid Glass chrome modifier:
- * - When a sibling [LayerBackdrop] is provided (inside ObsidianCrimsonBackground), applies real
- *   Kyant backdrop blur + optical lens distortion over live background graphics.
- * - On Android 13+ (API 33), chains a superellipse SDF AGSL RuntimeShader for curved edge refraction,
- *   dispersion, and specular Fresnel highlights, with zero-crash fallbacks on older devices/Robolectric.
+ * - PillStyle.LIQUID_GLASS:
+ *   1) In overlay windows: when a fresh live MediaProjection backdrop bitmap is available, samples
+ *      ONLY the real captured background behind the pill via LIQUID_EDGE_AGSL (iBendScale = -112f).
+ *      Zero self-refraction over the pill's own gradient/border/content. When live capture is
+ *      declined/locked/stale/FLAG_SECURE, falls back cleanly to blur-only.
+ *   2) Inside Activity previews (Settings): uses Kyant LayerBackdrop over the populated preview
+ *      background layer (strictly behind the pill).
+ * - PillStyle.APPLE_GLASS: strictly blur-only, no bend shader, untouched.
  */
 fun Modifier.islandGlassChrome(
     shape: Shape,
@@ -128,25 +206,33 @@ fun Modifier.islandGlassChrome(
     isHighlighted: Boolean = false,
     backdrop: LayerBackdrop? = null,
     crossWindowBlurActive: Boolean = false,
-    allowDarkBorder: Boolean = true
-): Modifier {
+    allowDarkBorder: Boolean = true,
+    liveBackdrop: LiveBackdropSnapshot? = null
+): Modifier = composed {
     val effectiveStyle = if (solidFallback) PillStyle.BLACK else pillStyle
     if (effectiveStyle == PillStyle.BLACK) {
         val base = this
             .clip(shape)
             .background(IslandColors.PillBlack)
-        if (!allowDarkBorder && !isHighlighted) return base
+        if (!allowDarkBorder && !isHighlighted) return@composed base
         val borderBrush = IslandColors.liquidBorderBrush(
             useGlass = false,
             isHighlighted = isHighlighted,
             accentColor = accentColor,
             isLiquidStyle = false
         )
-        return base.border(if (isHighlighted) 1.5.dp else 1.dp, borderBrush, shape)
+        return@composed base.border(if (isHighlighted) 1.5.dp else 1.dp, borderBrush, shape)
     }
 
     val density = glassDensity.coerceIn(0f, 1f)
     val isLiquid = effectiveStyle == PillStyle.LIQUID_GLASS
+    val activeLiveSnapshot = liveBackdrop ?: LocalLiveBackdropSnapshot.current
+    val nowElapsed = android.os.SystemClock.elapsedRealtime()
+    val hasLiveBitmap = isLiquid &&
+        !reduceGlass &&
+        activeLiveSnapshot != null &&
+        activeLiveSnapshot.isUsableAt(nowElapsed)
+
     val glassBrush = IslandColors.blendGlassBase(
         materialYouColor = accentColor,
         density = density,
@@ -165,7 +251,7 @@ fun Modifier.islandGlassChrome(
             backdrop = backdrop,
             shape = { shape },
             effects = {
-                backdropBlur(radius = if (isLiquid) 12.dp.toPx() else 22.dp.toPx())
+                backdropBlur(radius = if (isLiquid) 6.dp.toPx() else 22.dp.toPx())
                 if (isLiquid) {
                     lens(
                         refractionHeight = 18.dp.toPx(),
@@ -179,91 +265,97 @@ fun Modifier.islandGlassChrome(
         Modifier
     }
 
-    val agslRefractMod = if (isLiquid && !reduceGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        val shader = runCatching { RuntimeShader(LIQUID_EDGE_AGSL) }.getOrNull()
-        if (shader != null) {
-            Modifier.graphicsLayer {
-                if (size.width >= 8f && size.height >= 8f) {
-                    runCatching {
-                        shader.setFloatUniform("iResolution", size.width, size.height)
-                        shader.setFloatUniform("iLightPos", size.width * 0.25f, size.height * 0.12f)
-                        shader.setFloatUniform("iRefractStrength", 10.5f)
-                        shader.setFloatUniform("iBendScale", -112f)
-                        renderEffect = AndroidRenderEffect
-                            .createRuntimeShaderEffect(shader, "content")
-                            .asComposeRenderEffect()
-                    }
+    var originInScreenPx by remember { mutableStateOf(Offset.Zero) }
+    val painter = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) ReusableLiquidRefractionPainter() else null
+    }
+
+    val positionTrackMod = if (hasLiveBitmap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Modifier
+            .onGloballyPositioned { coords ->
+                originInScreenPx = coords.positionInRoot()
+            }
+            .drawBehind {
+                val snap = activeLiveSnapshot ?: return@drawBehind
+                val brush = painter?.createBrush(
+                    snapshot = snap,
+                    originInScreenPx = originInScreenPx,
+                    widthPx = size.width,
+                    heightPx = size.height
+                )
+                if (brush != null) {
+                    drawRect(brush = brush)
                 }
             }
-        } else {
-            Modifier
-        }
     } else {
         Modifier
     }
 
-    return this
+    this
         .clip(shape)
         .then(kyantBackdropMod)
+        .then(positionTrackMod)
         .background(glassBrush)
-        .then(agslRefractMod)
         .drawWithContent {
             drawContent()
-            if (isLiquid && !reduceGlass) {
-                // Curved internal dome caustic + opposite chromatic shimmer
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = if (crossWindowBlurActive) 0.18f else 0.14f),
-                            accentColor.copy(alpha = 0.15f),
-                            Color.Transparent
-                        ),
-                        center = Offset(size.width * 0.22f, size.height * 0.14f),
-                        radius = (maxOf(size.width, size.height) * 0.88f).coerceAtLeast(1f)
-                    )
-                )
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color(0x2890E0FF),
-                            accentColor.copy(alpha = 0.12f),
-                            Color.Transparent
-                        ),
-                        center = Offset(size.width * 0.82f, size.height * 0.86f),
-                        radius = (maxOf(size.width, size.height) * 0.72f).coerceAtLeast(1f)
-                    )
-                )
-            }
-            val topAlpha = if (isLiquid) 0.74f else 0.34f
-            val botAlpha = if (isLiquid) 0.38f else 0.14f
+            // Subtle crisp specular rim light ONLY (no opaque tinting or un-premultiplied glow)
+            val topAlpha = if (isLiquid) 0.56f else 0.34f
+            val botAlpha = if (isLiquid) 0.28f else 0.14f
             drawLine(
                 brush = Brush.horizontalGradient(
                     colors = listOf(Color.Transparent, Color.White.copy(alpha = topAlpha), Color.Transparent)
                 ),
-                start = Offset(size.width * 0.06f, 1.dp.toPx()),
-                end = Offset(size.width * 0.94f, 1.dp.toPx()),
-                strokeWidth = (if (isLiquid) 1.5 else 1.1).dp.toPx(),
+                start = Offset(size.width * 0.08f, 1.dp.toPx()),
+                end = Offset(size.width * 0.92f, 1.dp.toPx()),
+                strokeWidth = (if (isLiquid) 1.25 else 1.0).dp.toPx(),
                 cap = StrokeCap.Round
             )
             drawLine(
                 brush = Brush.horizontalGradient(
                     colors = listOf(Color.Transparent, Color.White.copy(alpha = botAlpha), Color.Transparent)
                 ),
-                start = Offset(size.width * 0.12f, size.height - 1.dp.toPx()),
-                end = Offset(size.width * 0.88f, size.height - 1.dp.toPx()),
-                strokeWidth = 1.dp.toPx(),
+                start = Offset(size.width * 0.14f, size.height - 1.dp.toPx()),
+                end = Offset(size.width * 0.86f, size.height - 1.dp.toPx()),
+                strokeWidth = 0.9.dp.toPx(),
                 cap = StrokeCap.Round
             )
         }
         .border(
             width = when {
-                isHighlighted -> 1.6.dp
-                isLiquid -> 1.3.dp
+                isHighlighted -> 1.5.dp
+                isLiquid -> 1.1.dp
                 else -> 0.9.dp
             },
             brush = borderBrush,
             shape = shape
         )
+}
+
+fun DrawScope.drawLiveMorphBackdrop(
+    painter: ReusableLiquidRefractionPainter?,
+    snapshot: LiveBackdropSnapshot?,
+    originInScreenPx: Offset,
+    left: Float,
+    widthPx: Float,
+    heightPx: Float,
+    cornerRadius: CornerRadius
+) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || painter == null || snapshot == null) return
+    if (!snapshot.isUsableAt(android.os.SystemClock.elapsedRealtime())) return
+    val brush = painter.createBrush(
+        snapshot = snapshot,
+        originInScreenPx = originInScreenPx,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        localOffsetX = left,
+        localOffsetY = 0f
+    ) ?: return
+    drawRoundRect(
+        brush = brush,
+        topLeft = Offset(left, 0f),
+        size = Size(widthPx, heightPx),
+        cornerRadius = cornerRadius
+    )
 }
 
 @Composable

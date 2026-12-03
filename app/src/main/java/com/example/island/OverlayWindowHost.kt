@@ -21,7 +21,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import androidx.compose.animation.core.Animatable
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
@@ -30,7 +29,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -46,7 +44,6 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.example.DynamicIslandApp
 import com.example.MainActivity
 import com.example.R
-import com.example.ocr.MediaProjectionPromptActivity
 import com.example.ocr.OcrPrivacyGate
 import com.example.system.HapticsStrength
 import com.example.system.IslandGesture
@@ -57,9 +54,8 @@ import com.example.system.PillSwipeAction
 import com.example.system.WhenIdleMode
 import com.example.ui.theme.DynamicIslandTheme
 import com.example.ui.theme.LocalAppBackdrop
+import com.example.ui.theme.LocalLiveBackdropSnapshot
 import com.example.ui.theme.MotionTokens
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -111,6 +107,10 @@ class OverlayWindowHost(
     private var latestSettings: IslandSettings = IslandSettings()
     private var latestState: IslandState = IslandState()
     private var latestKeepAwake: Boolean = false
+    private var attachedApp: DynamicIslandApp? = null
+    private val liveCaptureHideHandler: (Boolean) -> Unit = { hidden ->
+        setOverlayVisualHiddenForCapture(hidden)
+    }
 
     private fun resolveOverlayUiContext(windowType: Int): Context {
         if (preferAccessibilityOverlay && windowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) {
@@ -257,16 +257,13 @@ class OverlayWindowHost(
             setContent {
                 val liveZone by liveExclusionZone.collectAsState()
                 val blurSupported by crossWindowBlurSupported.collectAsState()
+                val liveBackdrop by app.liveBackdropManager.snapshot.collectAsState()
                 DynamicIslandTheme(darkTheme = true, dynamicColor = false) {
-                    val overlayBackdrop = rememberLayerBackdrop()
                     Box(modifier = Modifier.fillMaxSize()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .layerBackdrop(overlayBackdrop)
-                                .background(ComposeColor.Transparent)
-                        )
-                        CompositionLocalProvider(LocalAppBackdrop provides overlayBackdrop) {
+                        CompositionLocalProvider(
+                            LocalAppBackdrop provides null,
+                            LocalLiveBackdropSnapshot provides liveBackdrop
+                        ) {
                             IslandOverlayRoot(
                                 app = app,
                                 exclusionZone = liveZone ?: DeadZoneGeometry.measureLive(uiCtx, latestSettings),
@@ -559,6 +556,8 @@ class OverlayWindowHost(
         }.isSuccess
 
         if (added) {
+            attachedApp = app
+            app.liveBackdropManager.registerOverlayHideHandler(liveCaptureHideHandler)
             registerBlurListener(wm)
             _isAttached.value = true
             updateLayout(latestState, latestSettings, latestKeepAwake, liveExclusionZone.value, forceTouch = true)
@@ -588,6 +587,10 @@ class OverlayWindowHost(
         lastTouchSignature = "GONE"
     }
 
+    fun setOverlayVisualHiddenForCapture(hidden: Boolean) {
+        drawingComposeView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+    }
+
     fun setOverlayHiddenForCapture(hidden: Boolean) {
         drawingComposeView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
         if (hidden) {
@@ -598,6 +601,8 @@ class OverlayWindowHost(
     }
 
     fun detach() {
+        attachedApp?.liveBackdropManager?.unregisterOverlayHideHandler(liveCaptureHideHandler)
+        attachedApp = null
         holdBloomJob?.cancel()
         snapBackJob?.cancel()
         holdProgressState.floatValue = 0f

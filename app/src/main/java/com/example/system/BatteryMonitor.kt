@@ -65,6 +65,15 @@ class BatteryMonitor(
             val watts = amps * volts
             return watts.takeIf { it > 0f && it <= 150f }
         }
+
+        fun resolvePluggedLabel(isCharging: Boolean, watts: Float?): String {
+            if (!isCharging) return "Battery"
+            return when {
+                watts != null && watts >= 15f -> "Fast charging"
+                watts != null && watts > 0.05f && watts < 7.5f -> "Slow charging"
+                else -> "Charging"
+            }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -224,7 +233,7 @@ class BatteryMonitor(
         samplingJob = null
     }
 
-    private fun sampleLivePowerAndUpdate(pct: Int, isFull: Boolean, pluggedLabel: String) {
+    private fun sampleLivePowerAndUpdate(pct: Int, isFull: Boolean, @Suppress("UNUSED_PARAMETER") unusedPluggedLabel: String) {
         val now = System.currentTimeMillis()
         val currentUa = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: Int.MIN_VALUE
         val instantWatts = computeWatts(currentUa, lastVoltageMv)
@@ -241,10 +250,13 @@ class BatteryMonitor(
 
         val wattsOut = smoothedWatts
         val trickle = wattsOut != null && wattsOut < 0.5f
-        val (etaMin, estimating) = computeEtaMinutes(pct, isFull, wattsOut, now)
+        val displayWatts = if (trickle) null else wattsOut
+        val dynamicLabel = resolvePluggedLabel(isCharging = true, watts = wattsOut)
+        val (etaMin, estimating) = computeEtaMinutes(pct, isFull, displayWatts, now)
 
         _state.value = _state.value.copy(
-            wattageWatts = if (trickle) null else wattsOut,
+            pluggedLabel = dynamicLabel,
+            wattageWatts = displayWatts,
             isTrickleCharging = trickle,
             estimatedMinutesToFull = etaMin,
             isEstimatingChargeTime = estimating
@@ -253,9 +265,9 @@ class BatteryMonitor(
             emitChargingCapsule(
                 pct = pct,
                 isFull = isFull,
-                wattage = if (trickle) null else wattsOut,
+                wattage = displayWatts,
                 isTrickle = trickle,
-                pluggedLabel = pluggedLabel,
+                pluggedLabel = dynamicLabel,
                 etaMin = etaMin,
                 isEstimating = estimating,
                 isFreshConnect = false
@@ -305,13 +317,6 @@ class BatteryMonitor(
         val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
         val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
         val isFull = status == BatteryManager.BATTERY_STATUS_FULL || (isCharging && pct >= 100)
-        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
-        val pluggedLabel = when (plugged) {
-            BatteryManager.BATTERY_PLUGGED_AC -> "Fast AC"
-            BatteryManager.BATTERY_PLUGGED_USB -> "USB"
-            BatteryManager.BATTERY_PLUGGED_WIRELESS -> "Wireless"
-            else -> "Battery"
-        }
 
         val voltageMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1)
         if (voltageMv > 0) lastVoltageMv = voltageMv
@@ -336,6 +341,7 @@ class BatteryMonitor(
         val wattsOut = if (isCharging) smoothedWatts else null
         val isTrickle = isCharging && wattsOut != null && wattsOut < 0.5f
         val displayWatts = if (isTrickle) null else wattsOut
+        val pluggedLabel = resolvePluggedLabel(isCharging = isCharging, watts = wattsOut)
         val (etaMin, estimating) = if (isCharging) computeEtaMinutes(pct, isFull, displayWatts, now) else (null to false)
 
         val lowWarningActive = !isCharging && pct <= 15

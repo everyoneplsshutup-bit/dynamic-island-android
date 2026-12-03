@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 data class CalendarEventSnapshot(
     val eventId: Long,
@@ -46,7 +47,7 @@ data class CalendarEventSnapshot(
  * F12 CalendarMonitor:
  * - Queries CalendarContract.Instances for [now, now + 60m] and active ongoing events (DTSTART <= now < DTEND)
  * - Excludes all-day events (ALL_DAY = 0), hidden calendars (VISIBLE = 1), unsynced calendars (SYNC_EVENTS = 1)
- * - Polls every 60s + ContentObserver on CalendarContract.Events.CONTENT_URI
+ * - Polls every 60s + ContentObserver on CalendarContract.Instances.CONTENT_URI
  */
 class CalendarMonitor(
     private val context: Context,
@@ -57,25 +58,15 @@ class CalendarMonitor(
         private const val POLL_INTERVAL_MS = 60_000L
 
         private val MEETING_URL_REGEX = Regex(
-            """https?://(?:meet\.google\.com/[^\s<>()]+|(?:[\w.-]+\.)?zoom\.us/j/[^\s<>()]+|teams\.(?:microsoft|live)\.com/[^\s<>()]+|(?:[\w.-]+\.)?webex\.com/[^\s<>()]+|meet\.jit\.si/[^\s<>()]+|[^\s<>()]+)""",
+            """https?://(?:meet\.google\.com/[^\s<>()]+|(?:[\w.-]+\.)?zoom\.us/[^\s<>()]+|teams\.(?:microsoft|live)\.com/[^\s<>()]+|(?:[\w.-]+\.)?webex\.com/[^\s<>()]+|meet\.jit\.si/[^\s<>()]+)""",
             RegexOption.IGNORE_CASE
         )
 
         fun extractMeetingUrl(location: String?, description: String?): String? {
-            val sources = listOfNotNull(location, description)
+            val sources = listOfNotNull(description, location)
             for (src in sources) {
-                val matches = MEETING_URL_REGEX.findAll(src).map { it.value.trimEnd('.', ',', ';', ')') }.toList()
-                val preferred = matches.firstOrNull { url ->
-                    val lower = url.lowercase()
-                    lower.contains("meet.google.com") ||
-                        lower.contains("zoom.us") ||
-                        lower.contains("teams.microsoft.com") ||
-                        lower.contains("teams.live.com") ||
-                        lower.contains("webex.com") ||
-                        lower.contains("meet.jit.si")
-                }
-                if (preferred != null) return preferred
-                if (matches.isNotEmpty()) return matches.first()
+                val match = MEETING_URL_REGEX.find(src)?.value?.trimEnd('.', ',', ';', ')')
+                if (match != null) return match
             }
             return null
         }
@@ -87,7 +78,7 @@ class CalendarMonitor(
     private val _hasPermission = MutableStateFlow(checkPermission())
     val hasPermission: StateFlow<Boolean> = _hasPermission.asStateFlow()
 
-    private val dismissedEventIds = mutableSetOf<Long>()
+    private val dismissedEventExpirations = ConcurrentHashMap<Long, Long>()
     private var enabled = true
     private var pollJob: Job? = null
     private var observerRegistered = false
@@ -134,14 +125,25 @@ class CalendarMonitor(
         }
     }
 
-    fun dismissEvent(eventId: Long) {
-        synchronized(dismissedEventIds) {
-            dismissedEventIds.add(eventId)
-        }
+    fun dismissEvent(eventId: Long, endTimeMs: Long? = null) {
+        val expiryMs = endTimeMs
+            ?: _upcomingEvent.value?.takeIf { it.eventId == eventId }?.endTimeMs
+            ?: (System.currentTimeMillis() + WINDOW_AHEAD_MS)
+        dismissedEventExpirations[eventId] = expiryMs
         if (_upcomingEvent.value?.eventId == eventId) {
             _upcomingEvent.value = null
             scope.launch { refreshNow() }
         }
+    }
+
+    fun isEventDismissed(eventId: Long, nowMs: Long = System.currentTimeMillis()): Boolean {
+        pruneExpiredDismissals(nowMs)
+        val expiry = dismissedEventExpirations[eventId] ?: return false
+        return expiry > nowMs
+    }
+
+    private fun pruneExpiredDismissals(nowMs: Long) {
+        dismissedEventExpirations.entries.removeIf { it.value <= nowMs }
     }
 
     fun openEventOrJoin(event: CalendarEventSnapshot): Boolean {
@@ -169,7 +171,7 @@ class CalendarMonitor(
         if (observerRegistered || !checkPermission()) return
         runCatching {
             context.contentResolver.registerContentObserver(
-                CalendarContract.Events.CONTENT_URI,
+                CalendarContract.Instances.CONTENT_URI,
                 true,
                 contentObserver
             )
@@ -216,10 +218,10 @@ class CalendarMonitor(
                 val idxLoc = cursor.getColumnIndex(CalendarContract.Instances.EVENT_LOCATION)
                 val idxDesc = cursor.getColumnIndex(CalendarContract.Instances.DESCRIPTION)
 
+                pruneExpiredDismissals(now)
                 while (cursor.moveToNext()) {
                     val eventId = if (idxId >= 0) cursor.getLong(idxId) else continue
-                    val alreadyDismissed = synchronized(dismissedEventIds) { eventId in dismissedEventIds }
-                    if (alreadyDismissed) continue
+                    if (isEventDismissed(eventId, now)) continue
 
                     val begin = if (idxBegin >= 0) cursor.getLong(idxBegin) else continue
                     val end = if (idxEnd >= 0) cursor.getLong(idxEnd) else continue

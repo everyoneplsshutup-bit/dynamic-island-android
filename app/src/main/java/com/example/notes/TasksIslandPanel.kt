@@ -1,6 +1,7 @@
 package com.example.notes
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -19,7 +20,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -35,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -44,7 +45,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -57,11 +60,12 @@ import com.example.DynamicIslandApp
 import com.example.notifications.LocalTaskEntity
 import com.example.notifications.TaskConstants
 import com.example.ui.theme.IslandColors
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
 
 /**
- * F15 Local-Only Tasks Panel inside the Dynamic Island (strictly <= 4 rows visible).
+ * F15 Local-Only Tasks Panel inside the Dynamic Island (glance + check-off only, <= 4 rows visible).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -72,38 +76,19 @@ fun TasksIslandCompactSection(
     onOpenFullTasks: (() -> Unit)? = null
 ) {
     val taskDao = remember(app) { app.database.taskDao() }
-    val incompleteTasks by taskDao.observeIncomplete().collectAsState(initial = emptyList())
     val allTasks by taskDao.observeAll().collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
-    var quickDraft by remember { mutableStateOf("") }
+    val haptic = LocalHapticFeedback.current
+    val pendingDoneIds = remember { mutableStateMapOf<String, Boolean>() }
 
-    val visibleTasks = remember(incompleteTasks) {
-        incompleteTasks.take(TaskConstants.MAX_VISIBLE_ISLAND_ROWS)
+    // Keep rows that are currently animating their done-check beat visible in place before disappearing
+    val activeOrCompleting = remember(allTasks, pendingDoneIds.keys.toSet()) {
+        allTasks.filter { !it.isDone || it.id in pendingDoneIds }
     }
-    val overflowCount = (incompleteTasks.size - TaskConstants.MAX_VISIBLE_ISLAND_ROWS).coerceAtLeast(0)
-
-    fun submitQuickTask() {
-        val clean = quickDraft.trim().take(TaskConstants.MAX_TITLE_LENGTH)
-        if (clean.isEmpty()) return
-        if (allTasks.size >= TaskConstants.MAX_STORED_TASKS) {
-            app.islandController.showTransientBanner("Task limit reached (${TaskConstants.MAX_STORED_TASKS} max)")
-            return
-        }
-        app.soundManager.playTap()
-        val nextOrder = (allTasks.maxOfOrNull { it.sortOrder } ?: 0) + 1
-        scope.launch {
-            taskDao.upsert(
-                LocalTaskEntity(
-                    id = UUID.randomUUID().toString(),
-                    title = clean,
-                    isDone = false,
-                    createdAt = System.currentTimeMillis(),
-                    sortOrder = nextOrder
-                )
-            )
-            quickDraft = ""
-        }
+    val visibleTasks = remember(activeOrCompleting) {
+        activeOrCompleting.take(TaskConstants.MAX_VISIBLE_ISLAND_ROWS)
     }
+    val overflowCount = (activeOrCompleting.size - TaskConstants.MAX_VISIBLE_ISLAND_ROWS).coerceAtLeast(0)
 
     Column(
         modifier = Modifier
@@ -111,59 +96,6 @@ fun TasksIslandCompactSection(
             .testTag("island_tasks_section"),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(28.dp)
-                .clip(CircleShape)
-                .background(if (!useGlass) Color(0xFF1F222A) else Color(0x1CFFFFFF))
-                .border(0.75.dp, Color.White.copy(alpha = 0.18f), CircleShape)
-                .padding(horizontal = 10.dp)
-        ) {
-            Box(
-                contentAlignment = Alignment.CenterStart,
-                modifier = Modifier.weight(1f)
-            ) {
-                if (quickDraft.isEmpty()) {
-                    Text(
-                        text = if (allTasks.size >= TaskConstants.MAX_STORED_TASKS) {
-                            "Max 50 tasks reached"
-                        } else {
-                            "Add local task…"
-                        },
-                        color = IslandColors.TextTertiary,
-                        fontSize = 11.sp,
-                        maxLines = 1
-                    )
-                }
-                BasicTextField(
-                    value = quickDraft,
-                    onValueChange = { quickDraft = it.take(TaskConstants.MAX_TITLE_LENGTH) },
-                    singleLine = true,
-                    textStyle = TextStyle(color = IslandColors.TextPrimary, fontSize = 11.5.sp),
-                    cursorBrush = SolidColor(accentColor),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submitQuickTask() }),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("island_task_quick_input")
-                )
-            }
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(20.dp)
-                    .clip(CircleShape)
-                    .background(accentColor.copy(alpha = if (quickDraft.isNotBlank()) 0.34f else 0.14f))
-                    .clickable { submitQuickTask() }
-                    .testTag("island_task_quick_add")
-            ) {
-                Icon(Icons.Filled.Add, contentDescription = "Add task", tint = Color.White, modifier = Modifier.size(13.dp))
-            }
-        }
-
         if (allTasks.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -172,7 +104,7 @@ fun TasksIslandCompactSection(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "No tasks yet — add above or in Notes → Tasks",
+                    text = "No tasks yet — add in Notes → Tasks",
                     color = IslandColors.TextSecondary,
                     fontSize = 11.5.sp
                 )
@@ -196,25 +128,59 @@ fun TasksIslandCompactSection(
             }
         } else {
             visibleTasks.forEachIndexed { idx, task ->
+                val isMarkedDone = task.isDone || (task.id in pendingDoneIds)
+                val rowAlpha by animateFloatAsState(
+                    targetValue = if (task.id in pendingDoneIds) 0.36f else 1f,
+                    animationSpec = tween(durationMillis = 380),
+                    label = "task_done_fade_${task.id}"
+                )
+                val ringColor by animateColorAsState(
+                    targetValue = if (isMarkedDone) IslandColors.AccentGreen else accentColor.copy(alpha = 0.85f),
+                    animationSpec = tween(durationMillis = 160),
+                    label = "task_ring_${task.id}"
+                )
                 val shape = RoundedCornerShape(11.dp)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .graphicsLayer { alpha = rowAlpha }
                         .clip(shape)
                         .background(
                             if (!useGlass) Brush.verticalGradient(listOf(Color(0xFF1F222A), Color(0xFF161820)))
-                            else Brush.linearGradient(listOf(Color(0x1EFFFFFF), accentColor.copy(alpha = 0.08f)))
+                            else Brush.linearGradient(
+                                listOf(
+                                    Color(0x1EFFFFFF),
+                                    if (isMarkedDone) IslandColors.AccentGreen.copy(alpha = 0.14f) else accentColor.copy(alpha = 0.08f)
+                                )
+                            )
                         )
-                        .border(0.75.dp, Color.White.copy(alpha = 0.18f), shape)
+                        .border(
+                            0.75.dp,
+                            if (isMarkedDone) IslandColors.AccentGreen.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.18f),
+                            shape
+                        )
                         .combinedClickable(
                             onClick = {
-                                app.soundManager.playToggle(isOn = !task.isDone)
-                                scope.launch { taskDao.setDone(task.id, !task.isDone) }
+                                if (task.id in pendingDoneIds) return@combinedClickable
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (!task.isDone) {
+                                    app.soundManager.playToggle(isOn = true)
+                                    pendingDoneIds[task.id] = true
+                                    scope.launch {
+                                        delay(420L)
+                                        taskDao.setDone(task.id, true)
+                                        pendingDoneIds.remove(task.id)
+                                    }
+                                } else {
+                                    app.soundManager.playToggle(isOn = false)
+                                    scope.launch { taskDao.setDone(task.id, false) }
+                                }
                             },
                             onLongClick = {
                                 app.soundManager.playCollapse()
+                                pendingDoneIds.remove(task.id)
                                 scope.launch { taskDao.deleteById(task.id) }
                             }
                         )
@@ -226,17 +192,19 @@ fun TasksIslandCompactSection(
                         modifier = Modifier
                             .size(16.dp)
                             .clip(CircleShape)
-                            .border(1.2.dp, accentColor.copy(alpha = 0.85f), CircleShape)
+                            .background(if (isMarkedDone) IslandColors.AccentGreen else Color.Transparent)
+                            .border(1.2.dp, ringColor, CircleShape)
                     ) {
-                        if (task.isDone) {
-                            Icon(Icons.Filled.Check, contentDescription = "Done", tint = accentColor, modifier = Modifier.size(11.dp))
+                        if (isMarkedDone) {
+                            Icon(Icons.Filled.Check, contentDescription = "Done", tint = Color.White, modifier = Modifier.size(11.dp))
                         }
                     }
                     Text(
                         text = task.title,
-                        color = IslandColors.TextPrimary,
+                        color = if (isMarkedDone) IslandColors.TextSecondary else IslandColors.TextPrimary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
+                        textDecoration = if (isMarkedDone) TextDecoration.LineThrough else TextDecoration.None,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)

@@ -6,6 +6,7 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.net.Uri
@@ -40,6 +41,7 @@ import com.example.system.CalendarEventSnapshot
 import com.example.system.CalendarMonitor
 import com.example.system.TiltRotateMonitor
 import com.example.ui.theme.IslandColors
+import com.example.ui.theme.LiveBackdropManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -55,7 +57,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -665,13 +666,13 @@ class Round7FollowUp4FeatureTest {
                 "INSERT INTO notifications_inbox (notificationKey, packageName, appName, title, text, category, channelId, channelName, timestamp, isRead) VALUES ('k1', 'com.test', 'Test', 'Hello', 'Body', 'msg', 'ch1', 'General', 1000, 0)"
             )
 
-            // 2. Apply MIGRATION_1_2 and seed a v2 local_tasks row
+            // 2. Apply MIGRATION_1_2 and seed a v2 local_tasks row using the fixed entity schema
             AppDatabase.MIGRATION_1_2.migrate(sqliteDb)
             sqliteDb.execSQL(
-                "INSERT INTO local_tasks (title, isCompleted, createdAt) VALUES ('Migrated Task', 1, 5555)"
+                "INSERT INTO local_tasks (id, title, isDone, createdAt, sortOrder) VALUES ('uuid-task-1', 'Migrated Task', 1, 5555, 0)"
             )
             sqliteDb.execSQL(
-                "INSERT INTO channel_rules (compoundKey, packageName, channelId, channelName, muted) VALUES ('com.test|ch1', 'com.test', 'ch1', 'General', 1)"
+                "INSERT INTO channel_rules (compoundKey, packageName, channelId, channelName, muted, mutedAt) VALUES ('com.test|ch1', 'com.test', 'ch1', 'General', 1, 1234)"
             )
 
             // 3. Apply MIGRATION_2_3 directly and check migrated rows & schema
@@ -688,12 +689,14 @@ class Round7FollowUp4FeatureTest {
             try {
                 val tasks = roomDb.taskDao().observeAll().first()
                 assertEquals(1, tasks.size)
+                assertEquals("uuid-task-1", tasks.first().id)
                 assertEquals("Migrated Task", tasks.first().title)
                 assertTrue(tasks.first().isDone)
 
                 val muted = roomDb.channelRuleDao().observeMuted().first()
                 assertEquals(1, muted.size)
                 assertEquals("com.test|ch1", muted.first().compoundKey)
+                assertEquals(1234L, muted.first().mutedAt)
 
                 val inbox = roomDb.notificationDao().observeAll().first()
                 assertEquals(1, inbox.size)
@@ -707,6 +710,376 @@ class Round7FollowUp4FeatureTest {
             }
         } finally {
             context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun `room migration 1_2 creates correct local_tasks TEXT id isDone mutedAt and app_icon_accents directly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "migration_v1_direct_${System.nanoTime()}.db"
+        context.deleteDatabase(dbName)
+        try {
+            val config = SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(1) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `notifications_inbox` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `notificationKey` TEXT NOT NULL, `packageName` TEXT NOT NULL, `appName` TEXT NOT NULL, `title` TEXT NOT NULL, `text` TEXT NOT NULL, `category` TEXT NOT NULL, `channelId` TEXT NOT NULL, `channelName` TEXT NOT NULL, `timestamp` INTEGER NOT NULL, `isRead` INTEGER NOT NULL)")
+                    }
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+            val helper = FrameworkSQLiteOpenHelperFactory().create(config)
+            val sqliteDb = helper.writableDatabase
+            try {
+                AppDatabase.MIGRATION_1_2.migrate(sqliteDb)
+
+                val taskCols = mutableMapOf<String, String>()
+                sqliteDb.query("PRAGMA table_info(`local_tasks`)").use { c ->
+                    val nameIdx = c.getColumnIndex("name")
+                    val typeIdx = c.getColumnIndex("type")
+                    while (c.moveToNext()) {
+                        taskCols[c.getString(nameIdx)] = c.getString(typeIdx)
+                    }
+                }
+                assertEquals("TEXT", taskCols["id"])
+                assertTrue(taskCols.containsKey("isDone"))
+                assertTrue(taskCols.containsKey("sortOrder"))
+                assertFalse(taskCols.containsKey("isCompleted"))
+
+                val chCols = mutableSetOf<String>()
+                sqliteDb.query("PRAGMA table_info(`channel_rules`)").use { c ->
+                    val nameIdx = c.getColumnIndex("name")
+                    while (c.moveToNext()) chCols.add(c.getString(nameIdx))
+                }
+                assertTrue(chCols.contains("mutedAt"))
+
+                var accentTableExists = false
+                sqliteDb.query("SELECT name FROM sqlite_master WHERE type='table' AND name='app_icon_accents'").use { c ->
+                    accentTableExists = c.moveToFirst()
+                }
+                assertTrue(accentTableExists)
+            } finally {
+                sqliteDb.close()
+                helper.close()
+            }
+        } finally {
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun `room legacy v2 with isCompleted upgrades cleanly to v3 via MIGRATION_2_3`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "migration_legacy_v2_${System.nanoTime()}.db"
+        context.deleteDatabase(dbName)
+        try {
+            val config = SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(2) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `notifications_inbox` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `notificationKey` TEXT NOT NULL, `packageName` TEXT NOT NULL, `appName` TEXT NOT NULL, `title` TEXT NOT NULL, `text` TEXT NOT NULL, `category` TEXT NOT NULL, `channelId` TEXT NOT NULL, `channelName` TEXT NOT NULL, `timestamp` INTEGER NOT NULL, `isRead` INTEGER NOT NULL)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `app_rules` (`packageName` TEXT NOT NULL, `appName` TEXT NOT NULL, `allowIslandPreview` INTEGER NOT NULL, `isExemptFromAutoCollapse` INTEGER NOT NULL, `allowFloatingWindow` INTEGER NOT NULL, PRIMARY KEY(`packageName`))")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `channel_rules` (`compoundKey` TEXT NOT NULL, `packageName` TEXT NOT NULL, `channelId` TEXT NOT NULL, `channelName` TEXT NOT NULL, `muted` INTEGER NOT NULL, PRIMARY KEY(`compoundKey`))")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `local_tasks` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `isCompleted` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `notes` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `content` TEXT NOT NULL, `isPinned` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `voice_memos` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `filePath` TEXT NOT NULL, `durationMs` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `clipboard_history` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `content` TEXT NOT NULL, `contentHash` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `saved_links` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `urlOrUri` TEXT NOT NULL, `title` TEXT NOT NULL, `itemType` TEXT NOT NULL, `createdAt` INTEGER NOT NULL)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `vault_items` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `filePath` TEXT NOT NULL, `mimeType` TEXT NOT NULL, `displayName` TEXT NOT NULL, `sourceType` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `expiresAt` INTEGER NOT NULL, `isTrashed` INTEGER NOT NULL, `trashedAt` INTEGER, `purgeAt` INTEGER)")
+                    }
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+            val helper = FrameworkSQLiteOpenHelperFactory().create(config)
+            val sqliteDb = helper.writableDatabase
+            sqliteDb.execSQL("INSERT INTO local_tasks (title, isCompleted, createdAt) VALUES ('Legacy Row', 1, 7777)")
+            AppDatabase.MIGRATION_2_3.migrate(sqliteDb)
+            sqliteDb.execSQL("PRAGMA user_version = 3")
+            sqliteDb.close()
+            helper.close()
+
+            val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
+                .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val tasks = roomDb.taskDao().observeAll().first()
+                assertEquals(1, tasks.size)
+                assertEquals("Legacy Row", tasks.first().title)
+                assertTrue(tasks.first().isDone)
+            } finally {
+                roomDb.close()
+            }
+        } finally {
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 1: LiveBackdropManager self-capture guard, sparse dedupe,
+    //         FLAG_SECURE/SurfaceView black fallback, stale >1200ms, lock fallback
+    // -------------------------------------------------------------------------
+    @Test
+    fun `live backdrop self capture guard dedupe black frame and stale fallbacks work`() = runBlocking {
+        var now = 5_000L
+        val mgr = LiveBackdropManager(clockMs = { now })
+
+        // Self-capture guard hides before capture and restores in finally even on exception
+        val hideEvents = mutableListOf<Boolean>()
+        mgr.registerOverlayHideHandler { hideEvents.add(it) }
+        mgr.runGuardedCapturePass {
+            assertTrue(mgr.snapshot.value.isCapturingOverlayHidden)
+            "ok"
+        }
+        assertFalse(mgr.snapshot.value.isCapturingOverlayHidden)
+        assertEquals(listOf(true, false), hideEvents)
+
+        hideEvents.clear()
+        runCatching {
+            mgr.runGuardedCapturePass<Unit> { error("capture boom") }
+        }
+        assertFalse(mgr.snapshot.value.isCapturingOverlayHidden)
+        assertEquals(listOf(true, false), hideEvents)
+
+        // Identical frame sparse hash skips redraw; changed frame publishes
+        val redBmp1 = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(AndroidColor.rgb(210, 40, 40)) }
+        assertTrue(mgr.publishCapturedFrame(redBmp1, 1080, 2400, now))
+        assertTrue(mgr.isLiveFrameUsableNow())
+
+        val redBmp2 = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(AndroidColor.rgb(210, 40, 40)) }
+        assertFalse(mgr.publishCapturedFrame(redBmp2, 1080, 2400, now + 50L))
+        assertTrue(mgr.isLiveFrameUsableNow())
+
+        val blueBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(AndroidColor.rgb(30, 120, 240)) }
+        now += 100L
+        assertTrue(mgr.publishCapturedFrame(blueBmp, 1080, 2400, now))
+        assertTrue(mgr.isLiveFrameUsableNow())
+
+        // Stale frame (> 1200ms) falls back to blur-only
+        now += 1_300L
+        assertTrue(mgr.evaluateStaleness(now))
+        assertTrue(mgr.snapshot.value.isStale)
+        assertNull(mgr.snapshot.value.bitmap)
+        assertFalse(mgr.isLiveFrameUsableNow())
+
+        // Recover with fresh frame, then test uniform-black FLAG_SECURE / SurfaceView fallback
+        val freshBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(AndroidColor.rgb(40, 200, 90)) }
+        assertTrue(mgr.publishCapturedFrame(freshBmp, 1080, 2400, now))
+        assertTrue(mgr.isLiveFrameUsableNow())
+
+        val blackBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(AndroidColor.BLACK) }
+        now += 40L
+        assertTrue(mgr.publishCapturedFrame(blackBmp, 1080, 2400, now))
+        assertTrue(mgr.snapshot.value.isUniformBlack)
+        assertNull(mgr.snapshot.value.bitmap)
+        assertFalse(mgr.isLiveFrameUsableNow())
+
+        // Lock-screen drops session to blur-only
+        val unlockedBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(AndroidColor.rgb(90, 90, 220)) }
+        now += 40L
+        assertTrue(mgr.publishCapturedFrame(unlockedBmp, 1080, 2400, now))
+        mgr.setDeviceLocked(true)
+        assertNull(mgr.snapshot.value.bitmap)
+        assertFalse(mgr.isLiveFrameUsableNow())
+    }
+
+    // -------------------------------------------------------------------------
+    // F3 expiry: expireOtp clears otpCode from queue & history and collapses pill
+    // -------------------------------------------------------------------------
+    @Test
+    fun `f3 otp expiry clears state and collapses pill`() {
+        val controller = IslandController()
+        controller.upsertActivity(
+            IslandActivity.NotificationPreview(
+                id = "otp_exp_1",
+                packageName = "com.bank.app",
+                appName = "Bank",
+                title = "Bank OTP",
+                text = "Your OTP is 482910",
+                otpCode = "482910",
+                otpExpiresAtMs = System.currentTimeMillis() + 60_000L
+            ),
+            autoShowCompact = true
+        )
+        controller.expand()
+        assertEquals(IslandMode.EXPANDED, controller.state.value.mode)
+        assertEquals("482910", (controller.state.value.primaryActivity as IslandActivity.NotificationPreview).otpCode)
+
+        controller.expireOtp("otp_exp_1")
+        assertEquals(IslandMode.IDLE, controller.state.value.mode)
+        assertTrue(controller.state.value.activityQueue.none { it.id == "otp_exp_1" })
+        val hist = controller.state.value.notificationsHistory.first { it.id == "otp_exp_1" }
+        assertNull(hist.otpCode)
+        assertEquals(0L, hist.otpExpiresAtMs)
+    }
+
+    // -------------------------------------------------------------------------
+    // F6 exact ladder (60s -> extend once 5m -> 3rd burst 15m) + per-app list
+    // -------------------------------------------------------------------------
+    @Test
+    fun `f6 exact cooldown ladder 60s extend once 5m third burst 15m and per app list`() {
+        var now = 2_000_000L
+        val engine = SpamSuppressionEngine(ownPackageName = "com.aistudio.dynamicisland.k7m2px", clockMs = { now })
+
+        // Burst #1 -> 60s cooldown
+        engine.evaluate(SpamEvaluationInput("com.chat.spam", "T", "1", Notification.CATEGORY_MESSAGE, false, true, now, "ChatSpam"), true, emptySet())
+        now += 2_000L
+        engine.evaluate(SpamEvaluationInput("com.chat.spam", "T", "2", Notification.CATEGORY_MESSAGE, false, true, now, "ChatSpam"), true, emptySet())
+        now += 2_000L
+        val b1 = engine.evaluate(SpamEvaluationInput("com.chat.spam", "T", "3", Notification.CATEGORY_MESSAGE, false, true, now, "ChatSpam"), true, emptySet())
+        assertTrue(b1.shouldSuppress)
+        assertEquals(now + 60_000L, b1.cooldownUntilMs)
+
+        // Post during cooldown -> extends ONCE to 5m
+        now += 10_000L
+        val ext1 = engine.evaluate(SpamEvaluationInput("com.chat.spam", "T", "4", Notification.CATEGORY_MESSAGE, false, true, now, "ChatSpam"), true, emptySet())
+        assertTrue(ext1.shouldSuppress)
+        val expectedExtendedUntil = now + 300_000L
+        assertEquals(expectedExtendedUntil, ext1.cooldownUntilMs)
+
+        // Another post during same cooldown does NOT extend again
+        now += 20_000L
+        val ext2 = engine.evaluate(SpamEvaluationInput("com.chat.spam", "T", "5", Notification.CATEGORY_MESSAGE, false, true, now, "ChatSpam"), true, emptySet())
+        assertTrue(ext2.shouldSuppress)
+        assertEquals(expectedExtendedUntil, ext2.cooldownUntilMs)
+
+        // After cooldown expires, next notification passes normally & counter resets
+        now = expectedExtendedUntil + 1_000L
+        val afterCooldown = engine.evaluate(SpamEvaluationInput("com.chat.spam", "T", "6", Notification.CATEGORY_MESSAGE, false, true, now, "ChatSpam"), true, emptySet())
+        assertFalse(afterCooldown.shouldSuppress)
+
+        // Trigger Burst #2 + cooldown expiry, then Burst #3 within 10m -> 15m cooldown
+        now += 1_000L
+        engine.evaluate(SpamEvaluationInput("com.chat.spam", "T", "7", Notification.CATEGORY_MESSAGE, false, true, now, "ChatSpam"), true, emptySet())
+        now += 1_000L
+        val b2 = engine.evaluate(SpamEvaluationInput("com.chat.spam", "T", "8", Notification.CATEGORY_MESSAGE, false, true, now, "ChatSpam"), true, emptySet())
+        assertTrue(b2.shouldSuppress)
+        assertEquals(now + 60_000L, b2.cooldownUntilMs)
+
+        now += 65_000L
+        engine.evaluate(SpamEvaluationInput("com.chat.spam", "T", "9", Notification.CATEGORY_MESSAGE, false, true, now, "ChatSpam"), true, emptySet())
+        now += 1_000L
+        engine.evaluate(SpamEvaluationInput("com.chat.spam", "T", "10", Notification.CATEGORY_MESSAGE, false, true, now, "ChatSpam"), true, emptySet())
+        now += 1_000L
+        val b3 = engine.evaluate(SpamEvaluationInput("com.chat.spam", "T", "11", Notification.CATEGORY_MESSAGE, false, true, now, "ChatSpam"), true, emptySet())
+        assertTrue(b3.shouldSuppress)
+        assertEquals(now + 900_000L, b3.cooldownUntilMs)
+
+        val perApp = engine.suppressedPerAppLastHour(now)
+        assertEquals(1, perApp.size)
+        assertEquals("ChatSpam", perApp.first().appName)
+        assertEquals(5, perApp.first().countLastHour)
+    }
+
+    // -------------------------------------------------------------------------
+    // F8 labels, F12 description-first + strict providers + dismissal expiry,
+    // F15 ordering + 24h cleanup, 16th Tier A/B rotation
+    // -------------------------------------------------------------------------
+    @Test
+    fun `f8 labels and f12 strict meeting url description first and dismissal expiry`() {
+        assertEquals("Fast charging", BatteryMonitor.resolvePluggedLabel(isCharging = true, watts = 18.4f))
+        assertEquals("Slow charging", BatteryMonitor.resolvePluggedLabel(isCharging = true, watts = 4.2f))
+        assertEquals("Charging", BatteryMonitor.resolvePluggedLabel(isCharging = true, watts = 10.0f))
+        assertEquals("Charging", BatteryMonitor.resolvePluggedLabel(isCharging = true, watts = null))
+        assertEquals("Battery", BatteryMonitor.resolvePluggedLabel(isCharging = false, watts = null))
+
+        // Description is checked BEFORE location
+        val descFirst = CalendarMonitor.extractMeetingUrl(
+            location = "https://meet.google.com/loc-abcd-efg",
+            description = "Use https://teams.microsoft.com/l/meetup-join/room1"
+        )
+        assertEquals("https://teams.microsoft.com/l/meetup-join/room1", descFirst)
+
+        // Generic non-meeting URLs must be rejected (catch-all removed)
+        assertNull(
+            CalendarMonitor.extractMeetingUrl(
+                location = "https://example.com/agenda",
+                description = "Read https://docs.company.internal/notes before sync"
+            )
+        )
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val cal = CalendarMonitor(ApplicationProvider.getApplicationContext(), scope)
+        try {
+            val now = 10_000_000L
+            cal.dismissEvent(eventId = 55L, endTimeMs = now + 60_000L)
+            assertTrue(cal.isEventDismissed(55L, now + 30_000L))
+            assertFalse(cal.isEventDismissed(55L, now + 60_001L))
+        } finally {
+            cal.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `f15 consistent ordering and deleteCompletedOlderThan 24h`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val dao = db.taskDao()
+            val now = 10_000_000_000L
+            dao.upsert(LocalTaskEntity(id = "t_b", title = "B", isDone = false, createdAt = now - 5_000L, sortOrder = 1))
+            dao.upsert(LocalTaskEntity(id = "t_a", title = "A", isDone = false, createdAt = now - 2_000L, sortOrder = 0))
+            dao.upsert(LocalTaskEntity(id = "t_old_done", title = "OldDone", isDone = true, createdAt = now - 90_000_000L, sortOrder = 0))
+            dao.upsert(LocalTaskEntity(id = "t_new_done", title = "NewDone", isDone = true, createdAt = now - 1_000_000L, sortOrder = 0))
+
+            val incIds = dao.observeIncomplete().first().map { it.id }
+            val allActiveIds = dao.observeAll().first().filter { !it.isDone }.map { it.id }
+            assertEquals(allActiveIds, incIds)
+            assertEquals(listOf("t_a", "t_b"), incIds)
+
+            val deleted = dao.deleteCompletedOlderThan(now - 86_400_000L)
+            assertEquals(1, deleted)
+            val remainingIds = dao.observeAll().first().map { it.id }.toSet()
+            assertFalse(remainingIds.contains("t_old_done"))
+            assertTrue(remainingIds.contains("t_new_done"))
+            assertTrue(remainingIds.contains("t_a"))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `16th tier A toggles ACCELEROMETER_ROTATION to 1 and tier B invokes activity callback`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        Settings.System.putInt(context.contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0)
+        var clock = 50_000L
+        var canWrite = false
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val monitor = TiltRotateMonitor(
+            context = context,
+            scope = scope,
+            clockMs = { clock },
+            orientationProvider = { Configuration.ORIENTATION_PORTRAIT },
+            canWriteProvider = { canWrite }
+        )
+        try {
+            // Tier B when WRITE_SETTINGS is not granted and MainActivity callback attached
+            canWrite = false
+            val tierBCalls = mutableListOf<Boolean>()
+            monitor.attachActivityFallback { tierBCalls.add(it) }
+            assertTrue(monitor.onRotateChipTapped())
+            assertEquals(listOf(true), tierBCalls)
+            assertTrue(monitor.state.value.isLockedLandscape)
+            assertTrue(monitor.onRotateChipTapped())
+            assertEquals(listOf(true, false), tierBCalls)
+            assertFalse(monitor.state.value.isLockedLandscape)
+
+            // Tier A when WRITE_SETTINGS is granted: sets ACCELEROMETER_ROTATION = 1
+            monitor.detachActivityFallback()
+            canWrite = true
+            assertTrue(monitor.onRotateChipTapped())
+            assertEquals(
+                1,
+                Settings.System.getInt(context.contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0)
+            )
+            assertTrue(monitor.state.value.isVerifyingRotation)
+            assertEquals("Rotating…", monitor.state.value.statusMessage)
+        } finally {
+            monitor.stop()
+            scope.cancel()
         }
     }
 }

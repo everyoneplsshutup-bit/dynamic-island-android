@@ -14,10 +14,15 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -104,6 +109,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -125,6 +131,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -133,6 +140,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -267,10 +275,11 @@ private fun ModuleGlassCapsule(
 }
 
 /**
- * Rebuilt Batch-3 Liquid Glass Search & App Launcher Panel (new-17-search mockup):
- * - Frosted search capsule with glowing search orb & inline math badge
- * - Frosted Pinned app pill strip
- * - Liquid Glass app rows with circular icon badges, float/pin orbs, and A-Z glow scrubber
+ * Rebuilt Liquid Glass Search & App Launcher Panel (Round 7 Follow-up #5):
+ * - Width-leads-height Spotlight capsule entrance with delayed field fade at handover
+ * - Unified frosted Pinned + Recent glass chip strip
+ * - Clean frosted app rows with icon, name, float-window orb, pin orb, and A-Z glow scrubber
+ * - One consistent compact frosted bottom bar
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -284,6 +293,7 @@ fun SearchIslandPanel(
     var results by remember { mutableStateOf(SearchResults()) }
     var allInstalledApps by remember { mutableStateOf<List<LaunchableApp>>(emptyList()) }
     var foregroundClipSnippet by remember { mutableStateOf<String?>(null) }
+    val recentPackages = remember { mutableStateListOf<String>() }
     val appsVersion by app.searchEngine.appsVersion.collectAsState()
     val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
     val listState = rememberLazyListState()
@@ -291,12 +301,23 @@ fun SearchIslandPanel(
     val context = LocalContext.current
     var activeScrubLetter by remember { mutableStateOf<Char?>(null) }
 
+    // Step 4 signature animation: pill widens into the search bar first, field fades in at handover
+    val barWidthFraction = remember { Animatable(0.38f) }
+    val fieldAlpha = remember { Animatable(0f) }
+
     LaunchedEffect(Unit) {
         app.islandController.setKeyboardFocusNeeded(true)
         foregroundClipSnippet = runCatching {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
             cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         }.getOrNull()
+        launch {
+            barWidthFraction.animateTo(1f, animationSpec = tween(durationMillis = 165))
+        }
+        launch {
+            delay(85L)
+            fieldAlpha.animateTo(1f, animationSpec = tween(durationMillis = 95))
+        }
     }
     LaunchedEffect(appsVersion) {
         allInstalledApps = app.searchEngine.getInstalledApps()
@@ -306,13 +327,53 @@ fun SearchIslandPanel(
         results = app.searchEngine.search(query)
     }
 
+    val recordRecent: (String) -> Unit = { pkg ->
+        recentPackages.remove(pkg)
+        recentPackages.add(0, pkg)
+        if (recentPackages.size > 6) {
+            recentPackages.removeAt(recentPackages.lastIndex)
+        }
+    }
+
+    val launchAppOrFloat: (LaunchableApp, Boolean) -> Unit = { target, forceFloat ->
+        recordRecent(target.packageName)
+        if (forceFloat || (settings.floatingEnabled && target.packageName in settings.floatingAppPackages)) {
+            app.soundManager.playExpand()
+            val res = app.floatingWindowManager.launchAppInFloatingWindow(target.packageName)
+            app.islandController.showTransientBanner("Floating: ${res.pathUsed.title}")
+        } else {
+            app.soundManager.playTap()
+            app.searchEngine.launchApp(target.packageName)
+        }
+        onCollapse()
+    }
+
     val pinnedPackages = settings.pinnedAppPackages
     val pinnedPackageSet = remember(pinnedPackages) { pinnedPackages.toSet() }
-    val pinnedApps = remember(allInstalledApps, results.apps, pinnedPackages, query) {
-        val pool = (allInstalledApps + results.apps).associateBy { it.packageName }
-        val ordered = pinnedPackages.mapNotNull { pool[it] }
+    val appPool = remember(allInstalledApps, results.apps) {
+        (allInstalledApps + results.apps).associateBy { it.packageName }
+    }
+    val pinnedApps = remember(appPool, pinnedPackages, query) {
+        val ordered = pinnedPackages.mapNotNull { appPool[it] }
         val q = query.trim()
         if (q.isEmpty()) ordered else ordered.filter {
+            it.label.contains(q, ignoreCase = true) || it.packageName.contains(q, ignoreCase = true)
+        }
+    }
+    val recentApps = remember(appPool, recentPackages.toList(), pinnedPackageSet, allInstalledApps, query) {
+        val q = query.trim()
+        val picked = recentPackages
+            .filter { it !in pinnedPackageSet }
+            .mapNotNull { appPool[it] }
+            .toMutableList()
+        if (picked.isEmpty() && q.isEmpty()) {
+            picked.addAll(
+                allInstalledApps
+                    .filter { it.packageName !in pinnedPackageSet }
+                    .take(4)
+            )
+        }
+        if (q.isEmpty()) picked else picked.filter {
             it.label.contains(q, ignoreCase = true) || it.packageName.contains(q, ignoreCase = true)
         }
     }
@@ -371,32 +432,36 @@ fun SearchIslandPanel(
                 if (useGlass) {
                     drawCircle(
                         brush = Brush.radialGradient(
-                            colors = listOf(accentColor.copy(alpha = 0.16f), Color.Transparent),
-                            center = Offset(size.width * 0.16f, 20f),
-                            radius = size.width * 0.48f
+                            colors = listOf(accentColor.copy(alpha = 0.14f), Color.Transparent),
+                            center = Offset(size.width * 0.20f, 18f),
+                            radius = size.width * 0.44f
                         ),
-                        center = Offset(size.width * 0.16f, 20f),
-                        radius = size.width * 0.48f
+                        center = Offset(size.width * 0.20f, 18f),
+                        radius = size.width * 0.44f
                     )
                 }
             }
-            .padding(horizontal = 12.dp, vertical = 5.dp)
+            .padding(horizontal = 12.dp, vertical = 4.dp)
     ) {
-        // Spotlight Liquid Glass Search Bar + 1-tap Clipboard Paste + Math Badge
+        // Spotlight Liquid Glass Search Capsule (width leads height, input fades in at handover)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(36.dp)
+                .height(34.dp)
+                .graphicsLayer {
+                    scaleX = barWidthFraction.value
+                    transformOrigin = TransformOrigin(0.5f, 0.5f)
+                }
                 .clip(CircleShape)
                 .background(
                     if (!useGlass) Brush.verticalGradient(listOf(Color(0xFF20232C), Color(0xFF171922)))
-                    else Brush.linearGradient(listOf(Color(0x26FFFFFF), Color(0x140E111B), accentColor.copy(alpha = 0.14f)))
+                    else Brush.linearGradient(listOf(Color(0x28FFFFFF), Color(0x160E111B), accentColor.copy(alpha = 0.15f)))
                 )
                 .border(
                     width = 0.9.dp,
                     brush = Brush.linearGradient(
-                        colors = listOf(Color.White.copy(alpha = 0.44f), accentColor.copy(alpha = 0.60f), Color.White.copy(alpha = 0.16f))
+                        colors = listOf(Color.White.copy(alpha = 0.48f), accentColor.copy(alpha = 0.62f), Color.White.copy(alpha = 0.16f))
                     ),
                     shape = CircleShape
                 )
@@ -405,467 +470,568 @@ fun SearchIslandPanel(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(22.dp)
+                    .size(21.dp)
                     .clip(CircleShape)
-                    .background(Brush.radialGradient(listOf(accentColor.copy(alpha = 0.40f), accentColor.copy(alpha = 0.16f))))
-                    .border(0.6.dp, accentColor.copy(alpha = 0.65f), CircleShape)
+                    .background(Brush.radialGradient(listOf(accentColor.copy(alpha = 0.44f), accentColor.copy(alpha = 0.18f))))
+                    .border(0.6.dp, accentColor.copy(alpha = 0.68f), CircleShape)
             ) {
-                Icon(Icons.Filled.Search, contentDescription = "Search", tint = Color.White, modifier = Modifier.size(13.dp))
+                Icon(Icons.Filled.Search, contentDescription = "Search", tint = Color.White, modifier = Modifier.size(12.dp))
             }
             Spacer(Modifier.width(7.dp))
-            Box(contentAlignment = Alignment.CenterStart, modifier = Modifier.weight(1f)) {
-                if (query.isEmpty()) {
-                    Text(
-                        text = "Spotlight apps, math, notes…",
-                        color = IslandColors.TextTertiary,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                BasicTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    singleLine = true,
-                    textStyle = TextStyle(color = IslandColors.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
-                    cursorBrush = SolidColor(accentColor),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = {
-                        app.soundManager.playSearchOpen()
-                        app.searchEngine.launchWebSearch(query, preferFloating = false)
-                        onCollapse()
-                    }),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onFocusChanged { if (it.isFocused) app.islandController.setKeyboardFocusNeeded(true) }
-                        .testTag("island_search_input")
-                )
-            }
-            if (results.inlineMathResult != null) {
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(accentColor.copy(alpha = 0.30f))
-                        .border(0.75.dp, accentColor.copy(alpha = 0.72f), CircleShape)
-                        .clickable {
-                            app.soundManager.playTap()
-                            app.clipboardMonitor.copyToClipboard(results.inlineMathResult!!)
-                            app.islandController.showTransientBanner("Copied ${results.inlineMathResult}")
-                        }
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                ) {
-                    Text("= ${results.inlineMathResult}", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                }
-                Spacer(Modifier.width(4.dp))
-            } else if (query.isEmpty() && !foregroundClipSnippet.isNullOrBlank()) {
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.14f))
-                        .border(0.7.dp, accentColor.copy(alpha = 0.45f), CircleShape)
-                        .clickable {
-                            app.soundManager.playTap()
-                            query = foregroundClipSnippet.orEmpty().take(48)
-                        }
-                        .padding(horizontal = 7.dp, vertical = 2.dp)
-                        .testTag("search_paste_chip")
-                ) {
-                    Text("Paste", color = accentColor, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                }
-                Spacer(Modifier.width(4.dp))
-            }
-            if (query.isNotEmpty()) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(24.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.12f))
-                        .clickable { query = "" }
-                ) {
-                    Icon(Icons.Filled.Close, contentDescription = "Clear search", tint = IslandColors.TextSecondary, modifier = Modifier.size(13.dp))
-                }
-            }
-        }
-
-        if (pinnedApps.isNotEmpty()) {
-            Spacer(Modifier.height(5.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(28.dp)
-                    .horizontalScroll(rememberScrollState())
-                    .testTag("search_pinned_section")
+                    .weight(1f)
+                    .graphicsLayer { alpha = fieldAlpha.value }
             ) {
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(accentColor.copy(alpha = 0.18f))
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                ) {
-                    Text("PINNED", color = accentColor, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
-                }
-                pinnedApps.forEach { pinned ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .height(26.dp)
-                            .clip(CircleShape)
-                            .background(Brush.horizontalGradient(listOf(Color(0x24FFFFFF), accentColor.copy(alpha = 0.14f))))
-                            .border(0.8.dp, accentColor.copy(alpha = 0.56f), CircleShape)
-                            .combinedClickable(
-                                onClick = {
-                                    app.soundManager.playTap()
-                                    if (settings.floatingEnabled && pinned.packageName in settings.floatingAppPackages) {
-                                        app.floatingWindowManager.launchAppInFloatingWindow(pinned.packageName)
-                                    } else {
-                                        app.searchEngine.launchApp(pinned.packageName)
-                                    }
-                                    onCollapse()
-                                },
-                                onLongClick = {
-                                    app.soundManager.playExpand()
-                                    val res = app.floatingWindowManager.launchAppInFloatingWindow(pinned.packageName)
-                                    app.islandController.showTransientBanner("Floating: ${res.pathUsed.title}")
-                                    onCollapse()
-                                }
-                            )
-                            .padding(horizontal = 7.dp)
-                            .testTag("search_pinned_chip_${pinned.packageName}")
-                    ) {
-                        val bmp = pinned.iconBitmap
-                        if (bmp != null) {
-                            Image(
-                                bitmap = bmp,
-                                contentDescription = pinned.label,
-                                modifier = Modifier.size(15.dp).clip(CircleShape)
-                            )
-                        } else {
-                            Box(Modifier.size(15.dp).clip(CircleShape).background(accentColor.copy(alpha = 0.32f)))
-                        }
-                        Spacer(Modifier.width(4.dp))
+                Box(contentAlignment = Alignment.CenterStart, modifier = Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
                         Text(
-                            text = pinned.label,
-                            color = IslandColors.TextPrimary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            text = "Spotlight apps, math, notes…",
+                            color = IslandColors.TextTertiary,
+                            fontSize = 12.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(Modifier.width(4.dp))
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = "Unpin ${pinned.label}",
-                            tint = IslandColors.TextSecondary,
-                            modifier = Modifier
-                                .size(12.dp)
-                                .clickable { togglePin(pinned.packageName) }
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = IslandColors.TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                        cursorBrush = SolidColor(accentColor),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = {
+                            app.soundManager.playSearchOpen()
+                            app.searchEngine.launchWebSearch(query, preferFloating = false)
+                            onCollapse()
+                        }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { if (it.isFocused) app.islandController.setKeyboardFocusNeeded(true) }
+                            .testTag("island_search_input")
+                    )
+                }
+                if (results.inlineMathResult != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(accentColor.copy(alpha = 0.30f))
+                            .border(0.75.dp, accentColor.copy(alpha = 0.72f), CircleShape)
+                            .clickable {
+                                app.soundManager.playTap()
+                                app.clipboardMonitor.copyToClipboard(results.inlineMathResult!!)
+                                app.islandController.showTransientBanner("Copied ${results.inlineMathResult}")
+                            }
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("= ${results.inlineMathResult}", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.width(4.dp))
+                } else if (query.isEmpty() && !foregroundClipSnippet.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .border(0.7.dp, accentColor.copy(alpha = 0.45f), CircleShape)
+                            .clickable {
+                                app.soundManager.playTap()
+                                query = foregroundClipSnippet.orEmpty().take(48)
+                            }
+                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                            .testTag("search_paste_chip")
+                    ) {
+                        Text("Paste", color = accentColor, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(Modifier.width(4.dp))
+                }
+                if (query.isNotEmpty()) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .clickable { query = "" }
+                    ) {
+                        Icon(Icons.Filled.Close, contentDescription = "Clear search", tint = IslandColors.TextSecondary, modifier = Modifier.size(12.dp))
+                    }
+                }
+            }
+        }
+
+        if (pinnedApps.isNotEmpty() || recentApps.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(26.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .testTag("search_pinned_section")
+            ) {
+                if (pinnedApps.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(accentColor.copy(alpha = 0.20f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text("PINNED", color = accentColor, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    }
+                    pinnedApps.forEach { pinned ->
+                        SearchQuickGlassChip(
+                            launchApp = pinned,
+                            accentColor = accentColor,
+                            isPinned = true,
+                            onTap = { launchAppOrFloat(pinned, false) },
+                            onLongPress = { launchAppOrFloat(pinned, true) },
+                            onUnpin = { togglePin(pinned.packageName) },
+                            modifier = Modifier.testTag("search_pinned_chip_${pinned.packageName}")
+                        )
+                    }
+                }
+                if (recentApps.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.12f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = if (recentPackages.isNotEmpty()) "RECENT" else "QUICK",
+                            color = IslandColors.TextSecondary,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    recentApps.forEach { recent ->
+                        SearchQuickGlassChip(
+                            launchApp = recent,
+                            accentColor = accentColor,
+                            isPinned = false,
+                            onTap = { launchAppOrFloat(recent, false) },
+                            onLongPress = { launchAppOrFloat(recent, true) },
+                            onUnpin = null,
+                            modifier = Modifier.testTag("search_recent_chip_${recent.packageName}")
                         )
                     }
                 }
             }
         }
 
-        Spacer(Modifier.height(5.dp))
+        Spacer(Modifier.height(4.dp))
 
         Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
-            LazyColumn(
-                state = listState,
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(end = if (!isTyping && availableLetters.size > 1) 26.dp else 0.dp)
-                    .testTag("search_app_opener_list")
-            ) {
-                if (isTyping) {
-                    item(key = "google_search_row") {
-                        ModuleGlassSurface(
-                            accentColor = accentColor,
-                            highlighted = true,
-                            useGlass = useGlass,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    app.soundManager.playSearchOpen()
-                                    app.searchEngine.launchWebSearch(query, preferFloating = false)
-                                    onCollapse()
-                                }
-                                .testTag("search_google_row")
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier.size(22.dp).clip(CircleShape).background(accentColor.copy(alpha = 0.28f))
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Google Search", tint = Color.White, modifier = Modifier.size(13.dp))
-                                }
-                                Spacer(Modifier.width(8.dp))
-                                Text("Google \"$query\"", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-                }
-
-                if (isTyping && results.apps.isEmpty() && results.notes.isEmpty() && results.contacts.isEmpty() && results.inlineMathResult == null) {
-                    item(key = "empty_search") {
-                        Text(
-                            text = "No matches for \"$query\"",
-                            color = IslandColors.TextSecondary,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                        )
-                    }
-                }
-
-                items(
-                    items = sectionRows,
-                    key = { row ->
-                        when (row) {
-                            is SearchListRow.SectionHeader -> "hdr_${row.letter}"
-                            is SearchListRow.AppItem -> "app_${row.app.packageName}"
-                        }
-                    }
-                ) { row ->
-                    when (row) {
-                        is SearchListRow.SectionHeader -> {
-                            Text(
-                                text = row.letter.toString(),
-                                color = accentColor,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 6.dp, vertical = 1.dp)
-                            )
-                        }
-                        is SearchListRow.AppItem -> {
-                            val launchApp = row.app
-                            val isPinned = launchApp.packageName in pinnedPackageSet
-                            ModuleGlassSurface(
-                                accentColor = accentColor,
-                                highlighted = isPinned,
-                                useGlass = useGlass,
-                                shape = RoundedCornerShape(13.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .combinedClickable(
-                                        onClick = {
-                                            app.soundManager.playTap()
-                                            app.searchEngine.launchApp(launchApp.packageName)
-                                            onCollapse()
-                                        },
-                                        onLongClick = {
-                                            app.soundManager.playExpand()
-                                            val res = app.floatingWindowManager.launchAppInFloatingWindow(launchApp.packageName)
-                                            app.islandController.showTransientBanner("Floating: ${res.pathUsed.title}")
+            AnimatedContent(
+                targetState = isTyping,
+                transitionSpec = {
+                    fadeIn(tween(130)) togetherWith fadeOut(tween(90))
+                },
+                label = "search_results_mode"
+            ) { typingMode ->
+                Box(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        state = listState,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(end = if (!typingMode && availableLetters.size > 1) 25.dp else 0.dp)
+                            .testTag("search_app_opener_list")
+                    ) {
+                        if (typingMode) {
+                            item(key = "google_search_row") {
+                                ModuleGlassSurface(
+                                    accentColor = accentColor,
+                                    highlighted = true,
+                                    useGlass = useGlass,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            app.soundManager.playSearchOpen()
+                                            app.searchEngine.launchWebSearch(query, preferFloating = false)
                                             onCollapse()
                                         }
-                                    )
-                                    .testTag("search_app_row_${launchApp.packageName}")
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp)
+                                        .testTag("search_google_row")
                                 ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(28.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.White.copy(alpha = 0.12f))
-                                            .border(0.75.dp, if (isPinned) accentColor.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.20f), CircleShape)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        val bmp = launchApp.iconBitmap
-                                        if (bmp != null) {
-                                            Image(bitmap = bmp, contentDescription = launchApp.label, modifier = Modifier.size(24.dp).clip(CircleShape))
-                                        } else {
-                                            Text(launchApp.label.take(1).uppercase(), color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        text = launchApp.label,
-                                        color = IslandColors.TextPrimary,
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    if (settings.floatingEnabled) {
                                         Box(
                                             contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .size(28.dp)
-                                                .clip(CircleShape)
-                                                .background(Color.White.copy(alpha = 0.12f))
-                                                .clickable {
+                                            modifier = Modifier.size(22.dp).clip(CircleShape).background(accentColor.copy(alpha = 0.28f))
+                                        ) {
+                                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Google Search", tint = Color.White, modifier = Modifier.size(13.dp))
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Google \"$query\"", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (typingMode && results.apps.isEmpty() && results.notes.isEmpty() && results.contacts.isEmpty() && results.inlineMathResult == null) {
+                            item(key = "empty_search") {
+                                Text(
+                                    text = "No matches for \"$query\"",
+                                    color = IslandColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+
+                        items(
+                            items = sectionRows,
+                            key = { row ->
+                                when (row) {
+                                    is SearchListRow.SectionHeader -> "hdr_${row.letter}"
+                                    is SearchListRow.AppItem -> "app_${row.app.packageName}"
+                                }
+                            }
+                        ) { row ->
+                            when (row) {
+                                is SearchListRow.SectionHeader -> {
+                                    Text(
+                                        text = row.letter.toString(),
+                                        color = accentColor,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                                    )
+                                }
+                                is SearchListRow.AppItem -> {
+                                    val launchApp = row.app
+                                    val isPinned = launchApp.packageName in pinnedPackageSet
+                                    ModuleGlassSurface(
+                                        accentColor = accentColor,
+                                        highlighted = isPinned,
+                                        useGlass = useGlass,
+                                        shape = RoundedCornerShape(13.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .combinedClickable(
+                                                onClick = {
+                                                    recordRecent(launchApp.packageName)
+                                                    app.soundManager.playTap()
+                                                    app.searchEngine.launchApp(launchApp.packageName)
+                                                    onCollapse()
+                                                },
+                                                onLongClick = {
+                                                    recordRecent(launchApp.packageName)
                                                     app.soundManager.playExpand()
                                                     val res = app.floatingWindowManager.launchAppInFloatingWindow(launchApp.packageName)
                                                     app.islandController.showTransientBanner("Floating: ${res.pathUsed.title}")
                                                     onCollapse()
                                                 }
-                                                .testTag("search_float_${launchApp.packageName}")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                                contentDescription = "Open ${launchApp.label} in floating window",
-                                                tint = accentColor,
-                                                modifier = Modifier.size(13.dp)
                                             )
-                                        }
-                                        Spacer(Modifier.width(4.dp))
-                                    }
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(28.dp)
-                                            .clip(CircleShape)
-                                            .background(if (isPinned) accentColor.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.12f))
-                                            .clickable { togglePin(launchApp.packageName) }
-                                            .testTag("search_pin_${launchApp.packageName}")
+                                            .testTag("search_app_row_${launchApp.packageName}")
                                     ) {
-                                        Icon(
-                                            imageVector = if (isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                                            contentDescription = if (isPinned) "Unpin ${launchApp.label}" else "Pin ${launchApp.label}",
-                                            tint = if (isPinned) accentColor else IslandColors.TextSecondary,
-                                            modifier = Modifier.size(13.dp)
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .size(26.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color.White.copy(alpha = 0.12f))
+                                                    .border(0.75.dp, if (isPinned) accentColor.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.22f), CircleShape)
+                                            ) {
+                                                val bmp = launchApp.iconBitmap
+                                                if (bmp != null) {
+                                                    Image(bitmap = bmp, contentDescription = launchApp.label, modifier = Modifier.size(22.dp).clip(CircleShape))
+                                                } else {
+                                                    Text(launchApp.label.take(1).uppercase(), color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                                }
+                                            }
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = launchApp.label,
+                                                color = IslandColors.TextPrimary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (settings.floatingEnabled) {
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .size(26.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color.White.copy(alpha = 0.12f))
+                                                        .clickable {
+                                                            recordRecent(launchApp.packageName)
+                                                            app.soundManager.playExpand()
+                                                            val res = app.floatingWindowManager.launchAppInFloatingWindow(launchApp.packageName)
+                                                            app.islandController.showTransientBanner("Floating: ${res.pathUsed.title}")
+                                                            onCollapse()
+                                                        }
+                                                        .testTag("search_float_${launchApp.packageName}")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                                        contentDescription = "Open ${launchApp.label} in floating window",
+                                                        tint = accentColor,
+                                                        modifier = Modifier.size(12.dp)
+                                                    )
+                                                }
+                                                Spacer(Modifier.width(4.dp))
+                                            }
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .size(26.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (isPinned) accentColor.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.12f))
+                                                    .clickable { togglePin(launchApp.packageName) }
+                                                    .testTag("search_pin_${launchApp.packageName}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                                    contentDescription = if (isPinned) "Unpin ${launchApp.label}" else "Pin ${launchApp.label}",
+                                                    tint = if (isPinned) accentColor else IslandColors.TextSecondary,
+                                                    modifier = Modifier.size(12.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                }
 
-                items(results.notes.take(2), key = { "note_${it.id}" }) { note ->
-                    ModuleGlassSurface(
-                        accentColor = IslandColors.AccentLime,
-                        useGlass = useGlass,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                app.soundManager.playTap()
-                                app.clipboardMonitor.copyToClipboard(note.content)
-                                app.islandController.showTransientBanner("Copied note")
+                        items(results.notes.take(2), key = { "note_${it.id}" }) { note ->
+                            ModuleGlassSurface(
+                                accentColor = IslandColors.AccentLime,
+                                useGlass = useGlass,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        app.soundManager.playTap()
+                                        app.clipboardMonitor.copyToClipboard(note.content)
+                                        app.islandController.showTransientBanner("Copied note")
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Note: ${note.title}", color = IslandColors.TextPrimary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Note: ${note.title}", color = IslandColors.TextPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+
+                        items(results.contacts.take(2), key = { "contact_${it.name}_${it.phone}" }) { contact ->
+                            ModuleGlassSurface(
+                                accentColor = accentColor,
+                                useGlass = useGlass,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(contact.name, color = IslandColors.TextPrimary, fontSize = 11.5.sp)
+                                    Text(contact.phone, color = accentColor, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                         }
                     }
-                }
 
-                items(results.contacts.take(2), key = { "contact_${it.name}_${it.phone}" }) { contact ->
-                    ModuleGlassSurface(
-                        accentColor = accentColor,
-                        useGlass = useGlass,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                    if (!typingMode && availableLetters.size > 1) {
+                        var stripHeightPx by remember { mutableFloatStateOf(1f) }
+                        val jumpToFraction: (Float) -> Unit = { yPx ->
+                            val frac = (yPx / stripHeightPx).coerceIn(0f, 0.999f)
+                            val idx = (frac * availableLetters.size).toInt().coerceIn(0, availableLetters.lastIndex)
+                            val ch = availableLetters[idx]
+                            if (activeScrubLetter != ch) {
+                                activeScrubLetter = ch
+                                val rowIdx = letterToRowIndex[ch] ?: 0
+                                scope.launch { listState.scrollToItem(rowIdx) }
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .padding(end = 1.dp)
+                                .width(20.dp)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .background(accentColor.copy(alpha = 0.16f))
+                                .border(0.75.dp, accentColor.copy(alpha = 0.44f), CircleShape)
+                                .onSizeChanged { stripHeightPx = it.height.toFloat().coerceAtLeast(1f) }
+                                .pointerInput(availableLetters) {
+                                    detectVerticalDragGestures(
+                                        onDragStart = { pos -> jumpToFraction(pos.y) },
+                                        onVerticalDrag = { change, _ ->
+                                            change.consume()
+                                            jumpToFraction(change.position.y)
+                                        },
+                                        onDragEnd = { activeScrubLetter = null },
+                                        onDragCancel = { activeScrubLetter = null }
+                                    )
+                                }
+                                .padding(vertical = 3.dp)
+                                .testTag("search_az_strip"),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.SpaceEvenly
                         ) {
-                            Text(contact.name, color = IslandColors.TextPrimary, fontSize = 12.sp)
-                            Text(contact.phone, color = accentColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            val displayedLetters = if (availableLetters.size <= 7) {
+                                availableLetters
+                            } else {
+                                val step = (availableLetters.size / 6).coerceAtLeast(2)
+                                availableLetters.filterIndexed { i, _ -> i % step == 0 || i == availableLetters.lastIndex }.take(7)
+                            }
+                            displayedLetters.forEach { letter ->
+                                Text(
+                                    text = letter.toString(),
+                                    fontSize = 10.sp,
+                                    fontWeight = if (activeScrubLetter == letter) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (activeScrubLetter == letter) Color.White else accentColor,
+                                    lineHeight = 10.sp,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
-                }
-            }
 
-            if (!isTyping && availableLetters.size > 1) {
-                var stripHeightPx by remember { mutableFloatStateOf(1f) }
-                val jumpToFraction: (Float) -> Unit = { yPx ->
-                    val frac = (yPx / stripHeightPx).coerceIn(0f, 0.999f)
-                    val idx = (frac * availableLetters.size).toInt().coerceIn(0, availableLetters.lastIndex)
-                    val ch = availableLetters[idx]
-                    if (activeScrubLetter != ch) {
-                        activeScrubLetter = ch
-                        val rowIdx = letterToRowIndex[ch] ?: 0
-                        scope.launch { listState.scrollToItem(rowIdx) }
-                    }
-                }
-
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 1.dp)
-                        .width(21.dp)
-                        .fillMaxHeight()
-                        .clip(CircleShape)
-                        .background(accentColor.copy(alpha = 0.16f))
-                        .border(0.75.dp, accentColor.copy(alpha = 0.42f), CircleShape)
-                        .onSizeChanged { stripHeightPx = it.height.toFloat().coerceAtLeast(1f) }
-                        .pointerInput(availableLetters) {
-                            detectVerticalDragGestures(
-                                onDragStart = { pos -> jumpToFraction(pos.y) },
-                                onVerticalDrag = { change, _ ->
-                                    change.consume()
-                                    jumpToFraction(change.position.y)
-                                },
-                                onDragEnd = { activeScrubLetter = null },
-                                onDragCancel = { activeScrubLetter = null }
+                    if (activeScrubLetter != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(38.dp)
+                                .drawBehind {
+                                    drawCircle(
+                                        brush = Brush.radialGradient(colors = listOf(accentColor.copy(alpha = 0.50f), Color.Transparent)),
+                                        radius = size.minDimension * 0.72f
+                                    )
+                                }
+                                .clip(CircleShape)
+                                .background(accentColor),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = activeScrubLetter.toString(),
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold
                             )
                         }
-                        .padding(vertical = 4.dp)
-                        .testTag("search_az_strip"),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.SpaceEvenly
-                ) {
-                    val displayedLetters = if (availableLetters.size <= 8) {
-                        availableLetters
-                    } else {
-                        val step = (availableLetters.size / 7).coerceAtLeast(2)
-                        availableLetters.filterIndexed { i, _ -> i % step == 0 || i == availableLetters.lastIndex }.take(8)
-                    }
-                    displayedLetters.forEach { letter ->
-                        Text(
-                            text = letter.toString(),
-                            fontSize = 10.5.sp,
-                            fontWeight = if (activeScrubLetter == letter) FontWeight.Bold else FontWeight.Medium,
-                            color = if (activeScrubLetter == letter) Color.White else accentColor,
-                            lineHeight = 11.sp,
-                            maxLines = 1
-                        )
                     }
                 }
             }
+        }
 
-            if (activeScrubLetter != null) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(40.dp)
-                        .drawBehind {
-                            drawCircle(
-                                brush = Brush.radialGradient(colors = listOf(accentColor.copy(alpha = 0.50f), Color.Transparent)),
-                                radius = size.minDimension * 0.72f
-                            )
-                        }
-                        .clip(CircleShape)
-                        .background(accentColor),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = activeScrubLetter.toString(),
-                        color = Color.White,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+        Spacer(Modifier.height(3.dp))
+        // One consistent frosted bottom status bar across all states
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(20.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.08f))
+                .border(0.6.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                .padding(horizontal = 9.dp)
+                .testTag("search_bottom_status_bar")
+        ) {
+            Text(
+                text = if (isTyping) {
+                    val matchCount = results.apps.size + results.notes.size + results.contacts.size
+                    "$matchCount matches · Enter for Web"
+                } else {
+                    "${allInstalledApps.size} apps · Long-press to float"
+                },
+                color = IslandColors.TextSecondary,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = if (pinnedApps.isNotEmpty()) "${pinnedApps.size} pinned" else "2+2 math",
+                color = accentColor,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SearchQuickGlassChip(
+    launchApp: LaunchableApp,
+    accentColor: Color,
+    isPinned: Boolean,
+    onTap: () -> Unit,
+    onLongPress: () -> Unit,
+    onUnpin: (() -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .height(24.dp)
+            .clip(CircleShape)
+            .background(
+                if (isPinned) {
+                    Brush.horizontalGradient(listOf(Color(0x26FFFFFF), accentColor.copy(alpha = 0.16f)))
+                } else {
+                    Brush.horizontalGradient(listOf(Color(0x1CFFFFFF), Color(0x100E111B)))
                 }
-            }
+            )
+            .border(
+                width = 0.8.dp,
+                color = if (isPinned) accentColor.copy(alpha = 0.56f) else Color.White.copy(alpha = 0.22f),
+                shape = CircleShape
+            )
+            .combinedClickable(onClick = onTap, onLongClick = onLongPress)
+            .padding(horizontal = 6.dp)
+    ) {
+        val bmp = launchApp.iconBitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = launchApp.label,
+                modifier = Modifier.size(14.dp).clip(CircleShape)
+            )
+        } else {
+            Box(Modifier.size(14.dp).clip(CircleShape).background(accentColor.copy(alpha = 0.30f)))
+        }
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = launchApp.label,
+            color = IslandColors.TextPrimary,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (onUnpin != null) {
+            Spacer(Modifier.width(3.dp))
+            Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = "Unpin ${launchApp.label}",
+                tint = IslandColors.TextSecondary,
+                modifier = Modifier
+                    .size(11.dp)
+                    .clickable(onClick = onUnpin)
+            )
         }
     }
 }
@@ -1468,10 +1634,12 @@ private fun ToggleTile(
 }
 
 /**
- * Rebuilt Batch-3 Liquid Glass Shelf / Vault Panel (new-18-saved-shelf & batch6-05v3-shelf-grid):
- * - Frosted filter capsules + backlit "+ Add" capsule
- * - Hero Shelf detail stage (thumbnail + status + Open/Attach, Crop, Save, Trash capsules)
- * - Interactive dashed frosted empty dropzone & rimmed horizontal shelf item cards
+ * Rebuilt Liquid Glass Shelf / Vault Panel (Round 7 Follow-up #5):
+ * - Frosted filter capsules + backlit "+ Add" orb & Auto-Capture/Clear bar
+ * - Staggered photo tiles (fade + 8dp rise, 15ms stagger) with expiry hairline bar
+ * - Single-tile spring pop + shelf-add sound when new items arrive
+ * - F2 Screen Recordings video rows with thumbnail + Play / Share / Rename / Delete
+ * - Smooth AnimatedContent swaps across Crop / Inspect / Videos / Grid within 216dp box
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1499,8 +1667,28 @@ fun VaultIslandPanel(
     var renameDraft by remember { mutableStateOf("") }
     var confirmDeleteVideoUri by remember { mutableStateOf<Uri?>(null) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var prevActiveIds by remember { mutableStateOf(active.map { it.id }.toSet()) }
+    var poppedTileId by remember { mutableStateOf<Long?>(null) }
+    val popScaleAnim = remember { Animatable(1f) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val density = LocalDensity.current
+
+    LaunchedEffect(active) {
+        val currentIds = active.map { it.id }.toSet()
+        val newlyAdded = active.firstOrNull { it.id !in prevActiveIds }
+        if (prevActiveIds.isNotEmpty() && newlyAdded != null) {
+            app.soundManager.playShelfAdd()
+            poppedTileId = newlyAdded.id
+            popScaleAnim.snapTo(1.14f)
+            popScaleAnim.animateTo(
+                1f,
+                animationSpec = spring(dampingRatio = 0.56f, stiffness = Spring.StiffnessMedium)
+            )
+            poppedTileId = null
+        }
+        prevActiveIds = currentIds
+    }
 
     LaunchedEffect(active.size) {
         while (isActive) {
@@ -1555,538 +1743,530 @@ fun VaultIslandPanel(
         }
     }
 
+    val stageMode = when {
+        croppingItem != null -> 0
+        detailItem != null -> 1
+        selectedFilter == VaultFilter.VIDEOS -> 2
+        else -> 3
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 152.dp, max = 216.dp)
-            .padding(horizontal = 12.dp, vertical = 5.dp)
+            .drawBehind {
+                if (useGlass) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(accentColor.copy(alpha = 0.13f), Color.Transparent),
+                            center = Offset(size.width * 0.84f, 22f),
+                            radius = size.width * 0.42f
+                        ),
+                        center = Offset(size.width * 0.84f, 22f),
+                        radius = size.width * 0.42f
+                    )
+                }
+            }
+            .padding(horizontal = 12.dp, vertical = 4.dp)
     ) {
-        val cropTarget = croppingItem
-        val inspectTarget = detailItem
-
-        if (cropTarget != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth().height(26.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Crop · ${cropTarget.displayName}",
-                    color = IslandColors.TextPrimary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    listOf(
-                        "Free" to { cropLeft = 0.10f; cropTop = 0.10f; cropRight = 0.90f; cropBottom = 0.90f },
-                        "1:1" to { cropLeft = 0.18f; cropTop = 0.18f; cropRight = 0.82f; cropBottom = 0.82f },
-                        "4:3" to { cropLeft = 0.12f; cropTop = 0.18f; cropRight = 0.88f; cropBottom = 0.82f }
-                    ).forEach { (lbl, apply) ->
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.14f))
-                                .clickable { app.soundManager.playTap(); apply() }
-                                .padding(horizontal = 7.dp, vertical = 2.dp)
-                        ) { Text(lbl, color = Color.White, fontSize = 11.sp) }
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(4.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth().weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                var canvasW by remember { mutableFloatStateOf(1f) }
-                var canvasH by remember { mutableFloatStateOf(1f) }
-                var activeCorner by remember(cropTarget.id) { mutableStateOf(0) }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black)
-                        .border(0.85.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(12.dp))
-                        .onSizeChanged {
-                            canvasW = it.width.toFloat().coerceAtLeast(1f)
-                            canvasH = it.height.toFloat().coerceAtLeast(1f)
-                        }
-                        .pointerInput(cropTarget.id) {
-                            detectDragGestures(
-                                onDragStart = { pos ->
-                                    val fx = (pos.x / canvasW).coerceIn(0f, 1f)
-                                    val fy = (pos.y / canvasH).coerceIn(0f, 1f)
-                                    val corners = listOf(
-                                        1 to (abs(fx - cropLeft) + abs(fy - cropTop)),
-                                        2 to (abs(fx - cropRight) + abs(fy - cropTop)),
-                                        3 to (abs(fx - cropLeft) + abs(fy - cropBottom)),
-                                        4 to (abs(fx - cropRight) + abs(fy - cropBottom))
-                                    )
-                                    val nearest = corners.minByOrNull { it.second }
-                                    activeCorner = if (nearest != null && nearest.second < 0.30f) nearest.first else 5
-                                },
-                                onDrag = { change, drag ->
-                                    change.consume()
-                                    val dx = drag.x / canvasW
-                                    val dy = drag.y / canvasH
-                                    val minSize = 0.16f
-                                    when (activeCorner) {
-                                        1 -> {
-                                            cropLeft = (cropLeft + dx).coerceIn(0f, cropRight - minSize)
-                                            cropTop = (cropTop + dy).coerceIn(0f, cropBottom - minSize)
-                                        }
-                                        2 -> {
-                                            cropRight = (cropRight + dx).coerceIn(cropLeft + minSize, 1f)
-                                            cropTop = (cropTop + dy).coerceIn(0f, cropBottom - minSize)
-                                        }
-                                        3 -> {
-                                            cropLeft = (cropLeft + dx).coerceIn(0f, cropRight - minSize)
-                                            cropBottom = (cropBottom + dy).coerceIn(cropTop + minSize, 1f)
-                                        }
-                                        4 -> {
-                                            cropRight = (cropRight + dx).coerceIn(cropLeft + minSize, 1f)
-                                            cropBottom = (cropBottom + dy).coerceIn(cropTop + minSize, 1f)
-                                        }
-                                        else -> {
-                                            val w = cropRight - cropLeft
-                                            val h = cropBottom - cropTop
-                                            val nl = (cropLeft + dx).coerceIn(0f, 1f - w)
-                                            val nt = (cropTop + dy).coerceIn(0f, 1f - h)
-                                            cropLeft = nl; cropRight = nl + w
-                                            cropTop = nt; cropBottom = nt + h
-                                        }
-                                    }
-                                },
-                                onDragEnd = { activeCorner = 0 },
-                                onDragCancel = { activeCorner = 0 }
+        AnimatedContent(
+            targetState = stageMode,
+            transitionSpec = {
+                fadeIn(tween(150)) togetherWith fadeOut(tween(100))
+            },
+            modifier = Modifier.fillMaxSize(),
+            label = "shelf_stage_mode"
+        ) { mode ->
+            when (mode) {
+                0 -> {
+                    val cropTarget = croppingItem ?: return@AnimatedContent
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().height(26.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Crop · ${cropTarget.displayName}",
+                                color = IslandColors.TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
-                        }
-                        .testTag("shelf_crop_canvas")
-                ) {
-                    Image(
-                        painter = rememberAsyncImagePainter(File(cropTarget.filePath)),
-                        contentDescription = cropTarget.displayName,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val l = cropLeft * size.width
-                        val t = cropTop * size.height
-                        val r = cropRight * size.width
-                        val b = cropBottom * size.height
-                        val cw = (r - l).coerceAtLeast(1f)
-                        val ch = (b - t).coerceAtLeast(1f)
-                        val scrim = Color.Black.copy(alpha = 0.56f)
-                        drawRect(scrim, topLeft = Offset.Zero, size = Size(size.width, t))
-                        drawRect(scrim, topLeft = Offset(0f, b), size = Size(size.width, (size.height - b).coerceAtLeast(0f)))
-                        drawRect(scrim, topLeft = Offset(0f, t), size = Size(l, ch))
-                        drawRect(scrim, topLeft = Offset(r, t), size = Size((size.width - r).coerceAtLeast(0f), ch))
-
-                        drawRect(color = accentColor, topLeft = Offset(l, t), size = Size(cw, ch), style = Stroke(width = 1.5.dp.toPx()))
-                        drawLine(Color.White.copy(alpha = 0.3f), Offset(l + cw / 3f, t), Offset(l + cw / 3f, b), strokeWidth = 0.7.dp.toPx())
-                        drawLine(Color.White.copy(alpha = 0.3f), Offset(l + 2f * cw / 3f, t), Offset(l + 2f * cw / 3f, b), strokeWidth = 0.7.dp.toPx())
-                        drawLine(Color.White.copy(alpha = 0.3f), Offset(l, t + ch / 3f), Offset(r, t + ch / 3f), strokeWidth = 0.7.dp.toPx())
-                        drawLine(Color.White.copy(alpha = 0.3f), Offset(l, t + 2f * ch / 3f), Offset(r, t + 2f * ch / 3f), strokeWidth = 0.7.dp.toPx())
-                    }
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.width(74.dp)) {
-                    ModuleGlassCapsule(
-                        text = "Apply",
-                        accentColor = accentColor,
-                        active = true,
-                        heightDp = 30.dp,
-                        modifier = Modifier.fillMaxWidth().testTag("shelf_crop_apply_btn")
-                    ) {
-                        val target = cropTarget
-                        scope.launch {
-                            val updated = app.vaultManager.cropVaultItem(target.id, cropLeft, cropTop, cropRight, cropBottom)
-                            if (updated != null) {
-                                app.soundManager.playShelfAdd()
-                                detailItem = updated
-                                app.islandController.showTransientBanner("Cropped photo saved")
-                            } else {
-                                app.soundManager.playError()
-                                app.islandController.showTransientBanner("Could not crop image")
-                            }
-                            croppingItem = null
-                        }
-                    }
-                    ModuleGlassCapsule(
-                        text = "Cancel",
-                        accentColor = accentColor,
-                        active = false,
-                        heightDp = 30.dp,
-                        modifier = Modifier.fillMaxWidth().testTag("shelf_crop_cancel_btn")
-                    ) {
-                        app.soundManager.playTap()
-                        croppingItem = null
-                    }
-                }
-            }
-        } else if (inspectTarget != null) {
-            // Rebuilt Hero Shelf Inspection Card (new-18-saved-shelf inspired)
-            val remainingMs = (inspectTarget.expiresAt - nowMs).coerceAtLeast(0L)
-            Row(
-                modifier = Modifier.fillMaxWidth().height(24.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .clickable {
-                            app.soundManager.playTap()
-                            detailItem = null
-                        }
-                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Shelf", tint = accentColor, modifier = Modifier.size(13.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(inspectTarget.displayName, color = IslandColors.TextPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(120.dp))
-                }
-                Text(
-                    text = if (inspectTarget.isTrashed) "Trash · 24h" else "Expires ${TimerEngine.formatDuration(remainingMs)}",
-                    color = if (inspectTarget.isTrashed) IslandColors.AccentRed else accentColor,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-
-            Spacer(Modifier.height(6.dp))
-
-            ModuleGlassSurface(
-                accentColor = accentColor,
-                highlighted = true,
-                useGlass = useGlass,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth().weight(1f)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxSize().padding(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Image(
-                        painter = rememberAsyncImagePainter(File(inspectTarget.filePath)),
-                        contentDescription = inspectTarget.displayName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(64.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
-                    )
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                            if (!inspectTarget.isTrashed) {
-                                ModuleGlassCapsule(
-                                    text = "Crop",
-                                    icon = Icons.Filled.Crop,
-                                    accentColor = accentColor,
-                                    active = false,
-                                    heightDp = 32.dp,
-                                    modifier = Modifier.weight(1f).testTag("shelf_crop_open_btn")
-                                ) {
-                                    app.soundManager.playTap()
-                                    cropLeft = 0.10f; cropTop = 0.10f; cropRight = 0.90f; cropBottom = 0.90f
-                                    croppingItem = inspectTarget
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                listOf(
+                                    "Free" to { cropLeft = 0.10f; cropTop = 0.10f; cropRight = 0.90f; cropBottom = 0.90f },
+                                    "1:1" to { cropLeft = 0.18f; cropTop = 0.18f; cropRight = 0.82f; cropBottom = 0.82f },
+                                    "4:3" to { cropLeft = 0.12f; cropTop = 0.18f; cropRight = 0.88f; cropBottom = 0.82f }
+                                ).forEach { (lbl, apply) ->
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.14f))
+                                            .border(0.6.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                                            .clickable { app.soundManager.playTap(); apply() }
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    ) { Text(lbl, color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.Medium) }
                                 }
+                            }
+                        }
+
+                        Spacer(Modifier.height(4.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth().weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            var canvasW by remember { mutableFloatStateOf(1f) }
+                            var canvasH by remember { mutableFloatStateOf(1f) }
+                            var activeCorner by remember(cropTarget.id) { mutableStateOf(0) }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color.Black)
+                                    .border(0.85.dp, Color.White.copy(alpha = 0.26f), RoundedCornerShape(14.dp))
+                                    .onSizeChanged {
+                                        canvasW = it.width.toFloat().coerceAtLeast(1f)
+                                        canvasH = it.height.toFloat().coerceAtLeast(1f)
+                                    }
+                                    .pointerInput(cropTarget.id) {
+                                        detectDragGestures(
+                                            onDragStart = { pos ->
+                                                val fx = (pos.x / canvasW).coerceIn(0f, 1f)
+                                                val fy = (pos.y / canvasH).coerceIn(0f, 1f)
+                                                val corners = listOf(
+                                                    1 to (abs(fx - cropLeft) + abs(fy - cropTop)),
+                                                    2 to (abs(fx - cropRight) + abs(fy - cropTop)),
+                                                    3 to (abs(fx - cropLeft) + abs(fy - cropBottom)),
+                                                    4 to (abs(fx - cropRight) + abs(fy - cropBottom))
+                                                )
+                                                val nearest = corners.minByOrNull { it.second }
+                                                activeCorner = if (nearest != null && nearest.second < 0.30f) nearest.first else 5
+                                            },
+                                            onDrag = { change, drag ->
+                                                change.consume()
+                                                val dx = drag.x / canvasW
+                                                val dy = drag.y / canvasH
+                                                val minSize = 0.16f
+                                                when (activeCorner) {
+                                                    1 -> {
+                                                        cropLeft = (cropLeft + dx).coerceIn(0f, cropRight - minSize)
+                                                        cropTop = (cropTop + dy).coerceIn(0f, cropBottom - minSize)
+                                                    }
+                                                    2 -> {
+                                                        cropRight = (cropRight + dx).coerceIn(cropLeft + minSize, 1f)
+                                                        cropTop = (cropTop + dy).coerceIn(0f, cropBottom - minSize)
+                                                    }
+                                                    3 -> {
+                                                        cropLeft = (cropLeft + dx).coerceIn(0f, cropRight - minSize)
+                                                        cropBottom = (cropBottom + dy).coerceIn(cropTop + minSize, 1f)
+                                                    }
+                                                    4 -> {
+                                                        cropRight = (cropRight + dx).coerceIn(cropLeft + minSize, 1f)
+                                                        cropBottom = (cropBottom + dy).coerceIn(cropTop + minSize, 1f)
+                                                    }
+                                                    else -> {
+                                                        val w = cropRight - cropLeft
+                                                        val h = cropBottom - cropTop
+                                                        val nl = (cropLeft + dx).coerceIn(0f, 1f - w)
+                                                        val nt = (cropTop + dy).coerceIn(0f, 1f - h)
+                                                        cropLeft = nl; cropRight = nl + w
+                                                        cropTop = nt; cropBottom = nt + h
+                                                    }
+                                                }
+                                            },
+                                            onDragEnd = { activeCorner = 0 },
+                                            onDragCancel = { activeCorner = 0 }
+                                        )
+                                    }
+                                    .testTag("shelf_crop_canvas")
+                            ) {
+                                Image(
+                                    painter = rememberAsyncImagePainter(File(cropTarget.filePath)),
+                                    contentDescription = cropTarget.displayName,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    val l = cropLeft * size.width
+                                    val t = cropTop * size.height
+                                    val r = cropRight * size.width
+                                    val b = cropBottom * size.height
+                                    val cw = (r - l).coerceAtLeast(1f)
+                                    val ch = (b - t).coerceAtLeast(1f)
+                                    val scrim = Color.Black.copy(alpha = 0.56f)
+                                    drawRect(scrim, topLeft = Offset.Zero, size = Size(size.width, t))
+                                    drawRect(scrim, topLeft = Offset(0f, b), size = Size(size.width, (size.height - b).coerceAtLeast(0f)))
+                                    drawRect(scrim, topLeft = Offset(0f, t), size = Size(l, ch))
+                                    drawRect(scrim, topLeft = Offset(r, t), size = Size((size.width - r).coerceAtLeast(0f), ch))
+                                    drawRect(color = accentColor, topLeft = Offset(l, t), size = Size(cw, ch), style = Stroke(width = 1.5.dp.toPx()))
+                                    drawLine(Color.White.copy(alpha = 0.3f), Offset(l + cw / 3f, t), Offset(l + cw / 3f, b), strokeWidth = 0.7.dp.toPx())
+                                    drawLine(Color.White.copy(alpha = 0.3f), Offset(l + 2f * cw / 3f, t), Offset(l + 2f * cw / 3f, b), strokeWidth = 0.7.dp.toPx())
+                                    drawLine(Color.White.copy(alpha = 0.3f), Offset(l, t + ch / 3f), Offset(r, t + ch / 3f), strokeWidth = 0.7.dp.toPx())
+                                    drawLine(Color.White.copy(alpha = 0.3f), Offset(l, t + 2f * ch / 3f), Offset(r, t + 2f * ch / 3f), strokeWidth = 0.7.dp.toPx())
+                                }
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.width(74.dp)) {
                                 ModuleGlassCapsule(
-                                    text = "Attach",
-                                    icon = Icons.Filled.ContentCopy,
+                                    text = "Apply",
                                     accentColor = accentColor,
                                     active = true,
-                                    heightDp = 32.dp,
-                                    modifier = Modifier.weight(1f)
+                                    heightDp = 30.dp,
+                                    modifier = Modifier.fillMaxWidth().testTag("shelf_crop_apply_btn")
+                                ) {
+                                    val target = cropTarget
+                                    scope.launch {
+                                        val updated = app.vaultManager.cropVaultItem(target.id, cropLeft, cropTop, cropRight, cropBottom)
+                                        if (updated != null) {
+                                            app.soundManager.playShelfAdd()
+                                            detailItem = updated
+                                            app.islandController.showTransientBanner("Cropped photo saved")
+                                        } else {
+                                            app.soundManager.playError()
+                                            app.islandController.showTransientBanner("Could not crop image")
+                                        }
+                                        croppingItem = null
+                                    }
+                                }
+                                ModuleGlassCapsule(
+                                    text = "Cancel",
+                                    accentColor = accentColor,
+                                    active = false,
+                                    heightDp = 30.dp,
+                                    modifier = Modifier.fillMaxWidth().testTag("shelf_crop_cancel_btn")
                                 ) {
                                     app.soundManager.playTap()
-                                    app.vaultManager.attachOrShareItem(inspectTarget, targetChatPackage = foregroundChatPkg)
-                                    detailItem = null
-                                    onCollapse()
-                                }
-                            }
-                            ModuleGlassCapsule(
-                                text = if (inspectTarget.isTrashed) "Restore" else "Trash",
-                                icon = if (inspectTarget.isTrashed) Icons.Filled.Restore else Icons.Filled.Delete,
-                                accentColor = if (inspectTarget.isTrashed) IslandColors.AccentGreen else IslandColors.AccentRed,
-                                active = false,
-                                heightDp = 32.dp,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                app.soundManager.playTap()
-                                scope.launch {
-                                    if (inspectTarget.isTrashed) app.vaultManager.restoreItem(inspectTarget.id)
-                                    else app.vaultManager.moveToTrash(inspectTarget.id)
-                                    detailItem = null
-                                }
-                            }
-                        }
-                        if (!inspectTarget.isTrashed) {
-                            ModuleGlassCapsule(
-                                text = "Save to Gallery",
-                                icon = Icons.Filled.Download,
-                                accentColor = accentColor,
-                                active = false,
-                                heightDp = 30.dp,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                app.soundManager.playTap()
-                                scope.launch {
-                                    val saved = app.vaultManager.saveItemToGallery(inspectTarget)
-                                    if (!saved) app.soundManager.playError()
-                                    app.islandController.showTransientBanner(
-                                        if (saved) "Saved to Pictures/DynamicIsland" else "Could not save image"
-                                    )
+                                    croppingItem = null
                                 }
                             }
                         }
                     }
                 }
-            }
-        } else {
-            // Filter Capsules Row
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(28.dp)
-                    .horizontalScroll(rememberScrollState())
-            ) {
-                VaultFilter.entries.forEach { filter ->
-                    val isSelected = selectedFilter == filter
-                    val count = when (filter) {
-                        VaultFilter.ALL -> active.size
-                        VaultFilter.SCREENSHOTS -> active.count { it.sourceType.contains("SCREENSHOT", ignoreCase = true) }
-                        VaultFilter.PHOTOS -> active.count { !it.sourceType.contains("SCREENSHOT", ignoreCase = true) }
-                        VaultFilter.VIDEOS -> shelfVideos.size
-                        VaultFilter.TRASH -> trashed.size
-                    }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .height(26.dp)
-                            .clip(CircleShape)
-                            .background(if (isSelected) accentColor.copy(alpha = 0.30f) else Color(0x1AFFFFFF))
-                            .border(
-                                0.85.dp,
-                                if (isSelected) accentColor.copy(alpha = 0.80f) else Color.White.copy(alpha = 0.18f),
-                                CircleShape
+
+                1 -> {
+                    val inspectTarget = detailItem ?: return@AnimatedContent
+                    val remainingMs = (inspectTarget.expiresAt - nowMs).coerceAtLeast(0L)
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().height(24.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.12f))
+                                    .border(0.6.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                                    .clickable {
+                                        app.soundManager.playTap()
+                                        detailItem = null
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Shelf", tint = accentColor, modifier = Modifier.size(13.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(inspectTarget.displayName, color = IslandColors.TextPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(120.dp))
+                            }
+                            Text(
+                                text = if (inspectTarget.isTrashed) "Trash · 24h" else "Expires ${TimerEngine.formatDuration(remainingMs)}",
+                                color = if (inspectTarget.isTrashed) IslandColors.AccentRed else accentColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
-                            .clickable {
+                        }
+
+                        Spacer(Modifier.height(6.dp))
+
+                        ModuleGlassSurface(
+                            accentColor = accentColor,
+                            highlighted = true,
+                            useGlass = useGlass,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth().weight(1f)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxSize().padding(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Image(
+                                    painter = rememberAsyncImagePainter(File(inspectTarget.filePath)),
+                                    contentDescription = inspectTarget.displayName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(64.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .border(1.dp, Color.White.copy(alpha = 0.30f), RoundedCornerShape(12.dp))
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                        if (!inspectTarget.isTrashed) {
+                                            ModuleGlassCapsule(
+                                                text = "Crop",
+                                                icon = Icons.Filled.Crop,
+                                                accentColor = accentColor,
+                                                active = false,
+                                                heightDp = 32.dp,
+                                                modifier = Modifier.weight(1f).testTag("shelf_crop_open_btn")
+                                            ) {
+                                                app.soundManager.playTap()
+                                                cropLeft = 0.10f; cropTop = 0.10f; cropRight = 0.90f; cropBottom = 0.90f
+                                                croppingItem = inspectTarget
+                                            }
+                                            ModuleGlassCapsule(
+                                                text = "Attach",
+                                                icon = Icons.Filled.ContentCopy,
+                                                accentColor = accentColor,
+                                                active = true,
+                                                heightDp = 32.dp,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                app.soundManager.playTap()
+                                                app.vaultManager.attachOrShareItem(inspectTarget, targetChatPackage = foregroundChatPkg)
+                                                detailItem = null
+                                                onCollapse()
+                                            }
+                                        }
+                                        ModuleGlassCapsule(
+                                            text = if (inspectTarget.isTrashed) "Restore" else "Trash",
+                                            icon = if (inspectTarget.isTrashed) Icons.Filled.Restore else Icons.Filled.Delete,
+                                            accentColor = if (inspectTarget.isTrashed) IslandColors.AccentGreen else IslandColors.AccentRed,
+                                            active = false,
+                                            heightDp = 32.dp,
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            app.soundManager.playTap()
+                                            scope.launch {
+                                                if (inspectTarget.isTrashed) app.vaultManager.restoreItem(inspectTarget.id)
+                                                else app.vaultManager.moveToTrash(inspectTarget.id)
+                                                detailItem = null
+                                            }
+                                        }
+                                    }
+                                    if (!inspectTarget.isTrashed) {
+                                        ModuleGlassCapsule(
+                                            text = "Save to Gallery",
+                                            icon = Icons.Filled.Download,
+                                            accentColor = accentColor,
+                                            active = false,
+                                            heightDp = 30.dp,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            app.soundManager.playTap()
+                                            scope.launch {
+                                                val saved = app.vaultManager.saveItemToGallery(inspectTarget)
+                                                if (!saved) app.soundManager.playError()
+                                                app.islandController.showTransientBanner(
+                                                    if (saved) "Saved to Pictures/DynamicIsland" else "Could not save image"
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                2 -> {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        ShelfFilterCapsulesRow(
+                            selectedFilter = selectedFilter,
+                            active = active,
+                            trashed = trashed,
+                            videosCount = shelfVideos.size,
+                            accentColor = accentColor,
+                            onSelect = { filter ->
                                 app.soundManager.playTap()
                                 selectedItemId = null
                                 selectedFilter = filter
                             }
-                            .padding(horizontal = 10.dp)
-                            .testTag("vault_filter_${filter.name.lowercase()}")
-                    ) {
-                        Text(
-                            text = if (filter == VaultFilter.VIDEOS && shelfVideos.isEmpty()) filter.label else "${filter.label} ($count)",
-                            color = if (isSelected) Color.White else IslandColors.TextSecondary,
-                            fontSize = 11.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1,
-                            softWrap = false
                         )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(5.dp))
-
-            if (selectedFilter == VaultFilter.VIDEOS) {
-                val renameTarget = renamingVideo
-                if (renameTarget != null) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(34.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x22FFFFFF))
-                            .border(0.85.dp, accentColor.copy(alpha = 0.72f), CircleShape)
-                            .padding(horizontal = 10.dp)
-                    ) {
-                        BasicTextField(
-                            value = renameDraft,
-                            onValueChange = { renameDraft = it },
-                            singleLine = true,
-                            textStyle = TextStyle(color = Color.White, fontSize = 12.sp),
-                            cursorBrush = SolidColor(accentColor),
-                            modifier = Modifier
-                                .weight(1f)
-                                .onFocusChanged { if (it.isFocused) app.islandController.setKeyboardFocusNeeded(true) }
-                                .testTag("shelf_video_rename_input")
-                        )
-                        Text(
-                            text = "Save",
-                            color = accentColor,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.clickable {
-                                scope.launch {
-                                    val ok = app.vaultManager.renameShelfVideo(renameTarget.contentUri, renameDraft)
-                                    if (ok) {
-                                        app.soundManager.playSuccess()
-                                        shelfVideos = app.vaultManager.queryShelfVideos()
-                                    } else {
-                                        app.soundManager.playError()
-                                    }
-                                    renamingVideo = null
-                                    app.islandController.setKeyboardFocusNeeded(false)
-                                }
-                            }
-                        )
-                        Text(
-                            text = "Cancel",
-                            color = IslandColors.TextSecondary,
-                            fontSize = 11.sp,
-                            modifier = Modifier.clickable {
-                                renamingVideo = null
-                                app.islandController.setKeyboardFocusNeeded(false)
-                            }
-                        )
-                    }
-                    Spacer(Modifier.height(5.dp))
-                }
-
-                if (shelfVideos.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                            .padding(vertical = 2.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        ModuleGlassSurface(
-                            accentColor = accentColor,
-                            useGlass = useGlass,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Spacer(Modifier.height(5.dp))
+                        val renameTarget = renamingVideo
+                        if (renameTarget != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(32.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0x22FFFFFF))
+                                    .border(0.85.dp, accentColor.copy(alpha = 0.72f), CircleShape)
+                                    .padding(horizontal = 10.dp)
+                            ) {
+                                BasicTextField(
+                                    value = renameDraft,
+                                    onValueChange = { renameDraft = it },
+                                    singleLine = true,
+                                    textStyle = TextStyle(color = Color.White, fontSize = 12.sp),
+                                    cursorBrush = SolidColor(accentColor),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .onFocusChanged { if (it.isFocused) app.islandController.setKeyboardFocusNeeded(true) }
+                                        .testTag("shelf_video_rename_input")
+                                )
                                 Text(
-                                    text = "No screen recordings yet · Tap Record in Tools",
+                                    text = "Save",
+                                    color = accentColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clickable {
+                                        scope.launch {
+                                            val ok = app.vaultManager.renameShelfVideo(renameTarget.contentUri, renameDraft)
+                                            if (ok) {
+                                                app.soundManager.playSuccess()
+                                                shelfVideos = app.vaultManager.queryShelfVideos()
+                                            } else {
+                                                app.soundManager.playError()
+                                            }
+                                            renamingVideo = null
+                                            app.islandController.setKeyboardFocusNeeded(false)
+                                        }
+                                    }
+                                )
+                                Text(
+                                    text = "Cancel",
                                     color = IslandColors.TextSecondary,
-                                    fontSize = 12.sp,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.clickable {
+                                        renamingVideo = null
+                                        app.islandController.setKeyboardFocusNeeded(false)
+                                    }
                                 )
                             }
+                            Spacer(Modifier.height(5.dp))
                         }
-                    }
-                } else {
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                            .testTag("vault_videos_list")
-                    ) {
-                        items(shelfVideos, key = { it.mediaStoreId }) { vid ->
-                            val isPendingDelete = confirmDeleteVideoUri == vid.contentUri
-                            val sizeMb = if (vid.sizeBytes >= 1_048_576L) {
-                                String.format(Locale.US, "%.1f MB", vid.sizeBytes / 1_048_576.0)
-                            } else {
-                                "${(vid.sizeBytes / 1024L).coerceAtLeast(1L)} KB"
-                            }
+
+                        if (shelfVideos.isEmpty()) {
                             ModuleGlassSurface(
                                 accentColor = accentColor,
                                 useGlass = useGlass,
                                 shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.fillMaxWidth().weight(1f)
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)
-                                ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(44.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(Color(0x33000000))
-                                            .border(0.75.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(10.dp))
-                                            .clickable {
-                                                app.soundManager.playTap()
-                                                app.vaultManager.playShelfVideo(vid.contentUri)
-                                            }
-                                    ) {
-                                        if (vid.thumbnail != null && !vid.thumbnail.isRecycled) {
-                                            Image(
-                                                bitmap = vid.thumbnail.asImageBitmap(),
-                                                contentDescription = vid.displayName,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier.fillMaxSize()
-                                            )
-                                        } else {
-                                            Icon(Icons.Filled.Videocam, contentDescription = null, tint = accentColor, modifier = Modifier.size(18.dp))
-                                        }
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = "No screen recordings yet · Tap Record in Tools",
+                                        color = IslandColors.TextSecondary,
+                                        fontSize = 12.sp,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.padding(horizontal = 16.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            LazyColumn(
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f)
+                                    .testTag("vault_videos_list")
+                            ) {
+                                items(shelfVideos, key = { it.mediaStoreId }) { vid ->
+                                    val isPendingDelete = confirmDeleteVideoUri == vid.contentUri
+                                    val sizeMb = if (vid.sizeBytes >= 1_048_576L) {
+                                        String.format(Locale.US, "%.1f MB", vid.sizeBytes / 1_048_576.0)
+                                    } else {
+                                        "${(vid.sizeBytes / 1024L).coerceAtLeast(1L)} KB"
                                     }
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = vid.displayName,
-                                            color = IslandColors.TextPrimary,
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = "${TimerEngine.formatDuration(vid.durationMs)} · $sizeMb",
-                                            color = IslandColors.TextSecondary,
-                                            fontSize = 10.sp,
-                                            maxLines = 1
-                                        )
-                                        Spacer(Modifier.height(4.dp))
-                                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                            ModuleGlassCapsule(text = "Play", accentColor = accentColor, active = true, heightDp = 24.dp) {
-                                                app.soundManager.playTap()
-                                                app.vaultManager.playShelfVideo(vid.contentUri)
-                                                onCollapse()
-                                            }
-                                            ModuleGlassCapsule(text = "Share", accentColor = accentColor, active = false, heightDp = 24.dp) {
-                                                app.soundManager.playTap()
-                                                app.vaultManager.shareShelfVideo(vid.contentUri, vid.displayName)
-                                                onCollapse()
-                                            }
-                                            ModuleGlassCapsule(text = "Rename", accentColor = accentColor, active = false, heightDp = 24.dp) {
-                                                app.soundManager.playTap()
-                                                renamingVideo = vid
-                                                renameDraft = vid.displayName.removeSuffix(".mp4")
-                                                app.islandController.setKeyboardFocusNeeded(true)
-                                            }
-                                            ModuleGlassCapsule(
-                                                text = if (isPendingDelete) "Confirm?" else "Delete",
-                                                accentColor = IslandColors.AccentRed,
-                                                active = isPendingDelete,
-                                                heightDp = 24.dp
+                                    ModuleGlassSurface(
+                                        accentColor = accentColor,
+                                        useGlass = useGlass,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp)
+                                        ) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .size(42.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(Color(0x33000000))
+                                                    .border(0.75.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(10.dp))
+                                                    .clickable {
+                                                        app.soundManager.playTap()
+                                                        app.vaultManager.playShelfVideo(vid.contentUri)
+                                                    }
                                             ) {
-                                                if (!isPendingDelete) {
-                                                    confirmDeleteVideoUri = vid.contentUri
+                                                if (vid.thumbnail != null && !vid.thumbnail.isRecycled) {
+                                                    Image(
+                                                        bitmap = vid.thumbnail.asImageBitmap(),
+                                                        contentDescription = vid.displayName,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
                                                 } else {
-                                                    confirmDeleteVideoUri = null
-                                                    scope.launch {
-                                                        val ok = app.vaultManager.deleteShelfVideo(vid.contentUri)
-                                                        if (ok) {
-                                                            app.soundManager.playCollapse()
-                                                            shelfVideos = app.vaultManager.queryShelfVideos()
+                                                    Icon(Icons.Filled.Videocam, contentDescription = null, tint = accentColor, modifier = Modifier.size(18.dp))
+                                                }
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = vid.displayName,
+                                                    color = IslandColors.TextPrimary,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "${TimerEngine.formatDuration(vid.durationMs)} · $sizeMb",
+                                                    color = IslandColors.TextSecondary,
+                                                    fontSize = 10.sp,
+                                                    maxLines = 1
+                                                )
+                                                Spacer(Modifier.height(3.dp))
+                                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    ModuleGlassCapsule(text = "Play", accentColor = accentColor, active = true, heightDp = 23.dp) {
+                                                        app.soundManager.playTap()
+                                                        app.vaultManager.playShelfVideo(vid.contentUri)
+                                                        onCollapse()
+                                                    }
+                                                    ModuleGlassCapsule(text = "Share", accentColor = accentColor, active = false, heightDp = 23.dp) {
+                                                        app.soundManager.playTap()
+                                                        app.vaultManager.shareShelfVideo(vid.contentUri, vid.displayName)
+                                                        onCollapse()
+                                                    }
+                                                    ModuleGlassCapsule(text = "Rename", accentColor = accentColor, active = false, heightDp = 23.dp) {
+                                                        app.soundManager.playTap()
+                                                        renamingVideo = vid
+                                                        renameDraft = vid.displayName.removeSuffix(".mp4")
+                                                        app.islandController.setKeyboardFocusNeeded(true)
+                                                    }
+                                                    ModuleGlassCapsule(
+                                                        text = if (isPendingDelete) "Confirm?" else "Delete",
+                                                        accentColor = IslandColors.AccentRed,
+                                                        active = isPendingDelete,
+                                                        heightDp = 23.dp
+                                                    ) {
+                                                        if (!isPendingDelete) {
+                                                            confirmDeleteVideoUri = vid.contentUri
                                                         } else {
-                                                            app.soundManager.playError()
+                                                            confirmDeleteVideoUri = null
+                                                            scope.launch {
+                                                                val ok = app.vaultManager.deleteShelfVideo(vid.contentUri)
+                                                                if (ok) {
+                                                                    app.soundManager.playCollapse()
+                                                                    shelfVideos = app.vaultManager.queryShelfVideos()
+                                                                } else {
+                                                                    app.soundManager.playError()
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -2098,297 +2278,398 @@ fun VaultIslandPanel(
                         }
                     }
                 }
-            } else {
-            Row(
-                modifier = Modifier.fillMaxWidth().height(28.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (selectedFilter != VaultFilter.TRASH && active.isNotEmpty()) {
-                    Text(
-                        text = "Clear Active",
-                        color = IslandColors.AccentRed,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(IslandColors.AccentRed.copy(alpha = 0.14f))
-                            .clickable {
-                                app.soundManager.playCollapse()
-                                selectedItemId = null
-                                scope.launch { app.vaultManager.clearAllActiveItemsImmediate() }
-                            }
-                            .padding(horizontal = 9.dp, vertical = 3.dp)
-                    )
-                } else {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(Color(0x18FFFFFF))
-                            .border(0.75.dp, IslandColors.AccentGreen.copy(alpha = 0.45f), CircleShape)
-                            .clickable {
+
+                else -> {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        ShelfFilterCapsulesRow(
+                            selectedFilter = selectedFilter,
+                            active = active,
+                            trashed = trashed,
+                            videosCount = shelfVideos.size,
+                            accentColor = accentColor,
+                            onSelect = { filter ->
                                 app.soundManager.playTap()
-                                if (screenshotsFolderPicker != null) {
-                                    val initial = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                        DocumentsContract.buildDocumentUri(
-                                            "com.android.externalstorage.documents",
-                                            "primary:DCIM/Screenshots"
-                                        )
-                                    } else null
-                                    screenshotsFolderPicker.launch(initial)
-                                }
+                                selectedItemId = null
+                                selectedFilter = filter
                             }
-                            .padding(horizontal = 9.dp, vertical = 3.dp)
-                    ) {
-                        Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = IslandColors.AccentGreen, modifier = Modifier.size(13.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = if (settings.vaultScreenshotsTreeUri.isNullOrBlank()) "Auto-Capture Folder" else "Auto-Capture ON",
-                            color = IslandColors.AccentGreen,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1
-                        )
-                    }
-                }
-
-                ModuleGlassCapsule(
-                    text = "+ Add",
-                    accentColor = accentColor,
-                    active = true,
-                    heightDp = 28.dp
-                ) {
-                    app.soundManager.playTap()
-                    if (photoPicker != null) {
-                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    } else {
-                        onCollapse()
-                        MediaProjectionPromptActivity.launchForVaultScreenshot(context)
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(5.dp))
-
-            if (filteredItems.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .padding(vertical = 2.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        drawRoundRect(
-                            color = accentColor.copy(alpha = 0.34f),
-                            style = Stroke(width = 1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)),
-                            cornerRadius = CornerRadius(14.dp.toPx(), 14.dp.toPx())
-                        )
-                    }
-                    Text(
-                        text = if (selectedFilter == VaultFilter.TRASH) {
-                            "Trash empty (24h restore window)"
-                        } else {
-                            "Tap + Add · Items auto-delete after 10 min"
-                        },
-                        color = IslandColors.TextSecondary,
-                        fontSize = 12.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 16.dp)
-                    )
-                }
-            } else {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .testTag("vault_thumbnail_grid")
-                ) {
-                    items(filteredItems, key = { it.id }) { item ->
-                        val remainingMs = (item.expiresAt - nowMs).coerceAtLeast(0L)
-                        val fraction = (remainingMs.toFloat() / VaultConstants.EXPIRY_MILLIS.toFloat()).coerceIn(0f, 1f)
-                        val isSelected = selectedItemId == item.id
-                        val isFocusedTile = isSelected || (selectedItemId == null && filteredItems.firstOrNull()?.id == item.id)
-                        val isExpiredFade = !item.isTrashed && remainingMs == 0L
-                        val ringColor = when {
-                            item.isTrashed -> IslandColors.AccentRed
-                            remainingMs < 60_000L -> IslandColors.AccentRed
-                            remainingMs < 120_000L -> IslandColors.AccentAmber
-                            else -> IslandColors.AccentLime
-                        }
-                        val tileScaleState = animateFloatAsState(
-                            targetValue = when {
-                                isExpiredFade -> 0.72f
-                                isSelected -> 1.04f
-                                else -> 1.0f
-                            },
-                            animationSpec = MotionTokens.spatialFast(),
-                            label = "shelf_tile_scale"
-                        )
-                        val tileAlphaState = animateFloatAsState(
-                            targetValue = if (isExpiredFade) 0f else 1f,
-                            animationSpec = MotionTokens.effectsDefault(),
-                            label = "shelf_tile_alpha"
                         )
 
-                        val dragGripMod = if (!item.isTrashed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                            Modifier.dragAndDropSource(
-                                drawDragDecoration = {},
-                                block = {
-                                    detectDragGestures(
-                                        onDragStart = {
-                                            val clip = app.vaultManager.buildDragClipData(item)
-                                            if (clip != null) {
-                                                startTransfer(
-                                                    DragAndDropTransferData(
-                                                        clipData = clip,
-                                                        flags = View.DRAG_FLAG_GLOBAL or View.DRAG_FLAG_GLOBAL_URI_READ
+                        Spacer(Modifier.height(5.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth().height(26.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (selectedFilter != VaultFilter.TRASH && active.isNotEmpty()) {
+                                Text(
+                                    text = "Clear Active",
+                                    color = IslandColors.AccentRed,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(IslandColors.AccentRed.copy(alpha = 0.16f))
+                                        .border(0.7.dp, IslandColors.AccentRed.copy(alpha = 0.40f), CircleShape)
+                                        .clickable {
+                                            app.soundManager.playCollapse()
+                                            selectedItemId = null
+                                            scope.launch { app.vaultManager.clearAllActiveItemsImmediate() }
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 3.dp)
+                                )
+                            } else {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(Color(0x1CFFFFFF))
+                                        .border(0.75.dp, IslandColors.AccentGreen.copy(alpha = 0.48f), CircleShape)
+                                        .clickable {
+                                            app.soundManager.playTap()
+                                            if (screenshotsFolderPicker != null) {
+                                                val initial = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                                    DocumentsContract.buildDocumentUri(
+                                                        "com.android.externalstorage.documents",
+                                                        "primary:DCIM/Screenshots"
                                                     )
-                                                )
+                                                } else null
+                                                screenshotsFolderPicker.launch(initial)
                                             }
-                                        },
-                                        onDrag = { _, _ -> }
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 3.dp)
+                                ) {
+                                    Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = IslandColors.AccentGreen, modifier = Modifier.size(12.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = if (settings.vaultScreenshotsTreeUri.isNullOrBlank()) "Auto-Capture Folder" else "Auto-Capture ON",
+                                        color = IslandColors.AccentGreen,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1
                                     )
                                 }
-                            )
-                        } else {
-                            Modifier
+                            }
+
+                            ModuleGlassCapsule(
+                                text = "+ Add",
+                                accentColor = accentColor,
+                                active = true,
+                                heightDp = 26.dp
+                            ) {
+                                app.soundManager.playTap()
+                                if (photoPicker != null) {
+                                    photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                } else {
+                                    onCollapse()
+                                    MediaProjectionPromptActivity.launchForVaultScreenshot(context)
+                                }
+                            }
                         }
 
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .width(100.dp)
-                                .graphicsLayer {
-                                    scaleX = tileScaleState.value
-                                    scaleY = tileScaleState.value
-                                    alpha = tileAlphaState.value
-                                }
-                        ) {
+                        Spacer(Modifier.height(5.dp))
+
+                        if (filteredItems.isEmpty()) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(74.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(Color(0x220E111B))
-                                    .combinedClickable(
-                                        onClick = {
-                                            app.soundManager.playTap()
-                                            selectedItemId = null
-                                            detailItem = item
-                                        },
-                                        onLongClick = {
-                                            app.soundManager.playTap()
-                                            selectedItemId = if (selectedItemId == item.id) null else item.id
-                                        }
-                                    )
-                                    .testTag("vault_grid_item_${item.id}")
+                                    .weight(1f)
+                                    .padding(vertical = 2.dp),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Image(
-                                    painter = rememberAsyncImagePainter(File(item.filePath)),
-                                    contentDescription = item.displayName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(if (isFocusedTile) 2.dp else 1.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .then(dragGripMod)
-                                )
-
-                                Canvas(modifier = Modifier.fillMaxSize()) {
-                                    val strokePx = if (isFocusedTile) 2.dp.toPx() else 1.dp.toPx()
-                                    val inset = strokePx / 2f
-                                    val r = 12.dp.toPx()
-                                    drawRoundRect(
-                                        color = if (isFocusedTile) accentColor else Color.White.copy(alpha = 0.18f),
-                                        topLeft = Offset(inset, inset),
-                                        size = Size(size.width - strokePx, size.height - strokePx),
-                                        cornerRadius = CornerRadius(r, r),
-                                        style = Stroke(width = strokePx)
-                                    )
-                                    val topBarLen = (size.width - strokePx) * fraction
-                                    if (topBarLen > 2f && !isFocusedTile) {
-                                        drawLine(
-                                            color = ringColor,
-                                            start = Offset(r * 0.4f, inset),
-                                            end = Offset((r * 0.4f + topBarLen).coerceAtMost(size.width - r * 0.4f), inset),
-                                            strokeWidth = strokePx,
-                                            cap = StrokeCap.Round
+                                ModuleGlassSurface(
+                                    accentColor = accentColor,
+                                    useGlass = useGlass,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    Box(modifier = Modifier.fillMaxSize()) {
+                                        Canvas(modifier = Modifier.fillMaxSize()) {
+                                            drawRoundRect(
+                                                color = accentColor.copy(alpha = 0.34f),
+                                                style = Stroke(width = 1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)),
+                                                cornerRadius = CornerRadius(14.dp.toPx(), 14.dp.toPx())
+                                            )
+                                        }
+                                        Text(
+                                            text = if (selectedFilter == VaultFilter.TRASH) {
+                                                "Trash empty (24h restore window)"
+                                            } else {
+                                                "Tap + Add · Items auto-delete after 10 min"
+                                            },
+                                            color = IslandColors.TextSecondary,
+                                            fontSize = 12.sp,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.align(Alignment.Center).padding(horizontal = 16.dp)
                                         )
                                     }
                                 }
-
-                                if (!item.isTrashed && isFocusedTile) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomEnd)
-                                            .padding(4.dp)
-                                            .size(18.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.Black.copy(alpha = 0.65f))
-                                            .clickable {
-                                                app.soundManager.playTap()
-                                                cropLeft = 0.10f; cropTop = 0.10f; cropRight = 0.90f; cropBottom = 0.90f
-                                                croppingItem = item
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Filled.CropFree, contentDescription = "Quick crop ${item.displayName}", tint = Color.White, modifier = Modifier.size(11.dp))
+                            }
+                        } else {
+                            val riseStartPx = with(density) { 8.dp.toPx() }
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f)
+                                    .testTag("vault_thumbnail_grid")
+                            ) {
+                                itemsIndexed(filteredItems, key = { _, item -> item.id }) { idx, item ->
+                                    val remainingMs = (item.expiresAt - nowMs).coerceAtLeast(0L)
+                                    val fraction = (remainingMs.toFloat() / VaultConstants.EXPIRY_MILLIS.toFloat()).coerceIn(0f, 1f)
+                                    val isSelected = selectedItemId == item.id
+                                    val isFocusedTile = isSelected || (selectedItemId == null && filteredItems.firstOrNull()?.id == item.id)
+                                    val isExpiredFade = !item.isTrashed && remainingMs == 0L
+                                    val ringColor = when {
+                                        item.isTrashed -> IslandColors.AccentRed
+                                        remainingMs < 60_000L -> IslandColors.AccentRed
+                                        remainingMs < 120_000L -> IslandColors.AccentAmber
+                                        else -> IslandColors.AccentLime
                                     }
-                                } else if (!item.isTrashed) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomEnd)
-                                            .padding(4.dp)
-                                            .size(14.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.Black.copy(alpha = 0.58f)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Filled.DragIndicator, contentDescription = "Drag to attach", tint = Color.White, modifier = Modifier.size(10.dp))
-                                    }
-                                }
 
-                                if (isSelected) {
-                                    Box(
+                                    // Step 4 signature animation: photo tiles fade + rise 8dp with 15ms stagger
+                                    val entryAlpha = remember(item.id) { Animatable(0f) }
+                                    val entryRisePx = remember(item.id) { Animatable(riseStartPx) }
+                                    LaunchedEffect(item.id) {
+                                        delay((idx.coerceAtMost(10) * 15L))
+                                        launch { entryAlpha.animateTo(1f, animationSpec = tween(160)) }
+                                        launch { entryRisePx.animateTo(0f, animationSpec = tween(175)) }
+                                    }
+
+                                    val tileScaleState = animateFloatAsState(
+                                        targetValue = when {
+                                            isExpiredFade -> 0.72f
+                                            isSelected -> 1.04f
+                                            else -> 1.0f
+                                        },
+                                        animationSpec = MotionTokens.spatialFast(),
+                                        label = "shelf_tile_scale"
+                                    )
+                                    val tileAlphaState = animateFloatAsState(
+                                        targetValue = if (isExpiredFade) 0f else 1f,
+                                        animationSpec = MotionTokens.effectsDefault(),
+                                        label = "shelf_tile_alpha"
+                                    )
+                                    val addPopMultiplier = if (poppedTileId == item.id) popScaleAnim.value else 1f
+
+                                    val dragGripMod = if (!item.isTrashed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                        Modifier.dragAndDropSource(
+                                            drawDragDecoration = {},
+                                            block = {
+                                                detectDragGestures(
+                                                    onDragStart = {
+                                                        val clip = app.vaultManager.buildDragClipData(item)
+                                                        if (clip != null) {
+                                                            startTransfer(
+                                                                DragAndDropTransferData(
+                                                                    clipData = clip,
+                                                                    flags = View.DRAG_FLAG_GLOBAL or View.DRAG_FLAG_GLOBAL_URI_READ
+                                                                )
+                                                            )
+                                                        }
+                                                    },
+                                                    onDrag = { _, _ -> }
+                                                )
+                                            }
+                                        )
+                                    } else {
+                                        Modifier
+                                    }
+
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
                                         modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(4.dp)
-                                            .size(16.dp)
-                                            .clip(CircleShape)
-                                            .background(IslandColors.AccentRed)
-                                            .clickable {
-                                                app.soundManager.playCollapse()
-                                                selectedItemId = null
-                                                scope.launch {
-                                                    if (item.isTrashed) app.vaultManager.purgeItemNow(item.id)
-                                                    else app.vaultManager.moveToTrash(item.id)
+                                            .width(98.dp)
+                                            .graphicsLayer {
+                                                val s = tileScaleState.value * addPopMultiplier
+                                                scaleX = s
+                                                scaleY = s
+                                                alpha = tileAlphaState.value * entryAlpha.value
+                                                translationY = entryRisePx.value
+                                            }
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(74.dp)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(
+                                                    Brush.linearGradient(
+                                                        listOf(Color(0x20FFFFFF), Color(0x160E111B), accentColor.copy(alpha = 0.08f))
+                                                    )
+                                                )
+                                                .combinedClickable(
+                                                    onClick = {
+                                                        app.soundManager.playTap()
+                                                        selectedItemId = null
+                                                        detailItem = item
+                                                    },
+                                                    onLongClick = {
+                                                        app.soundManager.playTap()
+                                                        selectedItemId = if (selectedItemId == item.id) null else item.id
+                                                    }
+                                                )
+                                                .testTag("vault_grid_item_${item.id}")
+                                        ) {
+                                            Image(
+                                                painter = rememberAsyncImagePainter(File(item.filePath)),
+                                                contentDescription = item.displayName,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .padding(if (isFocusedTile) 2.dp else 1.dp)
+                                                    .clip(RoundedCornerShape(11.dp))
+                                                    .then(dragGripMod)
+                                            )
+
+                                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                                val strokePx = if (isFocusedTile) 2.dp.toPx() else 1.dp.toPx()
+                                                val inset = strokePx / 2f
+                                                val r = 12.dp.toPx()
+                                                drawRoundRect(
+                                                    color = if (isFocusedTile) accentColor else Color.White.copy(alpha = 0.22f),
+                                                    topLeft = Offset(inset, inset),
+                                                    size = Size(size.width - strokePx, size.height - strokePx),
+                                                    cornerRadius = CornerRadius(r, r),
+                                                    style = Stroke(width = strokePx)
+                                                )
+                                                val topBarLen = (size.width - strokePx) * fraction
+                                                if (topBarLen > 2f && !isFocusedTile) {
+                                                    drawLine(
+                                                        color = ringColor,
+                                                        start = Offset(r * 0.4f, inset),
+                                                        end = Offset((r * 0.4f + topBarLen).coerceAtMost(size.width - r * 0.4f), inset),
+                                                        strokeWidth = strokePx,
+                                                        cap = StrokeCap.Round
+                                                    )
                                                 }
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Filled.Close, contentDescription = "Delete", tint = Color.White, modifier = Modifier.size(10.dp))
+                                            }
+
+                                            if (!item.isTrashed && isFocusedTile) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomEnd)
+                                                        .padding(4.dp)
+                                                        .size(18.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color.Black.copy(alpha = 0.65f))
+                                                        .clickable {
+                                                            app.soundManager.playTap()
+                                                            cropLeft = 0.10f; cropTop = 0.10f; cropRight = 0.90f; cropBottom = 0.90f
+                                                            croppingItem = item
+                                                        },
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(Icons.Filled.CropFree, contentDescription = "Quick crop ${item.displayName}", tint = Color.White, modifier = Modifier.size(11.dp))
+                                                }
+                                            } else if (!item.isTrashed) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomEnd)
+                                                        .padding(4.dp)
+                                                        .size(14.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color.Black.copy(alpha = 0.58f)),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(Icons.Filled.DragIndicator, contentDescription = "Drag to attach", tint = Color.White, modifier = Modifier.size(10.dp))
+                                                }
+                                            }
+
+                                            if (isSelected) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(4.dp)
+                                                        .size(16.dp)
+                                                        .clip(CircleShape)
+                                                        .background(IslandColors.AccentRed)
+                                                        .clickable {
+                                                            app.soundManager.playCollapse()
+                                                            selectedItemId = null
+                                                            scope.launch {
+                                                                if (item.isTrashed) app.vaultManager.purgeItemNow(item.id)
+                                                                else app.vaultManager.moveToTrash(item.id)
+                                                            }
+                                                        },
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(Icons.Filled.Close, contentDescription = "Delete", tint = Color.White, modifier = Modifier.size(10.dp))
+                                                }
+                                            }
+                                        }
+
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = if (item.isTrashed) "Trash" else TimerEngine.formatDuration(remainingMs),
+                                            style = TextStyle(
+                                                color = if (item.isTrashed || remainingMs < 60_000L) IslandColors.AccentRed else IslandColors.TextSecondary,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                fontFeatureSettings = "tnum"
+                                            ),
+                                            maxLines = 1
+                                        )
                                     }
                                 }
                             }
-
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = if (item.isTrashed) "Trash" else TimerEngine.formatDuration(remainingMs),
-                                style = TextStyle(
-                                    color = if (item.isTrashed || remainingMs < 60_000L) IslandColors.AccentRed else IslandColors.TextSecondary,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    fontFeatureSettings = "tnum"
-                                ),
-                                maxLines = 1
-                            )
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ShelfFilterCapsulesRow(
+    selectedFilter: VaultFilter,
+    active: List<VaultItemEntity>,
+    trashed: List<VaultItemEntity>,
+    videosCount: Int,
+    accentColor: Color,
+    onSelect: (VaultFilter) -> Unit
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(26.dp)
+            .horizontalScroll(rememberScrollState())
+    ) {
+        VaultFilter.entries.forEach { filter ->
+            val isSelected = selectedFilter == filter
+            val count = when (filter) {
+                VaultFilter.ALL -> active.size
+                VaultFilter.SCREENSHOTS -> active.count { it.sourceType.contains("SCREENSHOT", ignoreCase = true) }
+                VaultFilter.PHOTOS -> active.count { !it.sourceType.contains("SCREENSHOT", ignoreCase = true) }
+                VaultFilter.VIDEOS -> videosCount
+                VaultFilter.TRASH -> trashed.size
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .height(25.dp)
+                    .clip(CircleShape)
+                    .background(if (isSelected) accentColor.copy(alpha = 0.30f) else Color(0x1CFFFFFF))
+                    .border(
+                        0.85.dp,
+                        if (isSelected) accentColor.copy(alpha = 0.82f) else Color.White.copy(alpha = 0.18f),
+                        CircleShape
+                    )
+                    .clickable { onSelect(filter) }
+                    .padding(horizontal = 10.dp)
+                    .testTag("vault_filter_${filter.name.lowercase()}")
+            ) {
+                Text(
+                    text = if (filter == VaultFilter.VIDEOS && videosCount == 0) filter.label else "${filter.label} ($count)",
+                    color = if (isSelected) Color.White else IslandColors.TextSecondary,
+                    fontSize = 10.5.sp,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false
+                )
             }
         }
     }
