@@ -19,10 +19,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import com.example.island.DeadZoneGeometry
 import com.example.island.IslandActivity
 import com.example.island.IslandController
 import com.example.island.IslandMode
 import com.example.island.NotificationActionItem
+import com.example.island.OverlayWindowHost
 import com.example.notes.ClipboardMonitor
 import com.example.notifications.AppIconAccentEntity
 import com.example.notifications.ChannelInfoItem
@@ -39,8 +41,12 @@ import com.example.system.BatteryMonitor
 import com.example.system.BatteryUiState
 import com.example.system.CalendarEventSnapshot
 import com.example.system.CalendarMonitor
+import com.example.system.IslandSettings
+import com.example.system.PillStyle
 import com.example.system.TiltRotateMonitor
+import com.example.system.WhenIdleMode
 import com.example.ui.theme.IslandColors
+import com.example.ui.theme.LIQUID_EDGE_AGSL
 import com.example.ui.theme.LiveBackdropManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1081,5 +1087,89 @@ class Round7FollowUp4FeatureTest {
             monitor.stop()
             scope.cancel()
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Follow-up #7: Idle tap -> Medium -> Expanded, exact cutout touch bounds,
+    //               and expanded bend-glass shader visibility invariants
+    // -------------------------------------------------------------------------
+    @Test
+    fun `idle tap routes through medium before expanded while split still steps via line`() {
+        val controller = IslandController()
+        assertEquals(IslandMode.IDLE, controller.state.value.mode)
+
+        // First tap on idle pill opens medium view
+        controller.openFromPill(twoStageOpen = true)
+        assertEquals(IslandMode.MEDIUM, controller.state.value.mode)
+
+        // Second tap opens expanded view fully
+        controller.openFromPill(twoStageOpen = true)
+        assertEquals(IslandMode.EXPANDED, controller.state.value.mode)
+
+        // Single-stage open goes straight from IDLE -> EXPANDED
+        controller.collapseToIdle()
+        controller.openFromPill(twoStageOpen = false)
+        assertEquals(IslandMode.EXPANDED, controller.state.value.mode)
+    }
+
+    @Test
+    fun `touch window fallback bounds match exact drawn pill geometry across arbitrary cutouts`() {
+        val cutoutA = DeadZoneGeometry.fromSyntheticHole(
+            holeWidthDp = 24f,
+            holeHeightDp = 30f,
+            screenWidthDp = 360f,
+            screenHeightDp = 800f,
+            density = 3.0f,
+            holeTopDp = 12f
+        )
+        val settingsCam = IslandSettings(
+            whenIdleMode = WhenIdleMode.CAMERA_ONLY,
+            idleRingDiameterDp = 26f,
+            appleWidthIdlePill = false
+        )
+        val ringRect = OverlayWindowHost.computeFallbackTouchBoundsPx(
+            state = com.example.island.IslandState(mode = IslandMode.IDLE),
+            settings = settingsCam,
+            zone = cutoutA
+        )
+        // Exact 26dp x 26dp @ 3.0x = 78px x 78px (no 48dp floor or +12dp padding bloat)
+        assertEquals(78, ringRect.width())
+        assertEquals(78, ringRect.height())
+        assertEquals(30, ringRect.top) // (12 - 2) * 3.0
+
+        val settingsApple = settingsCam.copy(appleWidthIdlePill = true)
+        val appleRect = OverlayWindowHost.computeFallbackTouchBoundsPx(
+            state = com.example.island.IslandState(mode = IslandMode.IDLE),
+            settings = settingsApple,
+            zone = cutoutA
+        )
+        assertEquals((125f * 3f).toInt(), appleRect.width())
+        assertEquals((36f * 3f).toInt(), appleRect.height())
+
+        // Expanded & Hidden modes yield empty touch bounds (drawing window handles expanded directly)
+        val expandedRect = OverlayWindowHost.computeFallbackTouchBoundsPx(
+            state = com.example.island.IslandState(mode = IslandMode.EXPANDED),
+            settings = settingsCam,
+            zone = cutoutA
+        )
+        assertTrue(expandedRect.isEmpty)
+
+        val hiddenRect = OverlayWindowHost.computeFallbackTouchBoundsPx(
+            state = com.example.island.IslandState(mode = IslandMode.IDLE),
+            settings = settingsCam.copy(whenIdleMode = WhenIdleMode.HIDDEN),
+            zone = cutoutA
+        )
+        assertTrue(hiddenRect.isEmpty)
+    }
+
+    @Test
+    fun `expanded liquid glass shader scales rim width proportionally and keeps bend defaults`() {
+        assertTrue(LIQUID_EDGE_AGSL.contains("float rimWidth = clamp(minHalf * 0.16, 22.0, 58.0);"))
+        assertTrue(LIQUID_EDGE_AGSL.contains("float specBand = max(rimWidth * 0.45, 14.0);"))
+        assertTrue(LIQUID_EDGE_AGSL.contains("uniform float iBendScale;"))
+        assertTrue(LIQUID_EDGE_AGSL.contains("uniform float iChroma;"))
+        assertTrue(
+            IslandColors.glassAlphaRange(PillStyle.LIQUID_GLASS, 0.5f, false).first <= 0.34f
+        )
     }
 }

@@ -3,6 +3,7 @@ package com.example
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
@@ -11,9 +12,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.example.island.AlertKind
@@ -23,13 +27,25 @@ import com.example.island.ExclusionZone
 import com.example.island.ExpandedIslandCard
 import com.example.island.IslandActivity
 import com.example.island.IslandMode
+import com.example.island.IslandOverlayRoot
 import com.example.island.IslandState
 import com.example.island.MediumPillView
+import com.example.island.OverlayWindowHost
+import com.example.media.LocalIslandAnimatedVisibilityScope
+import com.example.media.LocalIslandSharedTransitionScope
 import com.example.media.MediaUiState
+import com.example.media.musicHeroSharedElementModifier
+import com.example.system.AnimationStyle
 import com.example.system.CompanionPosition
 import com.example.system.IslandSettings
 import com.example.system.IslandTab
+import com.example.system.PillStyle
 import com.example.system.TimerUiState
+import com.example.system.WhenIdleMode
+import com.example.ui.theme.DynamicIslandTheme
+import com.example.ui.theme.LiveBackdropSnapshot
+import com.example.ui.theme.LocalLiveBackdropSnapshot
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -37,6 +53,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import kotlin.math.abs
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36], qualifiers = "w412dp-h915dp-440dpi")
@@ -505,5 +522,220 @@ class CameraDeadZoneTest {
                 intersects
             )
         }
+    }
+
+    @Test
+    fun `idle pill tap expands to medium view and second tap expands fully on non-calibrated cutout`() {
+        val app = composeRule.activity.application as DynamicIslandApp
+        app.islandController.state.value.activityQueue.map { it.id }.forEach { app.islandController.removeActivity(it) }
+        app.islandController.collapseToIdle()
+
+        val densityVal = 3.0f
+        val screenWidthDp = 360f
+        val nonCalZone = DeadZoneGeometry.fromSyntheticHole(
+            holeWidthDp = 24f,
+            holeHeightDp = 30f,
+            screenWidthDp = screenWidthDp,
+            screenHeightDp = 800f,
+            density = densityVal,
+            holeTopDp = 12f
+        )
+        val idleSettings = IslandSettings(
+            islandEnabled = true,
+            whenIdleMode = WhenIdleMode.CAMERA_ONLY,
+            calibrationConfirmed = false,
+            twoStageOpen = true,
+            pillStyle = PillStyle.LIQUID_GLASS,
+            animationStyle = AnimationStyle.NONE,
+            cutoutWidthDp = 24f,
+            cutoutHeightDp = 30f,
+            idleRingDiameterDp = 28f
+        )
+        kotlinx.coroutines.runBlocking {
+            app.settingsRepository.update { idleSettings }
+        }
+
+        val capturedDrawnBounds = mutableListOf<android.graphics.Rect>()
+        composeRule.setContent {
+            DynamicIslandTheme(darkTheme = true, dynamicColor = false) {
+                CompositionLocalProvider(
+                    LocalDensity provides Density(densityVal, fontScale = 1f),
+                    LocalLiveBackdropSnapshot provides LiveBackdropSnapshot()
+                ) {
+                    Box(modifier = Modifier.width(screenWidthDp.dp).height(800.dp)) {
+                        IslandOverlayRoot(
+                            app = app,
+                            exclusionZone = nonCalZone,
+                            onRequestHaptic = {},
+                            onOpenAppSettings = {},
+                            onDrawnPillBoundsChanged = { rect ->
+                                if (!rect.isEmpty) {
+                                    capturedDrawnBounds.add(android.graphics.Rect(rect))
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        assertTrue("Expected drawn idle pill bounds callback to fire", capturedDrawnBounds.isNotEmpty())
+        val drawn = capturedDrawnBounds.last()
+        val expectedTouch = OverlayWindowHost.computeFallbackTouchBoundsPx(
+            state = app.islandController.state.value,
+            settings = idleSettings,
+            zone = nonCalZone
+        )
+        assertFalse("Expected non-empty touch window bounds", expectedTouch.isEmpty)
+        assertTrue(
+            "Touch window width ${expectedTouch.width()} must match drawn pill width ${drawn.width()}",
+            abs(drawn.width() - expectedTouch.width()) <= 1
+        )
+        assertTrue(
+            "Touch window height ${expectedTouch.height()} must match drawn pill height ${drawn.height()}",
+            abs(drawn.height() - expectedTouch.height()) <= 1
+        )
+        assertTrue(
+            "Touch window origin (${expectedTouch.left}, ${expectedTouch.top}) must match drawn (${drawn.left}, ${drawn.top})",
+            abs(drawn.left - expectedTouch.left) <= 1 && abs(drawn.top - expectedTouch.top) <= 1
+        )
+
+        // First tap on idle pill expands to MEDIUM view
+        composeRule.onNodeWithTag("idle_camera_ring", useUnmergedTree = true).assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(IslandMode.MEDIUM, app.islandController.state.value.mode)
+        composeRule.onNodeWithTag("medium_stage1_pill").assertIsDisplayed()
+
+        // Second tap on medium card opens EXPANDED view
+        composeRule.onNodeWithTag("medium_stage1_pill").performClick()
+        composeRule.waitForIdle()
+        assertEquals(IslandMode.EXPANDED, app.islandController.state.value.mode)
+        composeRule.onNodeWithTag("expanded_island_card").assertIsDisplayed()
+
+        app.islandController.collapseToIdle()
+        kotlinx.coroutines.runBlocking { app.settingsRepository.resetSettings() }
+    }
+
+    @Test
+    fun `shared transition scope music_hero_album_art and music_stage_art morph cleanly across compact line and expanded`() {
+        val app = composeRule.activity.application as DynamicIslandApp
+        app.islandController.state.value.activityQueue.map { it.id }.forEach { app.islandController.removeActivity(it) }
+        app.islandController.collapseToIdle()
+
+        val zone = DeadZoneGeometry.fromSyntheticHole(
+            holeWidthDp = 27f,
+            holeHeightDp = 34f,
+            screenWidthDp = 393f,
+            density = 2.75f
+        )
+        kotlinx.coroutines.runBlocking {
+            app.settingsRepository.update {
+                IslandSettings(
+                    islandEnabled = true,
+                    calibrationConfirmed = true,
+                    twoStageOpen = true,
+                    animationStyle = AnimationStyle.NONE,
+                    pillStyle = PillStyle.LIQUID_GLASS
+                )
+            }
+        }
+        app.islandController.upsertActivity(
+            IslandActivity.Music(
+                packageName = "com.spotify.music",
+                title = "Midnight City",
+                artist = "M83",
+                isPlaying = true,
+                positionMs = 42_000L,
+                durationMs = 243_000L
+            ),
+            autoShowCompact = true
+        )
+
+        var heroModifierAttachedCount = 0
+        var seenSharedScope = false
+        var seenAnimScope = false
+
+        composeRule.setContent {
+            DynamicIslandTheme(darkTheme = true, dynamicColor = false) {
+                CompositionLocalProvider(
+                    LocalDensity provides Density(2.75f, fontScale = 1f),
+                    LocalLiveBackdropSnapshot provides LiveBackdropSnapshot()
+                ) {
+                    // Verify musicHeroSharedElementModifier degrades safely outside SharedTransitionLayout
+                    assertEquals(Modifier, musicHeroSharedElementModifier("music_hero_album_art"))
+                    Box(modifier = Modifier.width(393.dp).height(873.dp)) {
+                        IslandOverlayRoot(
+                            app = app,
+                            exclusionZone = zone,
+                            onRequestHaptic = {},
+                            onOpenAppSettings = {}
+                        )
+                        // Probe SharedTransitionScope + AnimatedVisibilityScope wiring directly
+                        androidx.compose.animation.SharedTransitionLayout {
+                            val scope = this
+                            androidx.compose.animation.AnimatedContent(
+                                targetState = true,
+                                label = "test_hero_scope_probe"
+                            ) { _ ->
+                                CompositionLocalProvider(
+                                    LocalIslandSharedTransitionScope provides scope,
+                                    LocalIslandAnimatedVisibilityScope provides this
+                                ) {
+                                    seenSharedScope = LocalIslandSharedTransitionScope.current != null
+                                    seenAnimScope = LocalIslandAnimatedVisibilityScope.current != null
+                                    val mod = musicHeroSharedElementModifier("music_hero_album_art")
+                                    if (mod !== Modifier) heroModifierAttachedCount++
+                                    Box(modifier = mod.width(1.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 1: COMPACT pill with music_hero_album_art shared element key
+        composeRule.waitForIdle()
+        assertTrue("SharedTransitionLayout scope must be active", seenSharedScope)
+        assertTrue("AnimatedVisibilityScope must be active", seenAnimScope)
+        assertTrue("music_hero_album_art modifier must attach inside scopes", heroModifierAttachedCount > 0)
+        assertEquals(IslandMode.COMPACT, app.islandController.state.value.mode)
+        composeRule.onNodeWithTag("compact_pill_portrait", useUnmergedTree = true).assertIsDisplayed()
+
+        // Stage 2: COMPACT -> LINE pill with music_hero_album_art
+        composeRule.runOnUiThread {
+            app.islandController.openFromPill(twoStageOpen = true)
+        }
+        composeRule.waitForIdle()
+        assertEquals(IslandMode.LINE, app.islandController.state.value.mode)
+        composeRule.onNodeWithTag("line_stage1_pill").assertIsDisplayed()
+
+        // Stage 3: LINE -> EXPANDED Music panel with music_hero_album_art & music_stage_art
+        composeRule.runOnUiThread {
+            app.islandController.openFromPill(twoStageOpen = true, tab = IslandTab.MUSIC)
+        }
+        composeRule.waitForIdle()
+        assertEquals(IslandMode.EXPANDED, app.islandController.state.value.mode)
+        composeRule.onNodeWithTag("expanded_island_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("music_play_pause_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("music_knob_seekbar", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("music_lyrics_toggle").assertIsDisplayed()
+        composeRule.onNodeWithText("No Active Music Session", useUnmergedTree = true).assertIsDisplayed()
+
+        // Deck <-> Lyrics Focus morph via music_stage_art
+        composeRule.onNodeWithTag("music_lyrics_toggle").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("No synced lyrics for this track", useUnmergedTree = true).assertIsDisplayed()
+
+        // Toggle back to Deck stage cleanly
+        composeRule.onNodeWithTag("music_lyrics_toggle").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("No synced lyrics for this track", useUnmergedTree = true).assertDoesNotExist()
+        composeRule.onNodeWithTag("music_knob_seekbar", useUnmergedTree = true).assertIsDisplayed()
+
+        app.islandController.state.value.activityQueue.map { it.id }.forEach { app.islandController.removeActivity(it) }
+        app.islandController.collapseToIdle()
+        kotlinx.coroutines.runBlocking { app.settingsRepository.resetSettings() }
     }
 }

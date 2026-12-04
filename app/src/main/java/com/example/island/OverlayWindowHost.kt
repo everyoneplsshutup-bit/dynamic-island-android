@@ -67,6 +67,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.function.Consumer
+import kotlin.math.roundToInt
 
 /**
  * Reusable overlay window host used by [IslandService] (TYPE_ACCESSIBILITY_OVERLAY with fallback
@@ -108,6 +109,10 @@ class OverlayWindowHost(
     private var latestState: IslandState = IslandState()
     private var latestKeepAwake: Boolean = false
     private var attachedApp: DynamicIslandApp? = null
+    private val hostMeasuredZone = MutableStateFlow<ExclusionZone?>(null)
+    private var latestDrawnPillWindowRect: android.graphics.Rect? = null
+    private var isTouchGestureActive: Boolean = false
+    private var hasPendingTouchBoundsUpdate: Boolean = false
     private val liveCaptureHideHandler: (Boolean) -> Unit = { hidden ->
         setOverlayVisualHiddenForCapture(hidden)
     }
@@ -246,6 +251,10 @@ class OverlayWindowHost(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = cutoutMode
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+                isFitInsetsIgnoringVisibility = true
+            }
         }
         drawingParams = dParams
 
@@ -254,10 +263,18 @@ class OverlayWindowHost(
             setViewTreeViewModelStoreOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
             setOnDragListener(dragListener)
+            setOnApplyWindowInsetsListener { v, insets ->
+                val measured = DeadZoneGeometry.measureLive(uiCtx, latestSettings, insets)
+                hostMeasuredZone.value = measured
+                updateTouchWindowBounds(latestState, latestSettings, measured, force = true)
+                v.onApplyWindowInsets(insets)
+            }
             setContent {
                 val liveZone by liveExclusionZone.collectAsState()
+                val hostZone by hostMeasuredZone.collectAsState()
                 val blurSupported by crossWindowBlurSupported.collectAsState()
                 val liveBackdrop by app.liveBackdropManager.snapshot.collectAsState()
+                val resolvedZone = hostZone ?: liveZone ?: DeadZoneGeometry.measureLive(uiCtx, latestSettings)
                 DynamicIslandTheme(darkTheme = true, dynamicColor = false) {
                     Box(modifier = Modifier.fillMaxSize()) {
                         CompositionLocalProvider(
@@ -266,7 +283,7 @@ class OverlayWindowHost(
                         ) {
                             IslandOverlayRoot(
                                 app = app,
-                                exclusionZone = liveZone ?: DeadZoneGeometry.measureLive(uiCtx, latestSettings),
+                                exclusionZone = resolvedZone,
                                 crossWindowBlurSupported = blurSupported,
                                 pullDownProgressProvider = { pullDownFractionState.floatValue },
                                 isPillPressedProvider = { pillPressedState.value },
@@ -279,6 +296,9 @@ class OverlayWindowHost(
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                     }
                                     runCatching { serviceContext.startActivity(i) }
+                                },
+                                onDrawnPillBoundsChanged = { rect ->
+                                    handleDrawnPillBoundsChanged(rect)
                                 }
                             )
                         }
@@ -288,20 +308,30 @@ class OverlayWindowHost(
         }
         drawingComposeView = composeView
 
+        val initialTouchBounds = computeFallbackTouchBoundsPx(
+            state = latestState,
+            settings = latestSettings,
+            zone = hostMeasuredZone.value ?: liveExclusionZone.value ?: DeadZoneGeometry.measureLive(uiCtx, latestSettings)
+        )
         val tParams = WindowManager.LayoutParams(
-            (136 * density).toInt(),
-            (48 * density).toInt(),
+            initialTouchBounds.width().coerceAtLeast((26 * density).roundToInt().coerceAtLeast(1)),
+            initialTouchBounds.height().coerceAtLeast((26 * density).roundToInt().coerceAtLeast(1)),
             windowType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            x = 0
-            y = (4 * density).toInt()
+            gravity = Gravity.TOP or Gravity.START
+            x = initialTouchBounds.left
+            y = initialTouchBounds.top
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = cutoutMode
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+                isFitInsetsIgnoringVisibility = true
             }
         }
         touchParams = tParams
@@ -383,8 +413,13 @@ class OverlayWindowHost(
         })
 
         val invisibleTouch = View(uiCtx).apply {
-            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            isClickable = true
+            setBackgroundColor(android.graphics.Color.argb(1, 0, 0, 0))
             setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> isTouchGestureActive = true
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> isTouchGestureActive = false
+                }
                 val detectorHandled = gestureDetector.onTouchEvent(event)
                 if (!latestState.isSelectModeActive) {
                     when (event.actionMasked) {
@@ -538,6 +573,13 @@ class OverlayWindowHost(
                         }
                     }
                 }
+                if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    isTouchGestureActive = false
+                    if (hasPendingTouchBoundsUpdate) {
+                        hasPendingTouchBoundsUpdate = false
+                        updateTouchWindowBounds(latestState, latestSettings, hostMeasuredZone.value ?: liveExclusionZone.value, force = true)
+                    }
+                }
                 true
             }
             setOnDragListener(dragListener)
@@ -560,7 +602,8 @@ class OverlayWindowHost(
             app.liveBackdropManager.registerOverlayHideHandler(liveCaptureHideHandler)
             registerBlurListener(wm)
             _isAttached.value = true
-            updateLayout(latestState, latestSettings, latestKeepAwake, liveExclusionZone.value, forceTouch = true)
+            composeView.requestApplyInsets()
+            updateLayout(latestState, latestSettings, latestKeepAwake, hostMeasuredZone.value ?: liveExclusionZone.value, forceTouch = true)
         }
         return added
     }
@@ -608,6 +651,10 @@ class OverlayWindowHost(
         holdProgressState.floatValue = 0f
         dragOffsetXState.floatValue = 0f
         dragOffsetYState.floatValue = 0f
+        hostMeasuredZone.value = null
+        latestDrawnPillWindowRect = null
+        isTouchGestureActive = false
+        hasPendingTouchBoundsUpdate = false
         unregisterBlurListener()
         val wm = windowManager
         if (wm != null) {
@@ -711,17 +758,39 @@ class OverlayWindowHost(
         }
     }
 
+    private fun handleDrawnPillBoundsChanged(windowRect: android.graphics.Rect) {
+        val prev = latestDrawnPillWindowRect
+        if (prev != null && prev == windowRect) return
+        latestDrawnPillWindowRect = android.graphics.Rect(windowRect)
+        if (!_isAttached.value) return
+        if (isTouchGestureActive) {
+            hasPendingTouchBoundsUpdate = true
+            return
+        }
+        updateTouchWindowBounds(
+            state = latestState,
+            settings = latestSettings,
+            zoneInput = hostMeasuredZone.value ?: liveExclusionZone.value
+        )
+    }
+
     private fun updateTouchWindowBounds(
         state: IslandState,
         settings: IslandSettings,
         zoneInput: ExclusionZone?,
         force: Boolean = false
     ) {
+        if (isTouchGestureActive && !force) {
+            hasPendingTouchBoundsUpdate = true
+            return
+        }
         val wm = windowManager ?: return
         val view = touchView ?: return
         val params = touchParams ?: return
-        val zone = zoneInput ?: DeadZoneGeometry.measureLive(serviceContext, settings)
-        val density = zone.density
+        val zone = hostMeasuredZone.value
+            ?: zoneInput
+            ?: liveExclusionZone.value
+            ?: DeadZoneGeometry.measureLive(drawingComposeView?.context ?: serviceContext, settings)
 
         if (!settings.islandEnabled && !state.isCalibrationPreview) {
             if (lastTouchSignature != "DISABLED") {
@@ -755,7 +824,13 @@ class OverlayWindowHost(
             state.mode == IslandMode.LINE ||
             state.ocrSelection != null ||
             state.isFlashlightCardOpen ||
-            state.approvalPrompt != null
+            state.approvalPrompt != null ||
+            (state.isLandscapeHidden && !state.isCalibrationPreview) ||
+            (state.isDeviceLocked && settings.lockScreenPreset == com.example.system.LockScreenPreset.HIDDEN) ||
+            (state.mode == IslandMode.IDLE &&
+                settings.whenIdleMode == WhenIdleMode.HIDDEN &&
+                !state.isCalibrationPreview &&
+                !state.isDragOverIsland)
 
         if (hideTouchWindow) {
             val sig = "GONE"
@@ -766,74 +841,48 @@ class OverlayWindowHost(
             return
         }
 
-        val isMusicPrimary = state.primaryActivity is IslandActivity.Music && state.mode == IslandMode.COMPACT
-        val metrics = if (isMusicPrimary) {
-            DeadZoneGeometry.musicCompactPillMetrics(zone.holeWidthDp, zone.holeHeightDp, zone.isLandscape)
-        } else {
-            DeadZoneGeometry.compactLineMetrics(
-                holeWidthDp = zone.holeWidthDp,
-                holeHeightDp = zone.holeHeightDp,
-                isLandscape = zone.isLandscape,
-                slotWidthDp = settings.pillSizePreset.slotWidthDp
+        val drawn = latestDrawnPillWindowRect
+        val dView = drawingComposeView
+        val resolvedRect = if (drawn != null && !drawn.isEmpty && dView != null && dView.isAttachedToWindow) {
+            val loc = IntArray(2)
+            dView.getLocationOnScreen(loc)
+            android.graphics.Rect(
+                loc[0] + drawn.left,
+                loc[1] + drawn.top,
+                loc[0] + drawn.right,
+                loc[1] + drawn.bottom
             )
-        }
-        val idleCameraMetrics = DeadZoneGeometry.idleCameraPillMetrics(
-            holeWidthDp = zone.holeWidthDp,
-            holeHeightDp = zone.holeHeightDp,
-            appleWidth = settings.appleWidthIdlePill,
-            ringDiameterDp = settings.idleRingDiameterDp
-        )
-
-        if (!zone.isLandscape) {
-            val idleWidthDp = when (settings.whenIdleMode) {
-                WhenIdleMode.INFO_PILL -> metrics.totalWidthDp
-                WhenIdleMode.CAMERA_ONLY -> idleCameraMetrics.widthDp.coerceAtLeast(48f)
-                WhenIdleMode.HIDDEN -> 48f
-            }
-            val pillWidthDp = when (state.mode) {
-                IslandMode.IDLE -> idleWidthDp
-                IslandMode.COMPACT -> metrics.totalWidthDp
-                IslandMode.LINE -> DeadZoneGeometry.LINE_WIDTH_DP
-                IslandMode.SPLIT -> metrics.totalWidthDp + 48f
-                IslandMode.MEDIUM -> DeadZoneGeometry.MEDIUM_MAX_WIDTH_DP
-                IslandMode.EXPANDED -> DeadZoneGeometry.FULL_MAX_WIDTH_DP
-            }
-            val touchW = ((pillWidthDp + 12f) * density).toInt()
-            val touchH = ((metrics.pillHeightDp + 12f).coerceAtLeast(48f) * density).toInt()
-            val targetX = ((zone.cutoutRectPx.centerX() - zone.screenWidthPx / 2f)).toInt()
-            val targetY = (zone.cutoutRectPx.top - (2f * density).toInt()).coerceAtLeast(0)
-
-            val sig = "PORTRAIT:$touchW:$touchH:$targetX:$targetY"
-            if (!force && lastTouchSignature == sig) return
-            lastTouchSignature = sig
-
-            params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            params.width = touchW
-            params.height = touchH
-            params.x = targetX
-            params.y = targetY
         } else {
-            val verticalLenDp = when (state.mode) {
-                IslandMode.IDLE -> (zone.holeHeightDp + 44f).coerceAtLeast(64f)
-                else -> metrics.totalWidthDp
-            }
-            val touchW = ((metrics.pillHeightDp + 12f).coerceAtLeast(48f) * density).toInt()
-            val touchH = ((verticalLenDp + 16f) * density).toInt()
-            val targetX = if (zone.isRightEdgeInLandscape) 0 else (zone.cutoutRectPx.left).coerceAtLeast(0)
-            val targetY = (zone.cutoutRectPx.centerY() - zone.screenHeightPx / 2f).toInt()
-
-            val sig = "LANDSCAPE:${zone.isRightEdgeInLandscape}:$touchW:$touchH:$targetX:$targetY"
-            if (!force && lastTouchSignature == sig) return
-            lastTouchSignature = sig
-
-            params.gravity = (if (zone.isRightEdgeInLandscape) Gravity.END else Gravity.START) or Gravity.CENTER_VERTICAL
-            params.width = touchW
-            params.height = touchH
-            params.x = targetX
-            params.y = targetY
+            computeFallbackTouchBoundsPx(state, settings, zone)
         }
 
-        view.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        if (resolvedRect.isEmpty) {
+            val sig = "EMPTY"
+            if (!force && lastTouchSignature == sig) return
+            lastTouchSignature = sig
+            view.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            view.visibility = View.GONE
+            return
+        }
+
+        val sig = "EXACT:${resolvedRect.left}:${resolvedRect.top}:${resolvedRect.right}:${resolvedRect.bottom}"
+        if (!force && lastTouchSignature == sig) return
+        lastTouchSignature = sig
+
+        params.gravity = Gravity.TOP or Gravity.START
+        params.x = resolvedRect.left
+        params.y = resolvedRect.top
+        params.width = resolvedRect.width().coerceAtLeast(1)
+        params.height = resolvedRect.height().coerceAtLeast(1)
+        params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            params.fitInsetsTypes = 0
+            params.isFitInsetsIgnoringVisibility = true
+        }
+        view.setBackgroundColor(android.graphics.Color.argb(1, 0, 0, 0))
         view.visibility = View.VISIBLE
         runCatching { wm.updateViewLayout(view, params) }
     }
@@ -989,6 +1038,118 @@ class OverlayWindowHost(
         fun onDestroy() {
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
             store.clear()
+        }
+    }
+
+    companion object {
+        /**
+         * Computes the exact drawn pill screen bounds (Gravity.TOP | Gravity.START pixels)
+         * matching [IslandOverlayRoot] layout anchor & metrics with zero extra bloat padding.
+         */
+        fun computeFallbackTouchBoundsPx(
+            state: IslandState,
+            settings: IslandSettings,
+            zone: ExclusionZone
+        ): android.graphics.Rect {
+            if (!settings.islandEnabled && !state.isCalibrationPreview) return android.graphics.Rect()
+            if (state.isLandscapeHidden && !state.isCalibrationPreview) return android.graphics.Rect()
+            if (state.isDeviceLocked && settings.lockScreenPreset == com.example.system.LockScreenPreset.HIDDEN) {
+                return android.graphics.Rect()
+            }
+            if (state.mode == IslandMode.EXPANDED || state.mode == IslandMode.MEDIUM || state.mode == IslandMode.LINE) {
+                return android.graphics.Rect()
+            }
+            val isIdleVisible = settings.whenIdleMode != WhenIdleMode.HIDDEN ||
+                state.isCalibrationPreview ||
+                state.isDragOverIsland
+            if (state.mode == IslandMode.IDLE && !isIdleVisible) {
+                return android.graphics.Rect()
+            }
+
+            val density = zone.density.coerceAtLeast(1f)
+            val holeW = zone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
+            val holeH = zone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
+
+            val compactMetrics = if (state.primaryActivity is IslandActivity.Music && state.mode == IslandMode.COMPACT) {
+                DeadZoneGeometry.musicCompactPillMetrics(holeW, holeH, zone.isLandscape)
+            } else {
+                DeadZoneGeometry.compactLineMetrics(
+                    holeWidthDp = holeW,
+                    holeHeightDp = holeH,
+                    isLandscape = zone.isLandscape,
+                    slotWidthDp = settings.pillSizePreset.slotWidthDp
+                )
+            }
+
+            val widthDp: Float
+            val heightDp: Float
+            when (state.mode) {
+                IslandMode.IDLE -> {
+                    if (settings.whenIdleMode == WhenIdleMode.INFO_PILL && !state.isCalibrationPreview) {
+                        val infoMetrics = DeadZoneGeometry.compactSlotMetrics(
+                            holeWidthDp = holeW,
+                            holeHeightDp = holeH,
+                            isLandscape = zone.isLandscape,
+                            slotWidthDp = settings.pillSizePreset.slotWidthDp
+                        )
+                        if (infoMetrics.isVerticalLandscape) {
+                            widthDp = infoMetrics.pillHeightDp
+                            heightDp = infoMetrics.totalWidthDp
+                        } else {
+                            widthDp = infoMetrics.totalWidthDp
+                            heightDp = infoMetrics.pillHeightDp
+                        }
+                    } else {
+                        val idleCamera = DeadZoneGeometry.idleCameraPillMetrics(
+                            holeWidthDp = holeW,
+                            holeHeightDp = holeH,
+                            appleWidth = settings.appleWidthIdlePill,
+                            ringDiameterDp = settings.idleRingDiameterDp
+                        )
+                        widthDp = idleCamera.widthDp
+                        heightDp = idleCamera.heightDp
+                    }
+                }
+                IslandMode.COMPACT -> {
+                    if (compactMetrics.isVerticalLandscape) {
+                        widthDp = compactMetrics.pillHeightDp
+                        heightDp = compactMetrics.totalWidthDp
+                    } else {
+                        widthDp = compactMetrics.totalWidthDp
+                        heightDp = compactMetrics.pillHeightDp
+                    }
+                }
+                IslandMode.SPLIT -> {
+                    val hasCompanion = state.secondaryActivity != null
+                    if (compactMetrics.isVerticalLandscape) {
+                        widthDp = compactMetrics.pillHeightDp
+                        heightDp = compactMetrics.totalWidthDp + if (hasCompanion) 8f + compactMetrics.pillHeightDp else 0f
+                    } else {
+                        widthDp = compactMetrics.totalWidthDp + if (hasCompanion) 8f + compactMetrics.pillHeightDp else 0f
+                        heightDp = compactMetrics.pillHeightDp
+                    }
+                }
+                else -> return android.graphics.Rect()
+            }
+
+            val wPx = (widthDp * density).roundToInt().coerceAtLeast(1)
+            val hPx = (heightDp * density).roundToInt().coerceAtLeast(1)
+            return if (!zone.isLandscape) {
+                val centerXPx = zone.cutoutRectDp.centerX * density
+                val topYPx = (zone.cutoutRectDp.top - 2f).coerceAtLeast(0f) * density
+                val left = (centerXPx - wPx / 2f).roundToInt().coerceAtLeast(0)
+                val top = topYPx.roundToInt().coerceAtLeast(0)
+                android.graphics.Rect(left, top, left + wPx, top + hPx)
+            } else {
+                val insetPx = (4f * density).roundToInt()
+                val left = if (zone.isRightEdgeInLandscape) {
+                    (zone.screenWidthPx - insetPx - wPx).coerceAtLeast(0)
+                } else {
+                    insetPx
+                }
+                val top = ((zone.screenHeightPx - hPx) / 2f).roundToInt().coerceAtLeast(0)
+                android.graphics.Rect(left, top, left + wPx, top + hPx)
+            }
         }
     }
 }

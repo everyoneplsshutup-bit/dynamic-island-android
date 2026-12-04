@@ -305,10 +305,10 @@ class IslandController(
 
     fun openFromPill(twoStageOpen: Boolean, tab: IslandTab? = null) {
         val currentMode = _state.value.mode
-        if (twoStageOpen && (currentMode == IslandMode.IDLE || currentMode == IslandMode.COMPACT || currentMode == IslandMode.SPLIT)) {
-            expandToLine(tab)
-        } else {
-            expand(tab)
+        when {
+            twoStageOpen && currentMode == IslandMode.IDLE -> expandToMedium(tab)
+            twoStageOpen && (currentMode == IslandMode.COMPACT || currentMode == IslandMode.SPLIT) -> expandToLine(tab)
+            else -> expand(tab)
         }
     }
 

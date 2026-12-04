@@ -280,8 +280,20 @@ private fun DrawScope.drawMorphCapsuleChrome(
 
     val isLiquid = effectiveStyle == PillStyle.LIQUID_GLASS
     val d = glassDensity.coerceIn(0f, 1f)
-    val targetBaseAlpha = if (isLiquid) (0.16f + d * 0.16f).coerceIn(0.16f, 0.34f) else (0.68f + d * 0.20f).coerceIn(0.68f, 0.88f)
-    val obsidianUnderlayAlpha = if (isLiquid) (0.34f * (1f - g) + targetBaseAlpha * g) else (0.94f * (1f - g) + targetBaseAlpha * g)
+    val liveBackdropUsable = isLiquid &&
+        !reduceGlass &&
+        liveBackdrop?.isUsableAt(android.os.SystemClock.elapsedRealtime()) == true
+    val targetBaseAlpha = when {
+        liveBackdropUsable -> (0.10f + d * 0.10f).coerceIn(0.10f, 0.20f)
+        isLiquid -> (0.16f + d * 0.16f).coerceIn(0.16f, 0.34f)
+        else -> (0.68f + d * 0.20f).coerceIn(0.68f, 0.88f)
+    }
+    val obsidianUnderlayAlpha = if (isLiquid) {
+        val fallbackAlpha = if (liveBackdropUsable) 0.20f else 0.34f
+        fallbackAlpha * (1f - g) + targetBaseAlpha * g
+    } else {
+        0.94f * (1f - g) + targetBaseAlpha * g
+    }
     val underlayColor = if (isLiquid) Color(0xFF1A2230) else IslandColors.PillBlack
 
     // For LIQUID_GLASS: refract ONLY the live MediaProjection background bitmap behind the pill,
@@ -313,7 +325,7 @@ private fun DrawScope.drawMorphCapsuleChrome(
                 colors = listOf(
                     Color.White.copy(alpha = (if (isLiquid) 0.10f else 0.11f) * g),
                     Color.White.copy(alpha = 0.02f * g),
-                    Color.Black.copy(alpha = (if (isLiquid) 0.10f else 0.06f) * g)
+                    Color.Black.copy(alpha = (if (isLiquid) 0.08f else 0.06f) * g)
                 ),
                 startY = 0f,
                 endY = h
@@ -322,6 +334,26 @@ private fun DrawScope.drawMorphCapsuleChrome(
             size = Size(w, h),
             cornerRadius = corner
         )
+        // Curved inner lens bevel ring on medium/expanded Liquid Glass panels
+        if (isLiquid && h > 100f) {
+            val insetPx = 2.5f.dp.toPx()
+            val innerR = (r - insetPx).coerceAtLeast(0f)
+            drawRoundRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = 0.24f * g),
+                        Color.Transparent,
+                        accentColor.copy(alpha = 0.14f * g)
+                    ),
+                    startY = insetPx,
+                    endY = h - insetPx
+                ),
+                topLeft = Offset(left + insetPx, insetPx),
+                size = Size((w - insetPx * 2f).coerceAtLeast(1f), (h - insetPx * 2f).coerceAtLeast(1f)),
+                cornerRadius = CornerRadius(innerR, innerR),
+                style = Stroke(width = 1.4f.dp.toPx())
+            )
+        }
     }
 
     val borderBrush = if (isHighlighted) {
@@ -329,9 +361,9 @@ private fun DrawScope.drawMorphCapsuleChrome(
     } else {
         Brush.verticalGradient(
             colors = listOf(
-                Color.White.copy(alpha = 0.24f + (if (isLiquid) 0.40f else 0.16f) * g),
-                Color.White.copy(alpha = 0.10f + (if (isLiquid) 0.14f else 0.08f) * g),
-                accentColor.copy(alpha = (if (isLiquid) 0.28f else 0.16f) * g + 0.06f)
+                Color.White.copy(alpha = 0.24f + (if (isLiquid) 0.44f else 0.16f) * g),
+                Color.White.copy(alpha = 0.10f + (if (isLiquid) 0.16f else 0.08f) * g),
+                accentColor.copy(alpha = (if (isLiquid) 0.30f else 0.16f) * g + 0.06f)
             ),
             startY = 0f,
             endY = h
@@ -342,7 +374,7 @@ private fun DrawScope.drawMorphCapsuleChrome(
         topLeft = Offset(left, 0f),
         size = Size(w, h),
         cornerRadius = corner,
-        style = Stroke(width = (if (isHighlighted) 1.5f else if (isLiquid) 1.15f else 0.9f).dp.toPx())
+        style = Stroke(width = (if (isHighlighted) 1.5f else if (isLiquid) 1.25f else 0.9f).dp.toPx())
     )
 }
 
@@ -393,7 +425,8 @@ fun IslandOverlayRoot(
     dragOffsetYProvider: () -> Float = { 0f },
     holdProgressProvider: () -> Float = { 0f },
     onRequestHaptic: () -> Unit,
-    onOpenAppSettings: () -> Unit
+    onOpenAppSettings: () -> Unit,
+    onDrawnPillBoundsChanged: (android.graphics.Rect) -> Unit = {}
 ) {
     val state by app.islandController.state.collectAsState()
     val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
@@ -757,135 +790,133 @@ fun IslandOverlayRoot(
         } else {
             0.dp
         }
-        val appleInteractiveGestureModifier = if (state.mode != IslandMode.IDLE) {
-            Modifier.pointerInput(state.mode, settings.swipeUpDismissEnabled, settings.twoStageOpen) {
-                val snapSpec = MotionTokens.appleRubberSnapBackSpec<Float>(durationScale)
-                val touchSlopPx = viewConfig.touchSlop
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    var totalDx = 0f
-                    var totalDy = 0f
-                    var dragging = false
-                    var holdTriggered = false
-                    var crossedUpDetent = false
-                    var crossedDownDetent = false
-                    val isLargeExpanded = state.mode == IslandMode.EXPANDED
+        val appleInteractiveGestureModifier = Modifier.pointerInput(state.mode, settings.swipeUpDismissEnabled, settings.twoStageOpen) {
+            val snapSpec = MotionTokens.appleRubberSnapBackSpec<Float>(durationScale)
+            val touchSlopPx = viewConfig.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                var totalDx = 0f
+                var totalDy = 0f
+                var dragging = false
+                var holdTriggered = false
+                var crossedUpDetent = false
+                var crossedDownDetent = false
+                val isLargeExpanded = state.mode == IslandMode.EXPANDED
 
-                    val holdJob = gestureScope.launch {
-                        delay(MotionTokens.HOLD_BLOOM_DELAY_MS)
-                        val steps = 22
-                        for (i in 1..steps) {
-                            if (!isActive || dragging) break
-                            val lin = i.toFloat() / steps.toFloat()
-                            val eased = 1f - (1f - lin) * (1f - lin) * (1f - lin)
-                            localHoldProgress.snapTo(eased)
-                            delay(8L)
-                        }
-                        if (isActive && !dragging && (state.mode == IslandMode.LINE || state.mode == IslandMode.MEDIUM)) {
-                            holdTriggered = true
-                            onRequestHaptic()
-                            app.islandController.expand()
-                            localHoldProgress.animateTo(0f, MotionTokens.appleDetentPopSpec(durationScale))
-                        }
+                val holdJob = gestureScope.launch {
+                    delay(MotionTokens.HOLD_BLOOM_DELAY_MS)
+                    val steps = 22
+                    for (i in 1..steps) {
+                        if (!isActive || dragging) break
+                        val lin = i.toFloat() / steps.toFloat()
+                        val eased = 1f - (1f - lin) * (1f - lin) * (1f - lin)
+                        localHoldProgress.snapTo(eased)
+                        delay(8L)
                     }
+                    if (isActive && !dragging && (state.mode == IslandMode.IDLE || state.mode == IslandMode.LINE || state.mode == IslandMode.MEDIUM)) {
+                        holdTriggered = true
+                        onRequestHaptic()
+                        if (state.mode == IslandMode.IDLE) {
+                            app.islandController.openFromPill(settings.twoStageOpen)
+                        } else {
+                            app.islandController.expand()
+                        }
+                        localHoldProgress.animateTo(0f, MotionTokens.appleDetentPopSpec(durationScale))
+                    }
+                }
 
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
-                        if (change == null || !change.pressed) break
-                        if (change.isConsumed) {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                    if (change == null || !change.pressed) break
+                    if (change.isConsumed) {
+                        holdJob.cancel()
+                        continue
+                    }
+                    val delta = change.positionChange()
+                    totalDx += delta.x
+                    totalDy += delta.y
+                    val dist = kotlin.math.hypot(totalDx, totalDy)
+                    if (!dragging && dist > touchSlopPx) {
+                        val verticalDominates = abs(totalDy) >= abs(totalDx)
+                        if (!isLargeExpanded || verticalDominates) {
+                            dragging = true
                             holdJob.cancel()
-                            continue
-                        }
-                        val delta = change.positionChange()
-                        totalDx += delta.x
-                        totalDy += delta.y
-                        val dist = kotlin.math.hypot(totalDx, totalDy)
-                        if (!dragging && dist > touchSlopPx) {
-                            val verticalDominates = abs(totalDy) >= abs(totalDx)
-                            if (!isLargeExpanded || verticalDominates) {
-                                dragging = true
-                                holdJob.cancel()
-                                if (localHoldProgress.value > 0f) {
-                                    gestureScope.launch { localHoldProgress.animateTo(0f, snapSpec) }
-                                }
-                            } else {
-                                holdJob.cancel()
+                            if (localHoldProgress.value > 0f) {
+                                gestureScope.launch { localHoldProgress.animateTo(0f, snapSpec) }
                             }
-                        }
-                        if (dragging) {
-                            val dxDp = totalDx / densityPx
-                            val dyDp = totalDy / densityPx
-                            val maxX = if (isLargeExpanded) 16f else 26f
-                            val maxDown = if (isLargeExpanded) 28f else 38f
-                            val maxUp = if (isLargeExpanded) 22f else 24f
-                            gestureScope.launch {
-                                localDragX.snapTo(MotionTokens.rubberBandDrag(dxDp, maxX))
-                                localDragY.snapTo(MotionTokens.rubberBandDrag(dyDp, if (dyDp >= 0f) maxDown else maxUp))
-                                if (!isLargeExpanded && dyDp > 6f) {
-                                    localPullProgress.snapTo((dyDp / 76f).coerceIn(0f, 1f))
-                                } else if (dyDp <= 0f) {
-                                    localPullProgress.snapTo(0f)
-                                }
-                            }
-                            if (dyDp <= -24f && !crossedUpDetent && settings.swipeUpDismissEnabled) {
-                                crossedUpDetent = true
-                                onRequestHaptic()
-                            }
-                            if (!isLargeExpanded && dyDp >= 34f && !crossedDownDetent) {
-                                crossedDownDetent = true
-                                onRequestHaptic()
-                            }
-                            if (abs(totalDy) > touchSlopPx) {
-                                change.consume()
-                            }
+                        } else {
+                            holdJob.cancel()
                         }
                     }
-
-                    holdJob.cancel()
-                    val finalDyDp = totalDy / densityPx
-                    if (dragging && !holdTriggered) {
-                        if (settings.swipeUpDismissEnabled && finalDyDp <= -24f) {
-                            onRequestHaptic()
-                            when (state.mode) {
-                                IslandMode.EXPANDED, IslandMode.MEDIUM, IslandMode.LINE -> app.islandController.collapse()
-                                IslandMode.COMPACT, IslandMode.SPLIT -> {
-                                    val p = state.primaryActivity
-                                    if (p is IslandActivity.NotificationPreview || p is IslandActivity.Alert) {
-                                        app.islandController.dismissActiveNotification()
-                                    } else {
-                                        app.islandController.collapseToIdle()
-                                    }
-                                }
-                                IslandMode.IDLE -> Unit
+                    if (dragging) {
+                        val dxDp = totalDx / densityPx
+                        val dyDp = totalDy / densityPx
+                        val maxX = if (isLargeExpanded) 16f else 26f
+                        val maxDown = if (isLargeExpanded) 28f else 38f
+                        val maxUp = if (isLargeExpanded) 22f else 24f
+                        gestureScope.launch {
+                            localDragX.snapTo(MotionTokens.rubberBandDrag(dxDp, maxX))
+                            localDragY.snapTo(MotionTokens.rubberBandDrag(dyDp, if (dyDp >= 0f) maxDown else maxUp))
+                            if (!isLargeExpanded && dyDp > 6f) {
+                                localPullProgress.snapTo((dyDp / 76f).coerceIn(0f, 1f))
+                            } else if (dyDp <= 0f) {
+                                localPullProgress.snapTo(0f)
                             }
-                        } else if (!isLargeExpanded && finalDyDp >= 34f) {
-                            onRequestHaptic()
-                            app.islandController.expand()
                         }
-                    }
-
-                    gestureScope.launch {
-                        if (localDragX.value != 0f) launch { localDragX.animateTo(0f, snapSpec) }
-                        if (localDragY.value != 0f) launch { localDragY.animateTo(0f, snapSpec) }
-                        if (localPullProgress.value != 0f) launch { localPullProgress.animateTo(0f, snapSpec) }
-                        if (localHoldProgress.value != 0f) launch {
-                            localHoldProgress.animateTo(0f, MotionTokens.appleHoldBloomSpec(durationScale))
+                        if (dyDp <= -24f && !crossedUpDetent && settings.swipeUpDismissEnabled) {
+                            crossedUpDetent = true
+                            onRequestHaptic()
+                        }
+                        if (!isLargeExpanded && dyDp >= 34f && !crossedDownDetent) {
+                            crossedDownDetent = true
+                            onRequestHaptic()
+                        }
+                        if (abs(totalDy) > touchSlopPx) {
+                            change.consume()
                         }
                     }
                 }
+
+                holdJob.cancel()
+                val finalDyDp = totalDy / densityPx
+                if (dragging && !holdTriggered) {
+                    if (settings.swipeUpDismissEnabled && finalDyDp <= -24f) {
+                        onRequestHaptic()
+                        when (state.mode) {
+                            IslandMode.EXPANDED, IslandMode.MEDIUM, IslandMode.LINE -> app.islandController.collapse()
+                            IslandMode.COMPACT, IslandMode.SPLIT -> {
+                                val p = state.primaryActivity
+                                if (p is IslandActivity.NotificationPreview || p is IslandActivity.Alert) {
+                                    app.islandController.dismissActiveNotification()
+                                } else {
+                                    app.islandController.collapseToIdle()
+                                }
+                            }
+                            IslandMode.IDLE -> Unit
+                        }
+                    } else if (!isLargeExpanded && finalDyDp >= 34f) {
+                        onRequestHaptic()
+                        app.islandController.expand()
+                    }
+                }
+
+                gestureScope.launch {
+                    if (localDragX.value != 0f) launch { localDragX.animateTo(0f, snapSpec) }
+                    if (localDragY.value != 0f) launch { localDragY.animateTo(0f, snapSpec) }
+                    if (localPullProgress.value != 0f) launch { localPullProgress.animateTo(0f, snapSpec) }
+                    if (localHoldProgress.value != 0f) launch {
+                        localHoldProgress.animateTo(0f, MotionTokens.appleHoldBloomSpec(durationScale))
+                    }
+                }
             }
-        } else {
-            Modifier
         }
 
         val liveBackdrop = LocalLiveBackdropSnapshot.current
         val liquidPainter = remember {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) ReusableLiquidRefractionPainter() else null
         }
-        var expandedOriginPx by remember { mutableStateOf(Offset.Zero) }
-        var mediumOriginPx by remember { mutableStateOf(Offset.Zero) }
-        var lineOriginPx by remember { mutableStateOf(Offset.Zero) }
+        var morphOriginPx by remember { mutableStateOf(Offset.Zero) }
 
         @OptIn(ExperimentalSharedTransitionApi::class)
         val stageKey = when {
@@ -896,6 +927,17 @@ fun IslandOverlayRoot(
             state.mode == IslandMode.IDLE -> 4
             else -> 5
         }
+        val isOpenChromeStage = stageKey == 1 || stageKey == 2 || stageKey == 3
+        val isIdleVisible = settings.whenIdleMode != WhenIdleMode.HIDDEN || state.isCalibrationPreview || state.isDragOverIsland
+        if (stageKey != 0 && stageKey != 4 && stageKey != 5) {
+            androidx.compose.runtime.SideEffect {
+                onDrawnPillBoundsChanged(android.graphics.Rect())
+            }
+        } else if ((stageKey == 0 || stageKey == 4) && !isIdleVisible) {
+            androidx.compose.runtime.SideEffect {
+                onDrawnPillBoundsChanged(android.graphics.Rect())
+            }
+        }
 
         @OptIn(ExperimentalSharedTransitionApi::class)
         SharedTransitionLayout(
@@ -905,353 +947,370 @@ fun IslandOverlayRoot(
                 .then(appleInteractiveGestureModifier)
         ) {
             val sharedScope = this
-            AnimatedContent(
-                targetState = stageKey,
-                transitionSpec = {
-                    val ms = if (effectiveStyle == AnimationStyle.NONE) 0 else 110
-                    fadeIn(tween(ms)) togetherWith fadeOut(tween((ms * 2) / 3))
-                },
-                contentAlignment = anchorAlign,
-                label = "island_hero_stage_transition"
-            ) { currentStage ->
-                CompositionLocalProvider(
-                    LocalIslandSharedTransitionScope provides sharedScope,
-                    LocalIslandAnimatedVisibilityScope provides this@AnimatedContent
-                ) {
-                    when (currentStage) {
-                        0 -> {
-                            IdlePillView(
-                                settings = settings,
-                                state = state,
-                                exclusionZone = exclusionZone,
-                                accentColor = accentColor,
-                                isCalibrationPreview = false,
-                                isDragOverIsland = state.isDragOverIsland,
-                                isLowBatteryWarning = state.isLowBatteryWarning
-                            )
+            val morphChromeMod = if (isOpenChromeStage) {
+                Modifier
+                    .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
+                    .onGloballyPositioned { morphOriginPx = it.positionInRoot() }
+                    .graphicsLayer {
+                        val pull = (pullDownProgressProvider() + localPullProgress.value).coerceIn(0f, 1f)
+                        val hold = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f)
+                        val dx = dragOffsetXProvider() + localDragX.value
+                        val dy = dragOffsetYProvider() + localDragY.value
+                        val press = pressScaleState.value
+                        val downDenom = when (stageKey) { 1 -> 36f; else -> 38f }
+                        val upDenom = when (stageKey) { 1 -> 22f; else -> 24f }
+                        val downFrac = (dy.coerceAtLeast(0f) / downDenom).coerceIn(0f, 1f)
+                        val upFrac = ((-dy).coerceAtLeast(0f) / upDenom).coerceIn(0f, 1f)
+                        val stretchY = when (stageKey) {
+                            1 -> downFrac * 0.032f - upFrac * 0.045f
+                            2 -> downFrac * 0.048f - upFrac * 0.06f
+                            else -> downFrac * 0.08f - upFrac * 0.08f
                         }
+                        val squashX = when (stageKey) {
+                            1 -> -downFrac * 0.012f + upFrac * 0.018f
+                            2 -> -downFrac * 0.018f + upFrac * 0.022f
+                            else -> -downFrac * 0.025f + upFrac * 0.03f
+                        }
+                        val baseScale = when (stageKey) {
+                            1 -> press * (1f + pull * 0.03f + hold * 0.045f)
+                            2 -> press * (1f + pull * 0.04f + hold * 0.075f)
+                            else -> press * (1f + pull * 0.05f + hold * 0.10f)
+                        }
+                        transformOrigin = TransformOrigin(0.5f, 0f)
+                        scaleX = baseScale + squashX
+                        scaleY = baseScale + stretchY
+                        shape = morphCapsuleShape
+                        clip = true
+                        translationX = dx * densityPx
+                        translationY = when (stageKey) {
+                            1 -> pull * 14f + dy * densityPx * 0.55f
+                            2 -> pull * 16f + dy * densityPx * 0.65f
+                            else -> pull * 18f + dy * densityPx * 0.72f
+                        }
+                        if (stageKey != 1) {
+                            rotationZ = (dx / 26f).coerceIn(-1f, 1f) * (if (stageKey == 2) 1.1f else 1.4f)
+                        }
+                    }
+                    .drawBehind {
+                        val holdGlow = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f) > 0.12f
+                        drawMorphCapsuleChrome(
+                            widthDp = morphWidthDpState.value,
+                            heightDp = morphHeightDpState.value,
+                            radiusDp = morphRadiusDpState.value,
+                            glassAlpha = glassAlphaState.value,
+                            pillStyle = effectivePillStyle,
+                            glassDensity = settings.glassDensity,
+                            reduceGlass = settings.reduceGlass,
+                            solidFallback = settings.solidFallback,
+                            accentColor = effectiveAccentColor,
+                            isHighlighted = state.isDragOverIsland || holdGlow,
+                            livePainter = liquidPainter,
+                            liveBackdrop = liveBackdrop,
+                            originInScreenPx = morphOriginPx
+                        )
+                    }
+            } else {
+                Modifier
+            }
 
-                        1 -> {
-                            Box(
-                        modifier = Modifier
-                            .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
-                            .onGloballyPositioned { expandedOriginPx = it.positionInRoot() }
-                            .graphicsLayer {
-                                val pull = (pullDownProgressProvider() + localPullProgress.value).coerceIn(0f, 1f)
-                                val hold = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f)
-                                val dx = dragOffsetXProvider() + localDragX.value
-                                val dy = dragOffsetYProvider() + localDragY.value
-                                val press = pressScaleState.value
-                                val downFrac = (dy.coerceAtLeast(0f) / 36f).coerceIn(0f, 1f)
-                                val upFrac = ((-dy).coerceAtLeast(0f) / 22f).coerceIn(0f, 1f)
-                                val stretchY = downFrac * 0.032f - upFrac * 0.045f
-                                val squashX = -downFrac * 0.012f + upFrac * 0.018f
-                                val baseScale = press * (1f + pull * 0.03f + hold * 0.045f)
-                                transformOrigin = TransformOrigin(0.5f, 0f)
-                                scaleX = baseScale + squashX
-                                scaleY = baseScale + stretchY
-                                shape = morphCapsuleShape
-                                clip = true
-                                translationX = dx * densityPx
-                                translationY = pull * 14f + dy * densityPx * 0.55f
-                            }
-                            .drawBehind {
-                                val holdGlow = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f) > 0.12f
-                                drawMorphCapsuleChrome(
-                                    widthDp = morphWidthDpState.value,
-                                    heightDp = morphHeightDpState.value,
-                                    radiusDp = morphRadiusDpState.value,
-                                    glassAlpha = glassAlphaState.value,
-                                    pillStyle = effectivePillStyle,
-                                    glassDensity = settings.glassDensity,
-                                    reduceGlass = settings.reduceGlass,
-                                    solidFallback = settings.solidFallback,
-                                    accentColor = effectiveAccentColor,
-                                    isHighlighted = state.isDragOverIsland || holdGlow,
-                                    livePainter = liquidPainter,
-                                    liveBackdrop = liveBackdrop,
-                                    originInScreenPx = expandedOriginPx
-                                )
-                            }
-                            .onSizeChanged { sz ->
-                                val hDp = sz.height / densityPx
-                                if (hDp >= 120f && abs(hDp - measuredExpandedHeightDp) > 2f) {
-                                    measuredExpandedHeightDp = hDp.coerceIn(220f, DeadZoneGeometry.FULL_MAX_HEIGHT_DP)
+            Box(modifier = morphChromeMod) {
+                AnimatedContent(
+                    targetState = stageKey,
+                    transitionSpec = {
+                        val ms = if (effectiveStyle == AnimationStyle.NONE) 0 else 110
+                        fadeIn(tween(ms)) togetherWith fadeOut(tween((ms * 2) / 3))
+                    },
+                    contentAlignment = anchorAlign,
+                    label = "island_hero_stage_transition"
+                ) { currentStage ->
+                    CompositionLocalProvider(
+                        LocalIslandSharedTransitionScope provides sharedScope,
+                        LocalIslandAnimatedVisibilityScope provides this@AnimatedContent
+                    ) {
+                        when (currentStage) {
+                            0 -> {
+                                Box(
+                                    modifier = Modifier
+                                        .onGloballyPositioned { coords ->
+                                            if (isIdleVisible) {
+                                                val b = coords.boundsInWindow()
+                                                onDrawnPillBoundsChanged(
+                                                    android.graphics.Rect(
+                                                        b.left.roundToInt(),
+                                                        b.top.roundToInt(),
+                                                        b.right.roundToInt(),
+                                                        b.bottom.roundToInt()
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        .then(
+                                            if (isIdleVisible) {
+                                                Modifier.clickable(
+                                                    interactionSource = remember { MutableInteractionSource() },
+                                                    indication = null
+                                                ) {
+                                                    onRequestHaptic()
+                                                    app.islandController.openFromPill(settings.twoStageOpen)
+                                                }
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                ) {
+                                    IdlePillView(
+                                        settings = settings,
+                                        state = state,
+                                        exclusionZone = exclusionZone,
+                                        accentColor = accentColor,
+                                        isCalibrationPreview = false,
+                                        isDragOverIsland = state.isDragOverIsland,
+                                        isLowBatteryWarning = state.isLowBatteryWarning
+                                    )
                                 }
                             }
-                    ) {
-                        ExpandedIslandCard(
-                            app = app,
-                            state = state,
-                            settings = settings,
-                            exclusionZone = exclusionZone,
-                            accentColor = effectiveAccentColor,
-                            musicAccent = musicAccent,
-                            effectivePillStyle = effectivePillStyle,
-                            crossWindowBlurSupported = crossWindowBlurSupported,
-                            effectiveStyle = effectiveStyle,
-                            elasticity = elasticity,
-                            durationScale = durationScale,
-                            drawOwnChrome = false,
-                            headerAlphaProvider = { headerRevealState.value.coerceIn(0f, 1f) },
-                            contentAlphaProvider = { bodyRevealState.value.coerceIn(0f, 1f) },
-                            contentOffsetYDProvider = { (1f - bodyRevealState.value.coerceIn(0f, 1f)) * 10f },
-                            chooserAlphaProvider = { chooserRevealState.value.coerceIn(0f, 1f) },
-                            onRequestHaptic = onRequestHaptic,
-                            onOpenAppSettings = onOpenAppSettings
-                        )
-                    }
-                }
 
-                        2 -> {
-                            Box(
-                        modifier = Modifier
-                            .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
-                            .onGloballyPositioned { mediumOriginPx = it.positionInRoot() }
-                            .graphicsLayer {
-                                val pull = (pullDownProgressProvider() + localPullProgress.value).coerceIn(0f, 1f)
-                                val hold = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f)
-                                val dx = dragOffsetXProvider() + localDragX.value
-                                val dy = dragOffsetYProvider() + localDragY.value
-                                val press = pressScaleState.value
-                                val downFrac = (dy.coerceAtLeast(0f) / 38f).coerceIn(0f, 1f)
-                                val upFrac = ((-dy).coerceAtLeast(0f) / 24f).coerceIn(0f, 1f)
-                                val stretchY = downFrac * 0.048f - upFrac * 0.06f
-                                val squashX = -downFrac * 0.018f + upFrac * 0.022f
-                                val baseScale = press * (1f + pull * 0.04f + hold * 0.075f)
-                                transformOrigin = TransformOrigin(0.5f, 0f)
-                                scaleX = baseScale + squashX
-                                scaleY = baseScale + stretchY
-                                shape = morphCapsuleShape
-                                clip = true
-                                translationX = dx * densityPx
-                                translationY = pull * 16f + dy * densityPx * 0.65f
-                                rotationZ = (dx / 26f).coerceIn(-1f, 1f) * 1.1f
-                            }
-                            .drawBehind {
-                                val holdGlow = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f) > 0.12f
-                                drawMorphCapsuleChrome(
-                                    widthDp = morphWidthDpState.value,
-                                    heightDp = morphHeightDpState.value,
-                                    radiusDp = morphRadiusDpState.value,
-                                    glassAlpha = glassAlphaState.value,
-                                    pillStyle = effectivePillStyle,
-                                    glassDensity = settings.glassDensity,
-                                    reduceGlass = settings.reduceGlass,
-                                    solidFallback = settings.solidFallback,
-                                    accentColor = effectiveAccentColor,
-                                    isHighlighted = state.isDragOverIsland || holdGlow,
-                                    livePainter = liquidPainter,
-                                    liveBackdrop = liveBackdrop,
-                                    originInScreenPx = mediumOriginPx
-                                )
-                            }
-                            .onSizeChanged { sz ->
-                                val hDp = sz.height / densityPx
-                                if (hDp >= 120f && abs(hDp - measuredMediumHeightDp) > 2f) {
-                                    measuredMediumHeightDp = hDp.coerceIn(DeadZoneGeometry.MEDIUM_MIN_HEIGHT_DP, DeadZoneGeometry.MEDIUM_MAX_HEIGHT_DP)
-                                }
-                            }
-                    ) {
-                        MediumPillView(
-                            app = app,
-                            state = state,
-                            settings = settings,
-                            exclusionZone = exclusionZone,
-                            accentColor = effectiveAccentColor,
-                            musicAccent = musicAccent,
-                            effectivePillStyle = effectivePillStyle,
-                            crossWindowBlurSupported = crossWindowBlurSupported,
-                            mediaState = mediaState,
-                            timerState = timerState,
-                            drawOwnChrome = false,
-                            headerAlphaProvider = { headerRevealState.value.coerceIn(0f, 1f) },
-                            bodyAlphaProvider = { bodyRevealState.value.coerceIn(0f, 1f) },
-                            onRequestHaptic = onRequestHaptic
-                        )
-                    }
-                }
-
-                        3 -> {
-                            Box(
-                        modifier = Modifier
-                            .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
-                            .onGloballyPositioned { lineOriginPx = it.positionInRoot() }
-                            .graphicsLayer {
-                                val pull = (pullDownProgressProvider() + localPullProgress.value).coerceIn(0f, 1f)
-                                val hold = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f)
-                                val dx = dragOffsetXProvider() + localDragX.value
-                                val dy = dragOffsetYProvider() + localDragY.value
-                                val press = pressScaleState.value
-                                val downFrac = (dy.coerceAtLeast(0f) / 38f).coerceIn(0f, 1f)
-                                val upFrac = ((-dy).coerceAtLeast(0f) / 24f).coerceIn(0f, 1f)
-                                val stretchY = downFrac * 0.08f - upFrac * 0.08f
-                                val squashX = -downFrac * 0.025f + upFrac * 0.03f
-                                val baseScale = press * (1f + pull * 0.05f + hold * 0.10f)
-                                transformOrigin = TransformOrigin(0.5f, 0f)
-                                scaleX = baseScale + squashX
-                                scaleY = baseScale + stretchY
-                                shape = morphCapsuleShape
-                                clip = true
-                                translationX = dx * densityPx
-                                translationY = pull * 18f + dy * densityPx * 0.72f
-                                rotationZ = (dx / 26f).coerceIn(-1f, 1f) * 1.4f
-                            }
-                            .drawBehind {
-                                val holdGlow = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f) > 0.12f
-                                drawMorphCapsuleChrome(
-                                    widthDp = morphWidthDpState.value,
-                                    heightDp = morphHeightDpState.value,
-                                    radiusDp = morphRadiusDpState.value,
-                                    glassAlpha = glassAlphaState.value,
-                                    pillStyle = effectivePillStyle,
-                                    glassDensity = settings.glassDensity,
-                                    reduceGlass = settings.reduceGlass,
-                                    solidFallback = settings.solidFallback,
-                                    accentColor = effectiveAccentColor,
-                                    isHighlighted = state.isDragOverIsland || holdGlow,
-                                    livePainter = liquidPainter,
-                                    liveBackdrop = liveBackdrop,
-                                    originInScreenPx = lineOriginPx
-                                )
-                            }
-                    ) {
-                        LineExpandedPillView(
-                            app = app,
-                            state = state,
-                            settings = settings,
-                            exclusionZone = exclusionZone,
-                            targetWidthDp = lineTargetWidthDp,
-                            accentColor = effectiveAccentColor,
-                            musicAccent = musicAccent,
-                            mediaState = mediaState,
-                            timerState = timerState,
-                            contentAlphaProvider = { bodyRevealState.value.coerceIn(0f, 1f) },
-                            onRequestHaptic = onRequestHaptic
-                        )
-                    }
-                }
-
-                        4 -> {
-                            Box(
-                        modifier = Modifier
-                            .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
-                            .graphicsLayer {
-                                val pull = pullDownProgressProvider()
-                                val hold = holdProgressProvider()
-                                val dx = dragOffsetXProvider()
-                                val dy = dragOffsetYProvider()
-                                val press = pressScaleState.value
-                                val downFrac = (dy.coerceAtLeast(0f) / 42f).coerceIn(0f, 1f)
-                                val boost = press * (1f + pull * 0.14f + hold * 0.16f)
-                                val ratioX = (morphWidthDpState.value / idleWidthDp.coerceAtLeast(1f)).coerceIn(0.85f, 1.25f)
-                                transformOrigin = TransformOrigin(0.5f, 0f)
-                                scaleX = ratioX * boost * (1f - downFrac * 0.04f)
-                                scaleY = boost * (1f + downFrac * 0.12f)
-                                translationX = dx * densityPx
-                                translationY = pull * 22f + (if (dy < 0f) dy * densityPx * 0.6f else 0f)
-                                rotationZ = (dx / 28f).coerceIn(-1f, 1f) * 1.5f
-                            }
-                    ) {
-                        IdlePillView(
-                            settings = settings,
-                            state = state,
-                            exclusionZone = exclusionZone,
-                            accentColor = accentColor,
-                            isCalibrationPreview = state.isCalibrationPreview,
-                            isDragOverIsland = state.isDragOverIsland || holdProgressProvider() > 0.18f,
-                            isLowBatteryWarning = state.isLowBatteryWarning
-                        )
-                    }
-                }
-
-                else -> {
-                    val showCompanion = state.mode == IslandMode.SPLIT && state.secondaryActivity != null
-                    val companionView: @Composable () -> Unit = {
-                        AnimatedVisibility(
-                            visible = showCompanion,
-                            enter = if (effectiveStyle == AnimationStyle.NONE) {
-                                fadeIn(tween(0))
-                            } else {
-                                fadeIn(MotionTokens.effectsDefault(durationScale)) + scaleIn(
-                                    animationSpec = MotionTokens.spatialFast(effectiveStyle, elasticity, durationScale),
-                                    initialScale = 0.5f
-                                )
-                            },
-                            exit = if (effectiveStyle == AnimationStyle.NONE) {
-                                fadeOut(tween(0))
-                            } else {
-                                fadeOut(MotionTokens.effectsFast(durationScale)) + scaleOut(
-                                    animationSpec = MotionTokens.collapseSpec(effectiveStyle, durationScale),
-                                    targetScale = 0.5f
-                                )
-                            }
-                        ) {
-                            state.secondaryActivity?.let { secondary ->
-                                SplitSecondaryBubble(
-                                    activity = secondary,
-                                    companionCount = state.companionCount,
-                                    accentColor = activityAccent(secondary, accentColor, musicAccent),
-                                    borderColor = pillBorderColor,
-                                    effectivePillStyle = effectivePillStyle,
-                                    glassDensity = settings.glassDensity,
-                                    reduceGlass = settings.reduceGlass,
-                                    solidFallback = settings.solidFallback,
-                                    crossWindowBlurActive = crossWindowBlurSupported,
-                                    onClick = {
-                                        onRequestHaptic()
-                                        app.islandController.swapPrimaryAndSecondary()
+                            1 -> {
+                                Box(
+                                    modifier = Modifier.onSizeChanged { sz ->
+                                        val hDp = sz.height / densityPx
+                                        if (hDp >= 120f && abs(hDp - measuredExpandedHeightDp) > 2f) {
+                                            measuredExpandedHeightDp = hDp.coerceIn(220f, DeadZoneGeometry.FULL_MAX_HEIGHT_DP)
+                                        }
                                     }
+                                ) {
+                                    ExpandedIslandCard(
+                                        app = app,
+                                        state = state,
+                                        settings = settings,
+                                        exclusionZone = exclusionZone,
+                                        accentColor = effectiveAccentColor,
+                                        musicAccent = musicAccent,
+                                        effectivePillStyle = effectivePillStyle,
+                                        crossWindowBlurSupported = crossWindowBlurSupported,
+                                        effectiveStyle = effectiveStyle,
+                                        elasticity = elasticity,
+                                        durationScale = durationScale,
+                                        drawOwnChrome = false,
+                                        headerAlphaProvider = { headerRevealState.value.coerceIn(0f, 1f) },
+                                        contentAlphaProvider = { bodyRevealState.value.coerceIn(0f, 1f) },
+                                        contentOffsetYDProvider = { (1f - bodyRevealState.value.coerceIn(0f, 1f)) * 10f },
+                                        chooserAlphaProvider = { chooserRevealState.value.coerceIn(0f, 1f) },
+                                        onRequestHaptic = onRequestHaptic,
+                                        onOpenAppSettings = onOpenAppSettings
+                                    )
+                                }
+                            }
+
+                            2 -> {
+                                Box(
+                                    modifier = Modifier.onSizeChanged { sz ->
+                                        val hDp = sz.height / densityPx
+                                        if (hDp >= 120f && abs(hDp - measuredMediumHeightDp) > 2f) {
+                                            measuredMediumHeightDp = hDp.coerceIn(DeadZoneGeometry.MEDIUM_MIN_HEIGHT_DP, DeadZoneGeometry.MEDIUM_MAX_HEIGHT_DP)
+                                        }
+                                    }
+                                ) {
+                                    MediumPillView(
+                                        app = app,
+                                        state = state,
+                                        settings = settings,
+                                        exclusionZone = exclusionZone,
+                                        accentColor = effectiveAccentColor,
+                                        musicAccent = musicAccent,
+                                        effectivePillStyle = effectivePillStyle,
+                                        crossWindowBlurSupported = crossWindowBlurSupported,
+                                        mediaState = mediaState,
+                                        timerState = timerState,
+                                        drawOwnChrome = false,
+                                        headerAlphaProvider = { headerRevealState.value.coerceIn(0f, 1f) },
+                                        bodyAlphaProvider = { bodyRevealState.value.coerceIn(0f, 1f) },
+                                        onRequestHaptic = onRequestHaptic
+                                    )
+                                }
+                            }
+
+                            3 -> {
+                                LineExpandedPillView(
+                                    app = app,
+                                    state = state,
+                                    settings = settings,
+                                    exclusionZone = exclusionZone,
+                                    targetWidthDp = lineTargetWidthDp,
+                                    accentColor = effectiveAccentColor,
+                                    musicAccent = musicAccent,
+                                    mediaState = mediaState,
+                                    timerState = timerState,
+                                    contentAlphaProvider = { bodyRevealState.value.coerceIn(0f, 1f) },
+                                    onRequestHaptic = onRequestHaptic
                                 )
                             }
-                        }
-                    }
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier
-                            .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
-                            .metaballParentLayer(settings.metaballRenderEffect && showCompanion && !reduceMotion)
-                            .graphicsLayer {
-                                val pull = pullDownProgressProvider()
-                                val hold = holdProgressProvider()
-                                val dx = dragOffsetXProvider()
-                                val dy = dragOffsetYProvider()
-                                val downFrac = (dy.coerceAtLeast(0f) / 42f).coerceIn(0f, 1f)
-                                val boost = pressScaleState.value * (1f + pull * 0.14f + hold * 0.13f)
-                                transformOrigin = TransformOrigin(0.5f, 0f)
-                                scaleX = boost
-                                scaleY = boost * (1f + downFrac * 0.10f)
-                                translationX = dx * densityPx
-                                translationY = pull * 22f + (if (dy < 0f) dy * densityPx * 0.6f else 0f)
-                                rotationZ = (dx / 28f).coerceIn(-1f, 1f) * 1.4f
+                            4 -> {
+                                Box(
+                                    modifier = Modifier
+                                        .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
+                                        .onGloballyPositioned { coords ->
+                                            if (isIdleVisible) {
+                                                val b = coords.boundsInWindow()
+                                                onDrawnPillBoundsChanged(
+                                                    android.graphics.Rect(
+                                                        b.left.roundToInt(),
+                                                        b.top.roundToInt(),
+                                                        b.right.roundToInt(),
+                                                        b.bottom.roundToInt()
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        .graphicsLayer {
+                                            val pull = pullDownProgressProvider() + localPullProgress.value
+                                            val hold = holdProgressProvider() + localHoldProgress.value
+                                            val dx = dragOffsetXProvider() + localDragX.value
+                                            val dy = dragOffsetYProvider() + localDragY.value
+                                            val press = pressScaleState.value
+                                            val downFrac = (dy.coerceAtLeast(0f) / 42f).coerceIn(0f, 1f)
+                                            val boost = press * (1f + pull * 0.14f + hold * 0.16f)
+                                            val ratioX = (morphWidthDpState.value / idleWidthDp.coerceAtLeast(1f)).coerceIn(0.85f, 1.25f)
+                                            transformOrigin = TransformOrigin(0.5f, 0f)
+                                            scaleX = ratioX * boost * (1f - downFrac * 0.04f)
+                                            scaleY = boost * (1f + downFrac * 0.12f)
+                                            translationX = dx * densityPx
+                                            translationY = pull * 22f + (if (dy < 0f) dy * densityPx * 0.6f else 0f)
+                                            rotationZ = (dx / 28f).coerceIn(-1f, 1f) * 1.5f
+                                        }
+                                        .then(
+                                            if (isIdleVisible) {
+                                                Modifier.clickable(
+                                                    interactionSource = remember { MutableInteractionSource() },
+                                                    indication = null
+                                                ) {
+                                                    onRequestHaptic()
+                                                    app.islandController.openFromPill(settings.twoStageOpen)
+                                                }
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                ) {
+                                    IdlePillView(
+                                        settings = settings,
+                                        state = state,
+                                        exclusionZone = exclusionZone,
+                                        accentColor = accentColor,
+                                        isCalibrationPreview = state.isCalibrationPreview,
+                                        isDragOverIsland = state.isDragOverIsland || (holdProgressProvider() + localHoldProgress.value) > 0.18f,
+                                        isLowBatteryWarning = state.isLowBatteryWarning
+                                    )
+                                }
                             }
-                    ) {
-                        if (settings.companionPosition == CompanionPosition.LEFT) {
-                            companionView()
-                        }
-                        CompactPillView(
-                            state = state,
-                            settings = settings,
-                            exclusionZone = exclusionZone,
-                            accentColor = effectiveAccentColor,
-                            musicAccent = musicAccent,
-                            isPlaying = mediaState.isPlaying,
-                            albumArt = mediaState.albumArt,
-                            effectivePillStyle = effectivePillStyle,
-                            crossWindowBlurSupported = crossWindowBlurSupported,
-                            onCopyOtp = { code ->
-                                onRequestHaptic()
-                                app.clipboardMonitor.copySensitiveOtp(code)
-                                app.soundManager.playCopy()
-                                app.islandController.showTransientBanner("OTP copied · clears in 60s")
+
+                            else -> {
+                                val showCompanion = state.mode == IslandMode.SPLIT && state.secondaryActivity != null
+                                val companionView: @Composable () -> Unit = {
+                                    AnimatedVisibility(
+                                        visible = showCompanion,
+                                        enter = if (effectiveStyle == AnimationStyle.NONE) {
+                                            fadeIn(tween(0))
+                                        } else {
+                                            fadeIn(MotionTokens.effectsDefault(durationScale)) + scaleIn(
+                                                animationSpec = MotionTokens.spatialFast(effectiveStyle, elasticity, durationScale),
+                                                initialScale = 0.5f
+                                            )
+                                        },
+                                        exit = if (effectiveStyle == AnimationStyle.NONE) {
+                                            fadeOut(tween(0))
+                                        } else {
+                                            fadeOut(MotionTokens.effectsFast(durationScale)) + scaleOut(
+                                                animationSpec = MotionTokens.collapseSpec(effectiveStyle, durationScale),
+                                                targetScale = 0.5f
+                                            )
+                                        }
+                                    ) {
+                                        state.secondaryActivity?.let { secondary ->
+                                            SplitSecondaryBubble(
+                                                activity = secondary,
+                                                companionCount = state.companionCount,
+                                                accentColor = activityAccent(secondary, accentColor, musicAccent),
+                                                borderColor = pillBorderColor,
+                                                effectivePillStyle = effectivePillStyle,
+                                                glassDensity = settings.glassDensity,
+                                                reduceGlass = settings.reduceGlass,
+                                                solidFallback = settings.solidFallback,
+                                                crossWindowBlurActive = crossWindowBlurSupported,
+                                                onClick = {
+                                                    onRequestHaptic()
+                                                    app.islandController.swapPrimaryAndSecondary()
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
+                                        .onGloballyPositioned { coords ->
+                                            val b = coords.boundsInWindow()
+                                            onDrawnPillBoundsChanged(
+                                                android.graphics.Rect(
+                                                    b.left.roundToInt(),
+                                                    b.top.roundToInt(),
+                                                    b.right.roundToInt(),
+                                                    b.bottom.roundToInt()
+                                                )
+                                            )
+                                        }
+                                        .metaballParentLayer(settings.metaballRenderEffect && showCompanion && !reduceMotion)
+                                        .graphicsLayer {
+                                            val pull = pullDownProgressProvider() + localPullProgress.value
+                                            val hold = holdProgressProvider() + localHoldProgress.value
+                                            val dx = dragOffsetXProvider() + localDragX.value
+                                            val dy = dragOffsetYProvider() + localDragY.value
+                                            val downFrac = (dy.coerceAtLeast(0f) / 42f).coerceIn(0f, 1f)
+                                            val boost = pressScaleState.value * (1f + pull * 0.14f + hold * 0.13f)
+                                            transformOrigin = TransformOrigin(0.5f, 0f)
+                                            scaleX = boost
+                                            scaleY = boost * (1f + downFrac * 0.10f)
+                                            translationX = dx * densityPx
+                                            translationY = pull * 22f + (if (dy < 0f) dy * densityPx * 0.6f else 0f)
+                                            rotationZ = (dx / 28f).coerceIn(-1f, 1f) * 1.4f
+                                        }
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) {
+                                            onRequestHaptic()
+                                            app.islandController.openFromPill(settings.twoStageOpen)
+                                        }
+                                ) {
+                                    if (settings.companionPosition == CompanionPosition.LEFT) {
+                                        companionView()
+                                    }
+                                    CompactPillView(
+                                        state = state,
+                                        settings = settings,
+                                        exclusionZone = exclusionZone,
+                                        accentColor = effectiveAccentColor,
+                                        musicAccent = musicAccent,
+                                        isPlaying = mediaState.isPlaying,
+                                        albumArt = mediaState.albumArt,
+                                        effectivePillStyle = effectivePillStyle,
+                                        crossWindowBlurSupported = crossWindowBlurSupported,
+                                        onCopyOtp = { code ->
+                                            onRequestHaptic()
+                                            app.clipboardMonitor.copySensitiveOtp(code)
+                                            app.soundManager.playCopy()
+                                            app.islandController.showTransientBanner("OTP copied · clears in 60s")
+                                        }
+                                    )
+                                    if (settings.companionPosition == CompanionPosition.RIGHT) {
+                                        companionView()
+                                    }
+                                }
                             }
-                        )
-                        if (settings.companionPosition == CompanionPosition.RIGHT) {
-                            companionView()
-                        }
-                    }
                         }
                     }
                 }
@@ -4529,7 +4588,7 @@ fun ExpandedIslandCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
-                .padding(horizontal = 10.dp, vertical = 2.dp)
+                .padding(horizontal = 12.dp, vertical = 2.dp)
                 .heightIn(max = maxPanelHeightForTab(state.activeTab))
         )
 
@@ -4728,9 +4787,9 @@ private fun ExpandedTabBodyStage(
     } else {
         Brush.verticalGradient(
             colors = listOf(
-                Color(0x1EFFFFFF),
-                Color(0x12121622),
-                stageAccent.copy(alpha = 0.08f)
+                Color(0x16FFFFFF),
+                Color(0x0C121622),
+                stageAccent.copy(alpha = 0.06f)
             )
         )
     }

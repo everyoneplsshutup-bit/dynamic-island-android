@@ -344,15 +344,27 @@ object DeadZoneGeometry {
     /**
      * Queries live DisplayCutout from WindowManager / Display on every launch, rotation, and configuration change.
      */
-    fun measureLive(context: Context, settings: IslandSettings): ExclusionZone {
+    fun measureLive(
+        context: Context,
+        settings: IslandSettings,
+        liveWindowInsets: android.view.WindowInsets? = null
+    ): ExclusionZone {
         val dm = context.resources.displayMetrics
         val density = dm.density.coerceAtLeast(1f)
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
 
         var screenW = dm.widthPixels
         var screenH = dm.heightPixels
-        var cutout: DisplayCutout? = null
-        var statusTopPx = 0
+        var cutout: DisplayCutout? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            liveWindowInsets?.displayCutout
+        } else {
+            null
+        }
+        var statusTopPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && liveWindowInsets != null) {
+            liveWindowInsets.getInsets(android.view.WindowInsets.Type.statusBars()).top
+        } else {
+            0
+        }
         var rotation = Surface.ROTATION_0
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
@@ -360,9 +372,13 @@ object DeadZoneGeometry {
                 val metrics = wm.currentWindowMetrics
                 screenW = metrics.bounds.width().coerceAtLeast(dm.widthPixels)
                 screenH = metrics.bounds.height().coerceAtLeast(dm.heightPixels)
-                cutout = metrics.windowInsets.displayCutout
-                val statusBarInsets = metrics.windowInsets.getInsets(android.view.WindowInsets.Type.statusBars())
-                statusTopPx = statusBarInsets.top
+                if (cutout == null) {
+                    cutout = metrics.windowInsets.displayCutout
+                }
+                if (statusTopPx == 0) {
+                    val statusBarInsets = metrics.windowInsets.getInsets(android.view.WindowInsets.Type.statusBars())
+                    statusTopPx = statusBarInsets.top
+                }
             }
             val dispMgr = context.getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager
             rotation = runCatching { context.display.rotation }.getOrNull()
@@ -374,9 +390,11 @@ object DeadZoneGeometry {
             }
         } else {
             val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
-            if (resId > 0) statusTopPx = context.resources.getDimensionPixelSize(resId)
+            if (resId > 0 && statusTopPx == 0) statusTopPx = context.resources.getDimensionPixelSize(resId)
             @Suppress("DEPRECATION")
-            cutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) runCatching { wm?.defaultDisplay?.cutout }.getOrNull() else null
+            if (cutout == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                cutout = runCatching { wm?.defaultDisplay?.cutout }.getOrNull()
+            }
         }
 
         val isLandscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||

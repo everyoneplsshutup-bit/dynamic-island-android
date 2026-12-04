@@ -1103,4 +1103,68 @@ class DynamicIslandRobolectricTest {
         app.audioSystemMonitor.notifyVolumeChanged()
         assertTrue(app.islandController.state.value.activityQueue.any { it is IslandActivity.Volume })
     }
+
+    @Test
+    fun `rebuilt search music and vault panels render structured bodies and music stage morphs cleanly`() {
+        val app = composeRule.activity.application as DynamicIslandApp
+        val shadowPm = Shadows.shadowOf(composeRule.activity.packageManager)
+        listOf("Alpha" to "com.test.alpha", "Zulu" to "com.test.zulu").forEach { (label, pkg) ->
+            val act = "$pkg.MainActivity"
+            val comp = ComponentName(pkg, act)
+            shadowPm.addActivityIfNotPresent(comp)
+            shadowPm.addIntentFilterForActivity(
+                comp,
+                IntentFilter(android.content.Intent.ACTION_MAIN).apply {
+                    addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                }
+            )
+            @Suppress("DEPRECATION")
+            shadowPm.addResolveInfoForIntent(
+                android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_LAUNCHER),
+                ResolveInfo().apply {
+                    activityInfo = ActivityInfo().apply {
+                        packageName = pkg
+                        name = act
+                    }
+                    nonLocalizedLabel = label
+                }
+            )
+        }
+        kotlinx.coroutines.runBlocking {
+            app.searchEngine.getInstalledApps(forceRefresh = true)
+        }
+        app.searchEngine.refreshApps()
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home_live_sandbox").performScrollTo().assertIsDisplayed()
+
+        // Rebuilt Search panel
+        composeRule.onNodeWithTag("chooser_tab_search").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("island_search_input").performScrollTo().assertIsDisplayed()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithTag("search_az_strip").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("search_az_strip").assertIsDisplayed()
+        composeRule.onNodeWithTag("search_bottom_status_bar").performScrollTo().assertIsDisplayed()
+
+        // Rebuilt Music panel + Deck <-> Lyrics ("music_stage_art") morph
+        composeRule.onNodeWithTag("chooser_tab_music").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("music_play_pause_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("music_knob_seekbar").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("music_lyrics_toggle").performScrollTo().assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("No synced lyrics for this track").assertIsDisplayed()
+        composeRule.onNodeWithTag("music_lyrics_toggle").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("No synced lyrics for this track").assertDoesNotExist()
+        composeRule.onNodeWithTag("music_knob_seekbar").assertIsDisplayed()
+
+        // Rebuilt Vault / Shelf panel
+        composeRule.onNodeWithTag("chooser_tab_vault").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("vault_filter_all").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_filter_photos").performScrollTo().assertIsDisplayed()
+    }
 }

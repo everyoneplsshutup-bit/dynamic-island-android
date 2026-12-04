@@ -83,8 +83,9 @@ internal const val LIQUID_EDGE_AGSL = """
         float2 center = iResolution * 0.5;
         float2 p = fragCoord - center;
         float dist = sdSuperellipse(p, center * 0.96);
-        float edgeMask = smoothstep(-22.0, 0.0, dist);
         float minHalf = min(center.x, center.y);
+        float rimWidth = clamp(minHalf * 0.16, 22.0, 58.0);
+        float edgeMask = smoothstep(-rimWidth, 0.0, dist);
         float seamFade = smoothstep(0.0, max(minHalf * 0.55, 4.0), length(p));
         float lensMask = edgeMask * seamFade;
         float2 dir = normalize(p + float2(0.001));
@@ -102,7 +103,8 @@ internal const val LIQUID_EDGE_AGSL = """
 
         float2 lightDir = normalize(iLightPos - center + float2(0.001));
         float rimDot = clamp(dot(dir, lightDir) * 0.5 + 0.5, 0.0, 1.0);
-        float specular = smoothstep(-14.0, -1.0, dist) * (0.06 + 0.14 * rimDot);
+        float specBand = max(rimWidth * 0.45, 14.0);
+        float specular = smoothstep(-specBand, -1.0, dist) * (0.06 + 0.14 * rimDot);
 
         return half4(clamp(refracted + half3(specular), 0.0, 1.0), 1.0);
     }
@@ -147,7 +149,8 @@ class ReusableLiquidRefractionPainter {
             shader.setInputShader("backgroundTex", bmpShader)
             shader.setFloatUniform("iResolution", widthPx, heightPx)
             shader.setFloatUniform("iLightPos", widthPx * 0.25f, heightPx * 0.12f)
-            shader.setFloatUniform("iRefractStrength", 10.5f)
+            val refractStrengthPx = if (minOf(widthPx, heightPx) >= 320f) 14.5f else 10.5f
+            shader.setFloatUniform("iRefractStrength", refractStrengthPx)
             shader.setFloatUniform("iBendScale", -112f)
             shader.setFloatUniform("iChroma", 6.0f)
             ShaderBrush(shader)
