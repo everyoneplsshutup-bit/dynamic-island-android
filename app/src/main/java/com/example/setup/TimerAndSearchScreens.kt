@@ -494,7 +494,7 @@ fun SearchTabScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
+    val settings by app.settingsRepository.settingsState.collectAsState()
     val appsVersion by app.searchEngine.appsVersion.collectAsState()
 
     var query by remember { mutableStateOf("") }

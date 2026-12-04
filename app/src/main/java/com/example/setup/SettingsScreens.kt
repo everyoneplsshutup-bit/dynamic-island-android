@@ -100,7 +100,8 @@ private val settingsIndex = listOf(
     SettingsSearchEntry("Pill Style", "Dark, Apple Liquid, or Liquid Glass", "Look > Style", SettingsGroup.LOOK),
     SettingsSearchEntry("Pill Size", "Small, Medium, or Large slot width", "Look > Size", SettingsGroup.LOOK),
     SettingsSearchEntry("Apple-width idle pill (125 dp)", "Switch between camera-hug (56dp) and 125dp idle capsule", "Look > Idle Pill", SettingsGroup.LOOK),
-    SettingsSearchEntry("Energy Ring", "Arc battery indicator hugging the punch-hole camera", "Look > Energy Ring", SettingsGroup.LOOK),
+    SettingsSearchEntry("Idle Ring", "Toggle camera cutout ring ON/OFF immediately", "Look > Idle Ring", SettingsGroup.LOOK),
+    SettingsSearchEntry("Idle Ring Colour", "Preset palette or custom colour for camera ring", "Look > Idle Ring", SettingsGroup.LOOK),
     SettingsSearchEntry("Privacy Dots", "Live Camera, Microphone & Location dots beside island", "Look > Privacy Dots", SettingsGroup.LOOK),
     SettingsSearchEntry("Glass Density", "Clear to Tinted density slider", "Look > Glass", SettingsGroup.LOOK),
     SettingsSearchEntry("Reduce Glass", "Soften translucent blur & specular glow", "Look > Glass", SettingsGroup.LOOK),
@@ -150,7 +151,7 @@ fun SettingsHomeScreen(
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
+    val settings by app.settingsRepository.settingsState.collectAsState()
     val lookAccent = IslandColors.resolveAccentColor(context, settings.accentTheme)
     var searchQuery by remember { mutableStateOf("") }
     val matchingEntries = remember(searchQuery) {

@@ -7,6 +7,9 @@ import android.content.pm.ResolveInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Rect
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import androidx.compose.animation.core.SnapSpec
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.SpringSpec
@@ -43,6 +46,11 @@ import com.example.system.IslandTab
 import com.example.system.SettingsRepository
 import com.example.system.TimerEngine
 import com.example.ui.theme.MotionTokens
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -1166,5 +1174,121 @@ class DynamicIslandRobolectricTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("vault_filter_all").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("vault_filter_photos").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `overlay window host attach drag snapback and tap do not crash without MonotonicFrameClock`() {
+        val app = composeRule.activity.application as DynamicIslandApp
+        app.islandController.collapseToIdle()
+        val hostScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val pullState = androidx.compose.runtime.mutableFloatStateOf(0f)
+        val zoneFlow = MutableStateFlow<com.example.island.ExclusionZone?>(
+            com.example.island.DeadZoneGeometry.fromSyntheticHole(27f, 34f)
+        )
+        val blurFlow = MutableStateFlow(false)
+
+        val host = com.example.island.OverlayWindowHost(
+            serviceContext = composeRule.activity,
+            scope = hostScope,
+            preferAccessibilityOverlay = true,
+            pullDownFractionState = pullState,
+            liveExclusionZone = zoneFlow,
+            crossWindowBlurSupported = blurFlow,
+            onBlurSupportedChanged = {},
+            onSelectModePoint = { _, _ -> }
+        )
+
+        try {
+            val attached = host.attach(
+                app = app,
+                initialSettings = IslandSettings(),
+                initialState = app.islandController.state.value,
+                initialKeepAwake = false
+            )
+            assertTrue("OverlayWindowHost should attach in Robolectric", attached)
+            assertTrue(host.isAttached.value)
+
+            val tv = host.attachedTouchViewForTest()
+            assertNotNull("Touch view must be attached alongside drawing overlay", tv)
+            val touchView = tv!!
+
+            // Drag & release (snapBackJob in non-Compose hostScope previously threw MonotonicFrameClock IllegalStateException)
+            val t0 = SystemClock.uptimeMillis()
+            val down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, 540f, 50f, 0)
+            val move = MotionEvent.obtain(t0, t0 + 16L, MotionEvent.ACTION_MOVE, 600f, 110f, 0)
+            val up = MotionEvent.obtain(t0, t0 + 32L, MotionEvent.ACTION_UP, 600f, 110f, 0)
+            touchView.dispatchTouchEvent(down)
+            touchView.dispatchTouchEvent(move)
+            touchView.dispatchTouchEvent(up)
+            down.recycle()
+            move.recycle()
+            up.recycle()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeRule.waitForIdle()
+
+            // Verify simple tap transitions IDLE -> MEDIUM via attached touch overlay
+            app.islandController.collapseToIdle()
+            val t1 = SystemClock.uptimeMillis()
+            val tapDown = MotionEvent.obtain(t1, t1, MotionEvent.ACTION_DOWN, 540f, 50f, 0)
+            val tapUp = MotionEvent.obtain(t1, t1 + 25L, MotionEvent.ACTION_UP, 540f, 50f, 0)
+            touchView.dispatchTouchEvent(tapDown)
+            touchView.dispatchTouchEvent(tapUp)
+            tapDown.recycle()
+            tapUp.recycle()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(IslandMode.MEDIUM, app.islandController.state.value.mode)
+        } finally {
+            host.detach()
+            hostScope.cancel()
+        }
+    }
+
+    @Test
+    fun `idle ring defaults ON green and Settings toggle and colour picker update live state immediately`() = runTest {
+        val app = composeRule.activity.application as DynamicIslandApp
+        app.settingsRepository.resetSettings()
+        val defaults = IslandSettings()
+        assertTrue(defaults.energyRingEnabled)
+        assertEquals(0xFF34C759L, defaults.idleRingColorArgb)
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("open_settings_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_home_list").performScrollToNode(hasTestTag("settings_group_look"))
+        composeRule.onNodeWithTag("settings_group_look").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("settings_detail_list").performScrollToNode(hasTestTag("look_idle_ring_switch"))
+        composeRule.onNodeWithTag("look_idle_ring_switch").assertIsDisplayed().assertIsOn()
+
+        // Toggle OFF takes immediate effect in settingsState
+        composeRule.onNodeWithTag("look_idle_ring_switch").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            !app.settingsRepository.settingsState.value.energyRingEnabled
+        }
+        composeRule.onNodeWithTag("look_idle_ring_switch").assertIsOff()
+
+        // Toggle ON again
+        composeRule.onNodeWithTag("look_idle_ring_switch").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            app.settingsRepository.settingsState.value.energyRingEnabled
+        }
+
+        // Preset colour swatch takes immediate effect
+        composeRule.onNodeWithTag("settings_detail_list").performScrollToNode(hasTestTag("idle_ring_color_purple"))
+        composeRule.onNodeWithTag("idle_ring_color_purple").assertIsDisplayed().performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            app.settingsRepository.settingsState.value.idleRingColorArgb == 0xFFAB7DF8L
+        }
+
+        // Custom RGB colour dialog opens and applies custom colour
+        composeRule.onNodeWithTag("settings_detail_list").performScrollToNode(hasTestTag("idle_ring_color_custom_btn"))
+        composeRule.onNodeWithTag("idle_ring_color_custom_btn").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("idle_ring_custom_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("idle_ring_custom_apply").performClick()
+        composeRule.waitForIdle()
+
+        app.settingsRepository.resetSettings()
     }
 }

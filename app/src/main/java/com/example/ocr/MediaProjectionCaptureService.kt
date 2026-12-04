@@ -506,34 +506,55 @@ class MediaProjectionCaptureService : Service() {
         app.liveBackdropManager.onProjectionSessionStarted()
         liveBackdropJob?.cancel()
         liveBackdropJob = scope.launch {
-            var latestSettings = runCatching { app.settingsRepository.settingsFlow.first() }
-                .getOrDefault(com.example.system.IslandSettings())
+            var latestSettings = app.settingsRepository.settingsState.value
             val settingsCollectJob = launch {
-                app.settingsRepository.settingsFlow.collect { latestSettings = it }
+                app.settingsRepository.settingsState.collect { latestSettings = it }
             }
+            var wasCapturing = false
             try {
                 while (isActive && projection === mp) {
                     val islandState = app.islandController.state.value
-                    val isGlassVisible = latestSettings.islandEnabled &&
+                    val isPanelOpen = islandState.mode == com.example.island.IslandMode.LINE ||
+                        islandState.mode == com.example.island.IslandMode.MEDIUM ||
+                        islandState.mode == com.example.island.IslandMode.EXPANDED
+                    val shouldCaptureLiveBackdrop = isPanelOpen &&
+                        latestSettings.islandEnabled &&
                         !latestSettings.solidFallback &&
                         !latestSettings.reduceGlass &&
                         latestSettings.pillStyle == com.example.system.PillStyle.LIQUID_GLASS &&
                         !islandState.isDeviceLocked &&
-                        !islandState.isLandscapeHidden &&
-                        !(islandState.mode == com.example.island.IslandMode.IDLE &&
-                            latestSettings.whenIdleMode != com.example.system.WhenIdleMode.INFO_PILL)
+                        !islandState.isLandscapeHidden
 
-                    app.liveBackdropManager.evaluateStaleness()
-
-                    if (!isGlassVisible) {
-                        delay(260L)
+                    if (!shouldCaptureLiveBackdrop) {
+                        wasCapturing = false
+                        // Drain any queued buffer without hiding overlay or spinning CPU while idle
+                        runCatching { reader.acquireLatestImage()?.close() }
+                        kotlinx.coroutines.flow.combine(
+                            app.islandController.state,
+                            app.settingsRepository.settingsState
+                        ) { st, cfg ->
+                            val open = st.mode == com.example.island.IslandMode.LINE ||
+                                st.mode == com.example.island.IslandMode.MEDIUM ||
+                                st.mode == com.example.island.IslandMode.EXPANDED
+                            open && cfg.islandEnabled && !cfg.solidFallback && !cfg.reduceGlass &&
+                                cfg.pillStyle == com.example.system.PillStyle.LIQUID_GLASS &&
+                                !st.isDeviceLocked && !st.isLandscapeHidden
+                        }.first { it }
                         continue
+                    }
+
+                    if (!wasCapturing) {
+                        wasCapturing = true
+                        app.liveBackdropManager.onPanelOpened()
+                        delay(20L)
+                    } else {
+                        app.liveBackdropManager.evaluateStaleness()
                     }
 
                     val frameBmp = app.liveBackdropManager.runGuardedCapturePass {
                         // Drain any pre-hide frame so next acquired frame is strictly post-hide background only
                         runCatching { reader.acquireLatestImage()?.close() }
-                        delay(18L)
+                        delay(28L)
                         var image = runCatching { reader.acquireLatestImage() }.getOrNull()
                         if (image == null) {
                             delay(24L)
@@ -556,13 +577,7 @@ class MediaProjectionCaptureService : Service() {
                         app.liveBackdropManager.evaluateStaleness()
                     }
 
-                    val intervalMs = when (islandState.mode) {
-                        com.example.island.IslandMode.EXPANDED,
-                        com.example.island.IslandMode.MEDIUM,
-                        com.example.island.IslandMode.LINE -> 125L
-                        else -> 190L
-                    }
-                    delay(intervalMs)
+                    delay(180L)
                 }
             } finally {
                 settingsCollectJob.cancel()

@@ -130,7 +130,7 @@ fun HomeHubScreen(
     onOpenNotifications: () -> Unit
 ) {
     val context = LocalContext.current
-    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
+    val settings by app.settingsRepository.settingsState.collectAsState()
     val islandState by app.islandController.state.collectAsState()
     val isServiceRunning by IslandService.isRunning.collectAsState()
     val isAccHosting by IslandService.isHostingOverlay.collectAsState()

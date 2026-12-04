@@ -149,6 +149,7 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
@@ -429,7 +430,7 @@ fun IslandOverlayRoot(
     onDrawnPillBoundsChanged: (android.graphics.Rect) -> Unit = {}
 ) {
     val state by app.islandController.state.collectAsState()
-    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
+    val settings by app.settingsRepository.settingsState.collectAsState()
     val mediaState by app.mediaHub.state.collectAsState()
     val timerState by app.timerEngine.state.collectAsState()
 
@@ -950,7 +951,7 @@ fun IslandOverlayRoot(
             val morphChromeMod = if (isOpenChromeStage) {
                 Modifier
                     .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
-                    .onGloballyPositioned { morphOriginPx = it.positionInRoot() }
+                    .onGloballyPositioned { morphOriginPx = it.positionInWindow() }
                     .graphicsLayer {
                         val pull = (pullDownProgressProvider() + localPullProgress.value).coerceIn(0f, 1f)
                         val hold = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f)
@@ -1674,16 +1675,14 @@ fun IdlePillView(
             ringDiameterDp = settings.idleRingDiameterDp
         )
     }
-    val hasExplicitBorder = isCalibrationPreview || isDragOverIsland || isLowBatteryWarning
+    val hasExplicitBorder = isCalibrationPreview || isDragOverIsland
     val idleBorder = when {
-        isCalibrationPreview || isLowBatteryWarning -> IslandColors.AccentRed.copy(alpha = 0.90f)
+        isCalibrationPreview -> IslandColors.AccentRed.copy(alpha = 0.90f)
         isDragOverIsland -> accentColor
-        else -> Color.White.copy(alpha = 0.24f)
+        else -> Color(settings.idleRingColorArgb.toInt())
     }
-    val energyRingColor = when {
-        state.batteryLevelPercent <= 15 -> IslandColors.AccentRed
-        state.batteryLevelPercent <= 30 -> IslandColors.AccentAmber
-        else -> IslandColors.AccentGreen
+    val energyRingColor = remember(settings.idleRingColorArgb) {
+        Color(settings.idleRingColorArgb.toInt())
     }
 
     // Idle CAMERA_ONLY state: transparent-center thin circle hugging only the front camera lens (§10).
@@ -1716,17 +1715,7 @@ fun IdlePillView(
                         val strokeW = 2.dp.toPx()
                         val inset = strokeW * 0.65f
                         drawOval(
-                            color = energyRingColor.copy(alpha = 0.92f),
-                            topLeft = Offset(inset, inset),
-                            size = Size((size.width - inset * 2f).coerceAtLeast(1f), (size.height - inset * 2f).coerceAtLeast(1f)),
-                            style = Stroke(width = strokeW)
-                        )
-                    }
-                    !settings.appleWidthIdlePill -> {
-                        val strokeW = 1.dp.toPx()
-                        val inset = strokeW * 0.65f
-                        drawOval(
-                            color = Color.White.copy(alpha = 0.24f),
+                            color = energyRingColor.copy(alpha = 0.94f),
                             topLeft = Offset(inset, inset),
                             size = Size((size.width - inset * 2f).coerceAtLeast(1f), (size.height - inset * 2f).coerceAtLeast(1f)),
                             style = Stroke(width = strokeW)

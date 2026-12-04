@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -101,7 +102,7 @@ class MainActivity : ComponentActivity() {
         val initialOpenRoute = intent?.getStringExtra("open_route")
 
         setContent {
-            val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
+            val settings by app.settingsRepository.settingsState.collectAsState()
             val isServiceRunning by IslandService.isRunning.collectAsState()
             val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -111,8 +112,8 @@ class MainActivity : ComponentActivity() {
                         Lifecycle.Event.ON_RESUME -> {
                             app.tiltRotateMonitor.attachActivityFallback(::setRequestedLandscape)
                             app.mediaHub.start()
-                            app.quickTogglesManager.refreshSystemStates()
-                            kotlinx.coroutines.MainScope().launch {
+                            lifecycleOwner.lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                app.quickTogglesManager.refreshSystemStates()
                                 app.calendarMonitor.refreshNow()
                             }
                             val canDraw = Settings.canDrawOverlays(this@MainActivity)
@@ -130,13 +131,6 @@ class MainActivity : ComponentActivity() {
                 onDispose {
                     app.tiltRotateMonitor.detachActivityFallback()
                     lifecycleOwner.lifecycle.removeObserver(observer)
-                }
-            }
-
-            LaunchedEffect(isServiceRunning, settings.islandEnabled) {
-                val canDraw = Settings.canDrawOverlays(this@MainActivity)
-                if (settings.islandEnabled && (isServiceRunning || canDraw)) {
-                    IslandKeepAliveService.start(this@MainActivity)
                 }
             }
 

@@ -78,7 +78,7 @@ fun NotificationHistoryScreen(
 ) {
     val history by app.database.notificationDao().observeAll().collectAsState(initial = emptyList())
     val rules by app.database.appRuleDao().observeAll().collectAsState(initial = emptyList())
-    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
+    val settings by app.settingsRepository.settingsState.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
     val expandedApps = remember { mutableStateMapOf<String, Boolean>() }

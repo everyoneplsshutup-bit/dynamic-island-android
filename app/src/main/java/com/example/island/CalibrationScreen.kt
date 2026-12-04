@@ -84,7 +84,7 @@ fun CalibrationScreen(
     app: DynamicIslandApp,
     onBack: () -> Unit
 ) {
-    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
+    val settings by app.settingsRepository.settingsState.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val view = LocalView.current

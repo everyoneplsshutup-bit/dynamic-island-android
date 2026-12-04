@@ -66,6 +66,9 @@ class LiveBackdropManager(
     @Volatile
     private var retiredBitmap: Bitmap? = null
 
+    @Volatile
+    private var pendingRetireBitmap: Bitmap? = null
+
     private val overlayHideHandlers = CopyOnWriteArrayList<(Boolean) -> Unit>()
 
     fun registerOverlayHideHandler(handler: (Boolean) -> Unit) {
@@ -105,6 +108,15 @@ class LiveBackdropManager(
             isUniformBlack = false,
             fallbackReason = null
         )
+    }
+
+    fun onPanelOpened() {
+        val cur = _snapshot.value
+        if (!cur.isProjectionSessionActive || cur.isDeviceLocked || cur.isConsentDeclined) return
+        lastHeartbeatMs = clockMs()
+        if (cur.isStale) {
+            _snapshot.value = cur.copy(isStale = false, fallbackReason = null)
+        }
     }
 
     fun onProjectionSessionStopped(reason: String = "Blur-only fallback active (capture session stopped)") {
@@ -309,8 +321,13 @@ class LiveBackdropManager(
 
     private fun rotateRetiredBitmap(nextToRetire: Bitmap?) {
         val oldRetired = retiredBitmap
-        retiredBitmap = nextToRetire
-        if (oldRetired != null && oldRetired !== nextToRetire && !oldRetired.isRecycled) {
+        retiredBitmap = pendingRetireBitmap
+        pendingRetireBitmap = nextToRetire
+        if (oldRetired != null &&
+            oldRetired !== pendingRetireBitmap &&
+            oldRetired !== nextToRetire &&
+            !oldRetired.isRecycled
+        ) {
             oldRetired.recycle()
         }
     }

@@ -21,14 +21,18 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.MonotonicFrameClock
 import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.AndroidUiDispatcher
 import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -56,6 +60,7 @@ import com.example.ui.theme.DynamicIslandTheme
 import com.example.ui.theme.LocalAppBackdrop
 import com.example.ui.theme.LocalLiveBackdropSnapshot
 import com.example.ui.theme.MotionTokens
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,8 +69,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.function.Consumer
 import kotlin.math.roundToInt
 
@@ -135,6 +143,9 @@ class OverlayWindowHost(
         }
         return ContextThemeWrapper(base, R.style.Theme_DynamicIsland)
     }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun attachedTouchViewForTest(): View? = touchView
 
     @SuppressLint("ClickableViewAccessibility")
     fun attach(
@@ -258,6 +269,9 @@ class OverlayWindowHost(
         }
         drawingParams = dParams
 
+        val initialZoneSnapshot = hostMeasuredZone.value
+            ?: liveExclusionZone.value
+            ?: DeadZoneGeometry.measureLive(uiCtx, latestSettings)
         val composeView = ComposeView(uiCtx).apply {
             setViewTreeLifecycleOwner(owner)
             setViewTreeViewModelStoreOwner(owner)
@@ -273,8 +287,15 @@ class OverlayWindowHost(
                 val liveZone by liveExclusionZone.collectAsState()
                 val hostZone by hostMeasuredZone.collectAsState()
                 val blurSupported by crossWindowBlurSupported.collectAsState()
-                val liveBackdrop by app.liveBackdropManager.snapshot.collectAsState()
-                val resolvedZone = hostZone ?: liveZone ?: DeadZoneGeometry.measureLive(uiCtx, latestSettings)
+                val renderBackdropFlow = remember(app.liveBackdropManager) {
+                    app.liveBackdropManager.snapshot
+                        .map { it.copy(isCapturingOverlayHidden = false) }
+                        .distinctUntilChanged()
+                }
+                val liveBackdrop by renderBackdropFlow.collectAsState(
+                    initial = app.liveBackdropManager.snapshot.value.copy(isCapturingOverlayHidden = false)
+                )
+                val resolvedZone = hostZone ?: liveZone ?: initialZoneSnapshot
                 DynamicIslandTheme(darkTheme = true, dynamicColor = false) {
                     Box(modifier = Modifier.fillMaxSize()) {
                         CompositionLocalProvider(
@@ -461,8 +482,11 @@ class OverlayWindowHost(
                                     pillPressedState.value = false
                                     performSelectionHaptic(lightPress = false)
                                     handlePillLongPress(app)
-                                    val decay = Animatable(holdProgressState.floatValue)
-                                    decay.animateTo(0f, MotionTokens.appleDetentPopSpec()) {
+                                    animateFloatSafely(
+                                        initialValue = holdProgressState.floatValue,
+                                        targetValue = 0f,
+                                        spec = MotionTokens.appleDetentPopSpec()
+                                    ) { value ->
                                         holdProgressState.floatValue = value
                                     }
                                 }
@@ -550,20 +574,26 @@ class OverlayWindowHost(
                             val startHold = holdProgressState.floatValue
                             if (startX != 0f || startY != 0f || startPull != 0f || startHold != 0f) {
                                 snapBackJob?.cancel()
-                                snapBackJob = scope.launch(Dispatchers.Main.immediate) {
+                                snapBackJob = scope.launch(AndroidUiDispatcher.Main) {
                                     coroutineScope {
                                         val spec = MotionTokens.appleRubberSnapBackSpec<Float>(latestSettings.animationSpeed)
                                         if (startX != 0f) launch {
-                                            Animatable(startX).animateTo(0f, spec) { dragOffsetXState.floatValue = value }
+                                            animateFloatSafely(startX, 0f, spec) { value ->
+                                                dragOffsetXState.floatValue = value
+                                            }
                                         }
                                         if (startY != 0f) launch {
-                                            Animatable(startY).animateTo(0f, spec) { dragOffsetYState.floatValue = value }
+                                            animateFloatSafely(startY, 0f, spec) { value ->
+                                                dragOffsetYState.floatValue = value
+                                            }
                                         }
                                         if (startPull != 0f) launch {
-                                            Animatable(startPull).animateTo(0f, spec) { pullDownFractionState.floatValue = value }
+                                            animateFloatSafely(startPull, 0f, spec) { value ->
+                                                pullDownFractionState.floatValue = value
+                                            }
                                         }
                                         if (startHold != 0f) launch {
-                                            Animatable(startHold).animateTo(0f, MotionTokens.appleHoldBloomSpec()) {
+                                            animateFloatSafely(startHold, 0f, MotionTokens.appleHoldBloomSpec()) { value ->
                                                 holdProgressState.floatValue = value
                                             }
                                         }
@@ -708,16 +738,13 @@ class OverlayWindowHost(
             state.approvalPrompt != null
         val needsIme = isInteractive && state.needsKeyboardFocus
 
-        // §1 & §9: Enable hardware cross-window blur across active translucent glass states,
-        // keeping CAMERA_ONLY idle and Alert / NotificationPreview crisp and sharp.
+        // Enable hardware cross-window blur only on interactive expanded panels (never full-screen blur behind compact/idle pills)
         val isAlertOrNotifPrimary = state.primaryActivity is IslandActivity.Alert ||
             state.primaryActivity is IslandActivity.NotificationPreview
-        val isIdleNonInfo = state.mode == IslandMode.IDLE && settings.whenIdleMode != WhenIdleMode.INFO_PILL
-        val useCrossBlur = !settings.solidFallback &&
+        val useCrossBlur = isInteractive &&
+            !settings.solidFallback &&
             !settings.reduceGlass &&
             settings.pillStyle != PillStyle.BLACK &&
-            !isIdleNonInfo &&
-            !(state.mode == IslandMode.IDLE && settings.whenIdleMode == WhenIdleMode.HIDDEN) &&
             !isAlertOrNotifPrimary
 
         val isOtpVisible = state.hasActiveVisibleOtp
@@ -987,6 +1014,33 @@ class OverlayWindowHost(
                 runCatching { serviceContext.startActivity(i) }
             }
             else -> app.islandController.expand()
+        }
+    }
+
+    private suspend fun animateFloatSafely(
+        initialValue: Float,
+        targetValue: Float,
+        spec: AnimationSpec<Float>,
+        onUpdate: (Float) -> Unit
+    ) {
+        if (initialValue == targetValue) {
+            onUpdate(targetValue)
+            return
+        }
+        try {
+            withContext(AndroidUiDispatcher.Main) {
+                if (coroutineContext[MonotonicFrameClock] != null) {
+                    Animatable(initialValue).animateTo(targetValue, spec) {
+                        onUpdate(value)
+                    }
+                } else {
+                    onUpdate(targetValue)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IllegalStateException) {
+            onUpdate(targetValue)
         }
     }
 

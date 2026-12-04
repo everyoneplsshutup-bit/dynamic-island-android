@@ -15,6 +15,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -39,11 +40,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.system.PillStyle
@@ -72,29 +74,39 @@ internal const val LIQUID_EDGE_AGSL = """
     uniform float iRefractStrength;
     uniform float iBendScale;
     uniform float iChroma;
+    uniform float iCornerRadius;
 
-    float sdSuperellipse(float2 p, float2 b) {
-        float2 d = abs(p) / max(b, float2(1.0));
-        float k = pow(pow(d.x, 3.0) + pow(d.y, 3.0), 1.0 / 3.0);
-        return (k - 1.0) * min(b.x, b.y);
+    float sdRoundedBox(float2 p, float2 b, float r) {
+        float cr = clamp(r, 1.0, min(b.x, b.y));
+        float2 q = abs(p) - b + float2(cr);
+        return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - cr;
     }
 
     half4 main(float2 fragCoord) {
         float2 center = iResolution * 0.5;
         float2 p = fragCoord - center;
-        float dist = sdSuperellipse(p, center * 0.96);
-        float minHalf = min(center.x, center.y);
-        float rimWidth = clamp(minHalf * 0.16, 22.0, 58.0);
-        float edgeMask = smoothstep(-rimWidth, 0.0, dist);
-        float seamFade = smoothstep(0.0, max(minHalf * 0.55, 4.0), length(p));
-        float lensMask = edgeMask * seamFade;
-        float2 dir = normalize(p + float2(0.001));
-        float2 disp = dir * lensMask * iRefractStrength;
-        float2 bendOffset = p * lensMask * (iBendScale * 0.00065);
+        float minHalf = max(min(center.x, center.y), 2.0);
+        float2 halfSize = max(center - float2(1.0), float2(2.0));
+        float r = clamp(iCornerRadius, 1.0, min(halfSize.x, halfSize.y));
 
-        float2 uvCenter = clamp(fragCoord - disp + bendOffset, float2(0.0), iResolution);
-        float2 uvRed = clamp(fragCoord - disp * (1.0 + iChroma * 0.05) + bendOffset, float2(0.0), iResolution);
-        float2 uvBlue = clamp(fragCoord - disp * (1.0 - iChroma * 0.05) + bendOffset, float2(0.0), iResolution);
+        float dist = sdRoundedBox(p, halfSize, r);
+        float rimWidth = clamp(minHalf * 0.16, 22.0, 58.0);
+        float t = clamp((dist + rimWidth) / max(rimWidth, 1.0), 0.0, 1.0);
+        float lensMask = t * t * (3.0 - 2.0 * t);
+
+        float eps = 1.5;
+        float gx = sdRoundedBox(p + float2(eps, 0.0), halfSize, r) - sdRoundedBox(p - float2(eps, 0.0), halfSize, r);
+        float gy = sdRoundedBox(p + float2(0.0, eps), halfSize, r) - sdRoundedBox(p - float2(0.0, eps), halfSize, r);
+        float2 norm = normalize(float2(gx, gy) + float2(0.0001));
+
+        float bendMagnitude = (-iBendScale / 112.0);
+        float refractPx = iRefractStrength * bendMagnitude * lensMask;
+        float2 disp = norm * refractPx;
+
+        float chromaScale = iChroma * 0.045 * lensMask;
+        float2 uvCenter = clamp(fragCoord - disp, float2(1.0), iResolution - float2(1.0));
+        float2 uvRed = clamp(fragCoord - disp * (1.0 + chromaScale), float2(1.0), iResolution - float2(1.0));
+        float2 uvBlue = clamp(fragCoord - disp * (1.0 - chromaScale), float2(1.0), iResolution - float2(1.0));
 
         half4 baseCol = backgroundTex.eval(uvCenter);
         half4 redCol = backgroundTex.eval(uvRed);
@@ -102,9 +114,9 @@ internal const val LIQUID_EDGE_AGSL = """
         half3 refracted = half3(redCol.r, baseCol.g, blueCol.b);
 
         float2 lightDir = normalize(iLightPos - center + float2(0.001));
-        float rimDot = clamp(dot(dir, lightDir) * 0.5 + 0.5, 0.0, 1.0);
+        float rimDot = clamp(dot(norm, lightDir) * 0.5 + 0.5, 0.0, 1.0);
         float specBand = max(rimWidth * 0.45, 14.0);
-        float specular = smoothstep(-specBand, -1.0, dist) * (0.06 + 0.14 * rimDot);
+        float specular = smoothstep(-specBand, -1.0, dist) * (0.08 + 0.22 * rimDot);
 
         return half4(clamp(refracted + half3(specular), 0.0, 1.0), 1.0);
     }
@@ -123,7 +135,8 @@ class ReusableLiquidRefractionPainter {
         widthPx: Float,
         heightPx: Float,
         localOffsetX: Float = 0f,
-        localOffsetY: Float = 0f
+        localOffsetY: Float = 0f,
+        cornerRadiusPx: Float = minOf(widthPx, heightPx) * 0.25f
     ): ShaderBrush? {
         val shader = runtimeShader ?: return null
         val bmp = snapshot.bitmap ?: return null
@@ -149,10 +162,11 @@ class ReusableLiquidRefractionPainter {
             shader.setInputShader("backgroundTex", bmpShader)
             shader.setFloatUniform("iResolution", widthPx, heightPx)
             shader.setFloatUniform("iLightPos", widthPx * 0.25f, heightPx * 0.12f)
-            val refractStrengthPx = if (minOf(widthPx, heightPx) >= 320f) 14.5f else 10.5f
+            val refractStrengthPx = if (minOf(widthPx, heightPx) >= 240f) 24.0f else 16.0f
             shader.setFloatUniform("iRefractStrength", refractStrengthPx)
             shader.setFloatUniform("iBendScale", -112f)
             shader.setFloatUniform("iChroma", 6.0f)
+            shader.setFloatUniform("iCornerRadius", cornerRadiusPx.coerceAtLeast(4f))
             ShaderBrush(shader)
         }.getOrNull()
     }
@@ -276,15 +290,21 @@ fun Modifier.islandGlassChrome(
     val positionTrackMod = if (hasLiveBitmap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Modifier
             .onGloballyPositioned { coords ->
-                originInScreenPx = coords.positionInRoot()
+                originInScreenPx = coords.positionInWindow()
             }
             .drawBehind {
                 val snap = activeLiveSnapshot ?: return@drawBehind
+                val radiusPx = if (shape == CircleShape) {
+                    minOf(size.width, size.height) * 0.5f
+                } else {
+                    minOf(size.width, size.height) * 0.24f
+                }
                 val brush = painter?.createBrush(
                     snapshot = snap,
                     originInScreenPx = originInScreenPx,
                     widthPx = size.width,
-                    heightPx = size.height
+                    heightPx = size.height,
+                    cornerRadiusPx = radiusPx
                 )
                 if (brush != null) {
                     drawRect(brush = brush)
@@ -351,14 +371,17 @@ fun DrawScope.drawLiveMorphBackdrop(
         widthPx = widthPx,
         heightPx = heightPx,
         localOffsetX = left,
-        localOffsetY = 0f
+        localOffsetY = 0f,
+        cornerRadiusPx = cornerRadius.x
     ) ?: return
-    drawRoundRect(
-        brush = brush,
-        topLeft = Offset(left, 0f),
-        size = Size(widthPx, heightPx),
-        cornerRadius = cornerRadius
-    )
+    translate(left = left, top = 0f) {
+        drawRoundRect(
+            brush = brush,
+            topLeft = Offset.Zero,
+            size = Size(widthPx, heightPx),
+            cornerRadius = cornerRadius
+        )
+    }
 }
 
 @Composable

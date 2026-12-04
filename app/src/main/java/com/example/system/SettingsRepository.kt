@@ -11,8 +11,12 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -181,6 +185,7 @@ data class IslandSettings(
     val rotateAlbumArt: Boolean = true,
     val appleWidthIdlePill: Boolean = false,
     val energyRingEnabled: Boolean = true,
+    val idleRingColorArgb: Long = DEFAULT_IDLE_RING_COLOR_ARGB,
     val privacyDotsEnabled: Boolean = true,
 
     // 2. Motion & Audio
@@ -297,6 +302,7 @@ data class IslandSettings(
 ) {
     companion object {
         const val MAX_ISLAND_FEATURES = 8
+        const val DEFAULT_IDLE_RING_COLOR_ARGB = 0xFF34C759L
 
         fun defaultPerEventConfig(): Map<String, EventBehaviorConfig> =
             EventKind.entries.associate { it.name to EventBehaviorConfig(enabled = true, autoExpand = false) }
@@ -328,6 +334,25 @@ class SettingsRepository(private val context: Context) {
         encodeDefaults = true
     }
 
+    private val bootCache = context.applicationContext
+        .getSharedPreferences("dynamic_island_boot_cache", Context.MODE_PRIVATE)
+
+    private val _settingsState = MutableStateFlow(readBootSnapshot())
+    val settingsState: StateFlow<IslandSettings> = _settingsState.asStateFlow()
+
+    private fun readBootSnapshot(): IslandSettings {
+        val raw = runCatching { bootCache.getString("snapshot_json", null) }.getOrNull()
+        if (raw.isNullOrBlank()) return IslandSettings()
+        return runCatching { json.decodeFromString<IslandSettings>(raw) }
+            .getOrDefault(IslandSettings())
+    }
+
+    private fun writeBootSnapshot(s: IslandSettings) {
+        runCatching {
+            bootCache.edit().putString("snapshot_json", json.encodeToString(s)).apply()
+        }
+    }
+
     private object Keys {
         val ISLAND_ENABLED = booleanPreferencesKey("island_enabled")
         val PILL_STYLE = stringPreferencesKey("pill_style")
@@ -339,6 +364,7 @@ class SettingsRepository(private val context: Context) {
         val ROTATE_ALBUM_ART = booleanPreferencesKey("rotate_album_art")
         val APPLE_WIDTH_IDLE_PILL = booleanPreferencesKey("apple_width_idle_pill")
         val ENERGY_RING_ENABLED = booleanPreferencesKey("energy_ring_enabled")
+        val IDLE_RING_COLOR_ARGB = longPreferencesKey("idle_ring_color_argb")
         val PRIVACY_DOTS_ENABLED = booleanPreferencesKey("privacy_dots_enabled")
 
         val ANIMATION_SPEED = floatPreferencesKey("animation_speed")
@@ -459,6 +485,7 @@ class SettingsRepository(private val context: Context) {
             rotateAlbumArt = prefs[Keys.ROTATE_ALBUM_ART] ?: default.rotateAlbumArt,
             appleWidthIdlePill = prefs[Keys.APPLE_WIDTH_IDLE_PILL] ?: default.appleWidthIdlePill,
             energyRingEnabled = prefs[Keys.ENERGY_RING_ENABLED] ?: default.energyRingEnabled,
+            idleRingColorArgb = prefs[Keys.IDLE_RING_COLOR_ARGB] ?: default.idleRingColorArgb,
             privacyDotsEnabled = prefs[Keys.PRIVACY_DOTS_ENABLED] ?: default.privacyDotsEnabled,
 
             animationSpeed = prefs[Keys.ANIMATION_SPEED] ?: default.animationSpeed,
@@ -569,6 +596,9 @@ class SettingsRepository(private val context: Context) {
                 runCatching { json.decodeFromString<Map<String, EventBehaviorConfig>>(it) }.getOrNull()
             } ?: default.perEventConfig
         )
+    }.onEach { snapshot ->
+        _settingsState.value = snapshot
+        writeBootSnapshot(snapshot)
     }
 
     suspend fun update(transform: (IslandSettings) -> IslandSettings) {
@@ -578,6 +608,8 @@ class SettingsRepository(private val context: Context) {
     }
 
     private suspend fun writeAll(s: IslandSettings) {
+        _settingsState.value = s
+        writeBootSnapshot(s)
         context.settingsDataStore.edit { prefs ->
             prefs[Keys.ISLAND_ENABLED] = s.islandEnabled
             prefs[Keys.PILL_STYLE] = s.pillStyle.name
@@ -589,6 +621,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.ROTATE_ALBUM_ART] = s.rotateAlbumArt
             prefs[Keys.APPLE_WIDTH_IDLE_PILL] = s.appleWidthIdlePill
             prefs[Keys.ENERGY_RING_ENABLED] = s.energyRingEnabled
+            prefs[Keys.IDLE_RING_COLOR_ARGB] = s.idleRingColorArgb
             prefs[Keys.PRIVACY_DOTS_ENABLED] = s.privacyDotsEnabled
 
             prefs[Keys.ANIMATION_SPEED] = s.animationSpeed.coerceIn(0.5f, 1.8f)

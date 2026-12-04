@@ -93,6 +93,8 @@ class IslandService : AccessibilityService() {
     private var landscapeDebounceJob: Job? = null
     private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
     private var keyguardLockedListener: KeyguardManager.KeyguardLockedStateListener? = null
+    private var lastMeasuredCutoutSig: String = ""
+    private var lastTiltGuardSig: String = ""
 
     private var screenReceiverRegistered = false
     private val lockReceiver = object : BroadcastReceiver() {
@@ -128,43 +130,30 @@ class IslandService : AccessibilityService() {
             onSelectModePoint = { x, y -> handleSelectModePoint(app, x, y) }
         )
 
+        val initialSettings = app.settingsRepository.settingsState.value
+        latestSettings = initialSettings
         app.mediaHub.start()
-        measureDisplayCutout()
+        measureDisplayCutout(force = true)
         registerLockReceiver()
         registerKeyguardStateListener(app)
         registerDisplayListener(app)
         registerScreenshotObserver(app)
         IslandKeepAliveService.start(this)
 
-        serviceScope.launch {
-            val initialSettings = runCatching { app.settingsRepository.settingsFlow.first() }
-                .getOrDefault(IslandSettings())
-            latestSettings = initialSettings
-            app.settingsRepository.update { it.copy(accessibilityWasEnabled = true) }
+        val landscapeBlocked = isLandscapeHideActive(initialSettings, latestState)
+        app.islandController.setLandscapeHidden(landscapeBlocked)
+        if (initialSettings.islandEnabled && !landscapeBlocked) {
+            val attached = overlayHost?.attach(app, latestSettings, latestState, latestKeepAwake) == true
+            _isHostingOverlay.value = attached
+        }
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        app.islandController.setDeviceLocked(km?.isKeyguardLocked == true)
+        updateTiltMonitorGuards(app)
 
-            measureDisplayCutout()
-            val landscapeBlocked = isLandscapeHideActive(initialSettings, latestState)
-            app.islandController.setLandscapeHidden(landscapeBlocked)
-            if (initialSettings.islandEnabled && !landscapeBlocked) {
-                val attached = overlayHost?.attach(app, latestSettings, latestState, latestKeepAwake) == true
-                _isHostingOverlay.value = attached
-                if (attached && !postedInitialWelcome) {
-                    postedInitialWelcome = true
-                    app.islandController.upsertActivity(
-                        IslandActivity.Alert(
-                            id = "island_connected_${System.currentTimeMillis()}",
-                            kind = AlertKind.GENERAL,
-                            title = "Dynamic Island Active",
-                            subtitle = "Tap or pull down the pill"
-                        ),
-                        autoShowCompact = true,
-                        autoDismissMs = 2000L
-                    )
-                }
+        serviceScope.launch {
+            if (!initialSettings.accessibilityWasEnabled) {
+                app.settingsRepository.update { it.copy(accessibilityWasEnabled = true) }
             }
-            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-            app.islandController.setDeviceLocked(km?.isKeyguardLocked == true)
-            updateTiltMonitorGuards(app)
             observeStateAndSettings(app)
         }
     }
@@ -178,7 +167,7 @@ class IslandService : AccessibilityService() {
         landscapeDebounceJob?.cancel()
         landscapeDebounceJob = serviceScope.launch {
             if (!immediate) delay(300L)
-            measureDisplayCutout()
+            measureDisplayCutout(force = true)
             val shouldHide = isLandscapeHideActive(latestSettings, latestState)
             val wasHidden = latestState.isLandscapeHidden
             if (shouldHide) {
@@ -244,6 +233,9 @@ class IslandService : AccessibilityService() {
     private fun updateTiltMonitorGuards(app: DynamicIslandApp) {
         val zone = _liveExclusionZone.value
         val isPortrait = !(zone?.isLandscape ?: (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE))
+        val guardSig = "${latestSettings.autoRotateButtonEnabled}:$isPortrait:${latestState.isLandscapeHidden}:${latestState.hasActiveVisibleOtp}"
+        if (lastTiltGuardSig == guardSig) return
+        lastTiltGuardSig = guardSig
         app.tiltRotateMonitor.updateGuards(
             featureEnabled = latestSettings.autoRotateButtonEnabled,
             portraitScreen = isPortrait,
@@ -337,17 +329,24 @@ class IslandService : AccessibilityService() {
         super.onDestroy()
     }
 
-    private fun measureDisplayCutout() {
-        val zone = DeadZoneGeometry.measureLive(this, latestSettings)
+    private fun measureDisplayCutout(force: Boolean = false) {
+        val s = latestSettings
+        val cfg = resources.configuration
+        val sig = "${cfg.orientation}:${s.cutoutXOffsetDp}:${s.cutoutYOffsetDp}:${s.cutoutWidthDp}:${s.cutoutHeightDp}:${s.cutoutCornerRadiusDp}:${s.idleRingDiameterDp}"
+        if (!force && lastMeasuredCutoutSig == sig && _liveExclusionZone.value != null) {
+            return
+        }
+        lastMeasuredCutoutSig = sig
+        val zone = DeadZoneGeometry.measureLive(this, s)
         _liveExclusionZone.value = zone
         _detectedCutout.value = zone.cutoutRectPx
     }
 
     private fun observeStateAndSettings(app: DynamicIslandApp) {
         serviceScope.launch {
-            app.settingsRepository.settingsFlow.collectLatest { settings ->
+            app.settingsRepository.settingsState.collectLatest { settings ->
                 latestSettings = settings
-                measureDisplayCutout()
+                measureDisplayCutout(force = false)
                 val host = overlayHost ?: return@collectLatest
                 val landscapeBlocked = isLandscapeHideActive(settings, latestState)
                 app.islandController.setLandscapeHidden(landscapeBlocked)

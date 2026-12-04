@@ -294,7 +294,7 @@ fun SearchIslandPanel(
     var clipPreviewText by remember { mutableStateOf<String?>(null) }
     val recentPackageHistory = remember { mutableStateListOf<String>() }
     val appsCatalogVersion by app.searchEngine.appsVersion.collectAsState()
-    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
+    val settings by app.settingsRepository.settingsState.collectAsState()
     val scrollState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     val hostContext = LocalContext.current
@@ -1821,7 +1821,7 @@ fun VaultIslandPanel(
 ) {
     val activeItems by app.vaultManager.activeItems.collectAsState(initial = emptyList())
     val trashedItems by app.vaultManager.trashedItems.collectAsState(initial = emptyList())
-    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
+    val settings by app.settingsRepository.settingsState.collectAsState()
     val activeForegroundPkg by IslandService.currentForegroundApp.collectAsState()
 
     var currentFilter by remember { mutableStateOf(VaultFilter.ALL) }
@@ -3489,7 +3489,7 @@ fun AlertsIslandPanel(
     accentColor: Color,
     useGlass: Boolean = true
 ) {
-    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
+    val settings by app.settingsRepository.settingsState.collectAsState()
     val scope = rememberCoroutineScope()
     val expandedApps = remember { mutableStateMapOf<String, Boolean>() }
     var searchQuery by remember { mutableStateOf("") }

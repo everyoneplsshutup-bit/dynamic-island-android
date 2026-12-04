@@ -618,7 +618,7 @@ fun MusicTabScreen(
 ) {
     val context = LocalContext.current
     val mediaState by app.mediaHub.state.collectAsState()
-    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
+    val settings by app.settingsRepository.settingsState.collectAsState()
 
     val spinDeg = if (mediaState.isPlaying && settings.rotateAlbumArt) {
         (mediaState.positionMs / 38f) % 360f

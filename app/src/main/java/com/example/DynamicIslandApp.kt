@@ -124,10 +124,10 @@ class DynamicIslandApp : Application() {
         batteryMonitor.start()
         privacyOpsMonitor.start()
         audioSystemMonitor.start()
-        calendarMonitor.start()
-        publishDirectShareShortcuts()
 
         appScope.launch {
+            calendarMonitor.start()
+            publishDirectShareShortcuts()
             vaultManager.processExpirations()
             database.taskDao().deleteCompletedOlderThan(System.currentTimeMillis() - 24L * 60L * 60L * 1000L)
         }
