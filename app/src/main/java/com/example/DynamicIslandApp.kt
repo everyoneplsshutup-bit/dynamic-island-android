@@ -141,9 +141,19 @@ class DynamicIslandApp : Application() {
                 islandController.updateTiltRotateState(tiltState)
             }
         }
-        appScope.launch {
+        appScope.launch(Dispatchers.Main.immediate) {
             islandController.state.collect { s ->
                 liveBackdropManager.setDeviceLocked(s.isDeviceLocked)
+                val isPureIdle = s.mode == com.example.island.IslandMode.IDLE &&
+                    !s.isFlashlightCardOpen &&
+                    s.approvalPrompt == null &&
+                    s.ocrSelection == null &&
+                    !s.isCalibrationPreview
+                if (isPureIdle) {
+                    liveBackdropManager.onPanelClosed()
+                } else {
+                    liveBackdropManager.onPanelOpened()
+                }
             }
         }
         appScope.launch {

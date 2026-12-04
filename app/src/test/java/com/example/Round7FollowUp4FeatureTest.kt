@@ -889,6 +889,94 @@ class Round7FollowUp4FeatureTest {
         assertFalse(mgr.isLiveFrameUsableNow())
     }
 
+    @Test
+    fun `followUp9 capture loop stops when any panel opens and produces no frames while open`() {
+        var now = 10_000L
+        val mgr = LiveBackdropManager(clockMs = { now })
+        mgr.onProjectionSessionStarted()
+        val controller = IslandController()
+        val settings = com.example.system.IslandSettings(
+            islandEnabled = true,
+            solidFallback = false,
+            reduceGlass = false,
+            pillStyle = com.example.system.PillStyle.LIQUID_GLASS
+        )
+
+        // Start in IDLE: capture is permitted and clean idle frame publishes
+        assertEquals(IslandMode.IDLE, controller.state.value.mode)
+        assertTrue(com.example.ocr.MediaProjectionCaptureService.isSafeIdleCaptureState(controller.state.value, settings))
+        val idleBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(AndroidColor.rgb(45, 140, 210)) }
+        assertTrue(mgr.publishCapturedFrame(idleBmp, 1080, 2400, now, capturedWhileIdle = true))
+        val frozenHash = mgr.snapshot.value.sparseHash
+
+        // Open MEDIUM (IDLE -> MEDIUM): capture gating immediately becomes false and backdrop freezes
+        controller.openFromPill(twoStageOpen = true)
+        assertEquals(IslandMode.MEDIUM, controller.state.value.mode)
+        assertFalse(com.example.ocr.MediaProjectionCaptureService.isSafeIdleCaptureState(controller.state.value, settings))
+        assertFalse(com.example.ocr.MediaProjectionCaptureService.isActivelyCapturingBackdrop.value)
+        mgr.onPanelOpened()
+        assertTrue(mgr.snapshot.value.isFrozenForOpenPanel)
+
+        // Attempt to publish another frame while MEDIUM or EXPANDED is open -> rejected, bitmap recycled, hash unchanged
+        val openPanelBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(AndroidColor.rgb(220, 60, 120)) }
+        now += 250L
+        assertFalse(mgr.publishCapturedFrame(openPanelBmp, 1080, 2400, now, capturedWhileIdle = false))
+        assertTrue(openPanelBmp.isRecycled)
+        assertEquals(frozenHash, mgr.snapshot.value.sparseHash)
+
+        // Expand further to EXPANDED & open flashlight card -> capture still stopped
+        controller.expand()
+        assertEquals(IslandMode.EXPANDED, controller.state.value.mode)
+        assertFalse(com.example.ocr.MediaProjectionCaptureService.isSafeIdleCaptureState(controller.state.value, settings))
+
+        controller.collapseToIdle()
+        assertEquals(IslandMode.IDLE, controller.state.value.mode)
+        assertTrue(com.example.ocr.MediaProjectionCaptureService.isSafeIdleCaptureState(controller.state.value, settings))
+
+        controller.setFlashlightCardOpen(true)
+        assertFalse(com.example.ocr.MediaProjectionCaptureService.isSafeIdleCaptureState(controller.state.value, settings))
+        controller.setFlashlightCardOpen(false)
+        assertTrue(com.example.ocr.MediaProjectionCaptureService.isSafeIdleCaptureState(controller.state.value, settings))
+    }
+
+    @Test
+    fun `followUp9 open panel uses frozen idle frame across long duration and falls back cleanly to blur-only without idle frame`() {
+        var now = 20_000L
+        val mgr = LiveBackdropManager(clockMs = { now })
+        mgr.onProjectionSessionStarted()
+
+        // Case 1: Session started while panel already open (no clean idle frame) -> clean blur-only fallback
+        mgr.onPanelOpened()
+        assertNull(mgr.snapshot.value.bitmap)
+        assertFalse(mgr.snapshot.value.isFrozenForOpenPanel)
+        assertFalse(mgr.isLiveFrameUsableNow())
+
+        // Even if an accidental non-idle frame arrives, it is discarded -> stays blur-only
+        val dirtyBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(AndroidColor.rgb(180, 90, 40)) }
+        assertFalse(mgr.publishCapturedFrame(dirtyBmp, 1080, 2400, now, capturedWhileIdle = false))
+        assertTrue(dirtyBmp.isRecycled)
+        assertNull(mgr.snapshot.value.bitmap)
+        assertFalse(mgr.isLiveFrameUsableNow())
+
+        // Case 2: Return to IDLE, capture clean idle frame, then open panel and hold open for 5s (> 1200ms)
+        mgr.onPanelClosed()
+        now += 100L
+        val cleanIdleBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(AndroidColor.rgb(65, 175, 115)) }
+        assertTrue(mgr.publishCapturedFrame(cleanIdleBmp, 1080, 2400, now, capturedWhileIdle = true))
+        mgr.onPanelOpened()
+
+        now += 5_000L
+        assertFalse(mgr.evaluateStaleness(now))
+        assertTrue(mgr.snapshot.value.isFrozenForOpenPanel)
+        assertTrue(cleanIdleBmp === mgr.snapshot.value.bitmap)
+        assertTrue(mgr.isLiveFrameUsableNow())
+
+        // Closing panel unfreezes so fresh idle captures can resume
+        mgr.onPanelClosed()
+        assertFalse(mgr.snapshot.value.isFrozenForOpenPanel)
+        assertTrue(mgr.isLiveFrameUsableNow())
+    }
+
     // -------------------------------------------------------------------------
     // F3 expiry: expireOtp clears otpCode from queue & history and collapses pill
     // -------------------------------------------------------------------------

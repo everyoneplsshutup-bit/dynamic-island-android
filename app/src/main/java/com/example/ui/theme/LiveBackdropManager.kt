@@ -21,15 +21,19 @@ data class LiveBackdropSnapshot(
     val isDeviceLocked: Boolean = false,
     val isConsentDeclined: Boolean = false,
     val isCapturingOverlayHidden: Boolean = false,
+    val capturedWhileIdle: Boolean = true,
+    val isFrozenForOpenPanel: Boolean = false,
     val fallbackReason: String? = null
 ) {
     fun isUsableAt(nowMs: Long, staleThresholdMs: Long = LiveBackdropManager.STALE_THRESHOLD_MS): Boolean {
         val bmp = bitmap ?: return false
         if (bmp.isRecycled) return false
+        if (!capturedWhileIdle) return false
         if (!isProjectionSessionActive || isConsentDeclined || isDeviceLocked || isUniformBlack || isStale) {
             return false
         }
         if (frameTimestampMs <= 0L) return false
+        if (isFrozenForOpenPanel) return true
         return (nowMs - frameTimestampMs) <= staleThresholdMs
     }
 }
@@ -37,14 +41,14 @@ data class LiveBackdropSnapshot(
 /**
  * Manages live downscaled MediaProjection background frames for PillStyle.LIQUID_GLASS.
  *
- * Android API 33 constraint:
- * - Overlay windows cannot read pixels from other apps via RenderEffect or PixelCopy.
- * - Cross-window blur (FLAG_BLUR_BEHIND) is blur-only, never refraction.
- * - Therefore Liquid Glass refraction captures a 2x downscaled background via MediaProjection,
- *   hides the island overlay during the capture pass (isCapturing self-capture guard), hashes a
- *   sparse 8x8 grid so static screens trigger zero repaints, and falls back to blur-only whenever
- *   consent is declined, the device is locked, frames go stale (>1200ms), or FLAG_SECURE /
- *   SurfaceView yields a uniform-black frame.
+ * Self-capture ghosting prevention:
+ * - Captures ONLY while the island is in IDLE mode (small pill only, no panel/card open) with all
+ *   overlay windows hidden (`runGuardedCapturePass`).
+ * - Immediately freezes the clean idle frame (`onPanelOpened`) when any panel opens and stops
+ *   re-capturing until the panel closes (`onPanelClosed`).
+ * - Discards any non-idle frame (`capturedWhileIdle == false`) and falls back cleanly to blur-only
+ *   whenever no clean idle frame is available, consent is declined, device is locked, idle frames go
+ *   stale (>1200ms), or FLAG_SECURE / SurfaceView yields a uniform-black frame.
  */
 class LiveBackdropManager(
     private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
@@ -110,12 +114,57 @@ class LiveBackdropManager(
         )
     }
 
+    /**
+     * Called when any panel opens (MEDIUM / EXPANDED / LINE / card).
+     * Freezes the last clean idle backdrop frame without re-capturing while the panel is visible.
+     * If no clean idle frame exists, drops to clean blur-only fallback.
+     */
     fun onPanelOpened() {
         val cur = _snapshot.value
         if (!cur.isProjectionSessionActive || cur.isDeviceLocked || cur.isConsentDeclined) return
-        lastHeartbeatMs = clockMs()
-        if (cur.isStale) {
-            _snapshot.value = cur.copy(isStale = false, fallbackReason = null)
+        val hasCleanIdleFrame = cur.bitmap != null &&
+            !cur.bitmap.isRecycled &&
+            cur.capturedWhileIdle &&
+            !cur.isUniformBlack &&
+            !cur.isStale &&
+            cur.frameTimestampMs > 0L
+
+        if (hasCleanIdleFrame) {
+            if (!cur.isFrozenForOpenPanel || cur.isCapturingOverlayHidden) {
+                _snapshot.value = cur.copy(
+                    isFrozenForOpenPanel = true,
+                    isCapturingOverlayHidden = false,
+                    fallbackReason = null
+                )
+            }
+        } else {
+            val prev = cur.bitmap
+            _snapshot.value = cur.copy(
+                bitmap = null,
+                isFrozenForOpenPanel = false,
+                isCapturingOverlayHidden = false,
+                fallbackReason = cur.fallbackReason ?: "Blur-only fallback (waiting for clean idle frame)"
+            )
+            rotateRetiredBitmap(prev)
+        }
+    }
+
+    /**
+     * Called when all panels close and the island returns to IDLE.
+     * Unfreezes backdrop freshness tracking so idle capture can safely resume.
+     */
+    fun onPanelClosed() {
+        val cur = _snapshot.value
+        val now = clockMs()
+        lastHeartbeatMs = now
+        val hasCleanIdleFrame = cur.bitmap != null && !cur.bitmap.isRecycled && cur.capturedWhileIdle && !cur.isUniformBlack
+        if (cur.isFrozenForOpenPanel || (hasCleanIdleFrame && cur.isStale)) {
+            _snapshot.value = cur.copy(
+                isFrozenForOpenPanel = false,
+                isStale = false,
+                frameTimestampMs = if (hasCleanIdleFrame) now else cur.frameTimestampMs,
+                fallbackReason = if (hasCleanIdleFrame) null else cur.fallbackReason
+            )
         }
     }
 
@@ -199,19 +248,38 @@ class LiveBackdropManager(
     }
 
     /**
-     * Publishes a captured downscaled frame only when its sparse pixel grid hash changes or
-     * when transitioning out of stale / FLAG_SECURE black state.
-     * Returns true if a new visual state was published (causing a redraw), false if skipped.
+     * Publishes a captured downscaled frame only when:
+     * - It was captured strictly while IDLE (`capturedWhileIdle == true`),
+     * - No panel is currently frozen open (`!isFrozenForOpenPanel`),
+     * - Its sparse pixel grid hash changes or recovers from stale / FLAG_SECURE black state.
+     * Non-idle frames are discarded to eliminate panel self-capture ghosting.
      */
     fun publishCapturedFrame(
         bitmap: Bitmap,
         screenWidthPx: Int,
         screenHeightPx: Int,
-        capturedAtMs: Long = clockMs()
+        capturedAtMs: Long = clockMs(),
+        capturedWhileIdle: Boolean = true
     ): Boolean {
         val cur = _snapshot.value
         if (cur.isDeviceLocked) {
             if (!bitmap.isRecycled) bitmap.recycle()
+            return false
+        }
+
+        if (!capturedWhileIdle || cur.isFrozenForOpenPanel) {
+            if (!bitmap.isRecycled) bitmap.recycle()
+            // Discard any stale non-idle bitmap if one existed; keep clean frozen idle frame if present
+            if (cur.bitmap != null && !cur.capturedWhileIdle) {
+                val prev = cur.bitmap
+                _snapshot.value = cur.copy(
+                    bitmap = null,
+                    capturedWhileIdle = false,
+                    isFrozenForOpenPanel = false,
+                    fallbackReason = "Blur-only fallback (discarded panel frame)"
+                )
+                rotateRetiredBitmap(prev)
+            }
             return false
         }
 
@@ -227,6 +295,8 @@ class LiveBackdropManager(
                     frameTimestampMs = capturedAtMs,
                     isUniformBlack = true,
                     isStale = false,
+                    capturedWhileIdle = true,
+                    isFrozenForOpenPanel = false,
                     fallbackReason = "Blur-only fallback (FLAG_SECURE or SurfaceView content)"
                 )
                 rotateRetiredBitmap(prev)
@@ -237,6 +307,7 @@ class LiveBackdropManager(
 
         val hashMatches = cur.bitmap != null &&
             !cur.bitmap.isRecycled &&
+            cur.capturedWhileIdle &&
             !cur.isUniformBlack &&
             !cur.isStale &&
             cur.sparseHash == hash &&
@@ -244,8 +315,11 @@ class LiveBackdropManager(
             cur.screenHeightPx == screenHeightPx
 
         if (hashMatches) {
-            // Static background: refresh heartbeat silently without triggering recomposition/redraw
+            // Static background: refresh heartbeat & timestamp quietly using existing bitmap (zero shader churn)
             if (!bitmap.isRecycled) bitmap.recycle()
+            if ((capturedAtMs - cur.frameTimestampMs) >= (staleThresholdMs / 2L)) {
+                _snapshot.value = cur.copy(frameTimestampMs = capturedAtMs)
+            }
             return false
         }
 
@@ -261,6 +335,8 @@ class LiveBackdropManager(
             isProjectionSessionActive = true,
             isUniformBlack = false,
             isStale = false,
+            capturedWhileIdle = true,
+            isFrozenForOpenPanel = false,
             fallbackReason = null
         )
         rotateRetiredBitmap(prev)
@@ -268,12 +344,16 @@ class LiveBackdropManager(
     }
 
     /**
-     * Marks any previously captured frame stale once age exceeds [staleThresholdMs], dropping the
-     * bitmap so Liquid Glass falls back cleanly to blur-only instead of showing a frozen bend.
+     * Marks any unfrozen idle frame stale once age exceeds [staleThresholdMs], dropping the
+     * bitmap so Liquid Glass falls back cleanly to blur-only.
+     * Frozen open-panel idle frames remain valid until the panel closes.
      */
     fun evaluateStaleness(nowMs: Long = clockMs()): Boolean {
         val cur = _snapshot.value
         if (!cur.isProjectionSessionActive || cur.isDeviceLocked || cur.isConsentDeclined) {
+            return false
+        }
+        if (cur.isFrozenForOpenPanel && cur.capturedWhileIdle) {
             return false
         }
         val refTime = maxOf(lastHeartbeatMs, cur.frameTimestampMs)
@@ -283,6 +363,7 @@ class LiveBackdropManager(
                 _snapshot.value = cur.copy(
                     bitmap = null,
                     isStale = true,
+                    isFrozenForOpenPanel = false,
                     fallbackReason = "Blur-only fallback (live frame paused or stale)"
                 )
                 rotateRetiredBitmap(prev)
@@ -314,6 +395,8 @@ class LiveBackdropManager(
             isDeviceLocked = locked,
             isConsentDeclined = consentDeclined,
             isCapturingOverlayHidden = false,
+            capturedWhileIdle = true,
+            isFrozenForOpenPanel = false,
             fallbackReason = reason
         )
         rotateRetiredBitmap(prev)

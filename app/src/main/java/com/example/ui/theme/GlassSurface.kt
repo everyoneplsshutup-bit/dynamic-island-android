@@ -103,10 +103,10 @@ internal const val LIQUID_EDGE_AGSL = """
         float refractPx = iRefractStrength * bendMagnitude * lensMask;
         float2 disp = norm * refractPx;
 
-        float chromaScale = iChroma * 0.045 * lensMask;
-        float2 uvCenter = clamp(fragCoord - disp, float2(1.0), iResolution - float2(1.0));
-        float2 uvRed = clamp(fragCoord - disp * (1.0 + chromaScale), float2(1.0), iResolution - float2(1.0));
-        float2 uvBlue = clamp(fragCoord - disp * (1.0 - chromaScale), float2(1.0), iResolution - float2(1.0));
+        float chromaScale = clamp(iChroma * 0.008, 0.0, 0.05) * lensMask;
+        float2 uvCenter = clamp(fragCoord - disp, float2(0.5), iResolution - float2(0.5));
+        float2 uvRed = clamp(fragCoord - disp * (1.0 + chromaScale), float2(0.5), iResolution - float2(0.5));
+        float2 uvBlue = clamp(fragCoord - disp * (1.0 - chromaScale), float2(0.5), iResolution - float2(0.5));
 
         half4 baseCol = backgroundTex.eval(uvCenter);
         half4 redCol = backgroundTex.eval(uvRed);
@@ -162,7 +162,7 @@ class ReusableLiquidRefractionPainter {
             shader.setInputShader("backgroundTex", bmpShader)
             shader.setFloatUniform("iResolution", widthPx, heightPx)
             shader.setFloatUniform("iLightPos", widthPx * 0.25f, heightPx * 0.12f)
-            val refractStrengthPx = if (minOf(widthPx, heightPx) >= 240f) 24.0f else 16.0f
+            val refractStrengthPx = if (minOf(widthPx, heightPx) >= 240f) 14.0f else 10.0f
             shader.setFloatUniform("iRefractStrength", refractStrengthPx)
             shader.setFloatUniform("iBendScale", -112f)
             shader.setFloatUniform("iChroma", 6.0f)

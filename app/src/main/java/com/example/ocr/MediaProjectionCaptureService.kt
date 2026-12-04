@@ -24,17 +24,26 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.example.DynamicIslandApp
 import com.example.R
 import com.example.island.AlertKind
 import com.example.island.IslandActivity
+import com.example.island.IslandMode
+import com.example.island.IslandState
+import com.example.system.IslandSettings
+import com.example.system.PillStyle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -52,6 +61,28 @@ class MediaProjectionCaptureService : Service() {
         const val ACTION_STOP_RECORDING = "com.example.action.STOP_SCREEN_RECORDING"
         const val ACTION_STOP_LIVE_BACKDROP = "com.example.action.STOP_LIVE_BACKDROP"
         private const val NOTIF_ID = 3042
+
+        private val _isActivelyCapturingBackdrop = MutableStateFlow(false)
+        val isActivelyCapturingBackdrop: StateFlow<Boolean> = _isActivelyCapturingBackdrop.asStateFlow()
+
+        /**
+         * Live MediaProjection backdrop capture may run ONLY when the island is purely IDLE
+         * (small pill only, no expanded/medium/line/compact panel, card, or prompt open).
+         * When any panel opens, capture must stop immediately so the panel never self-captures.
+         */
+        fun isSafeIdleCaptureState(state: IslandState, settings: IslandSettings): Boolean {
+            return state.mode == IslandMode.IDLE &&
+                !state.isDeviceLocked &&
+                !state.isLandscapeHidden &&
+                !state.isFlashlightCardOpen &&
+                state.approvalPrompt == null &&
+                state.ocrSelection == null &&
+                !state.isCalibrationPreview &&
+                settings.islandEnabled &&
+                !settings.solidFallback &&
+                !settings.reduceGlass &&
+                settings.pillStyle == PillStyle.LIQUID_GLASS
+        }
 
         fun formatScreenRecordingFilename(
             date: java.util.Date = java.util.Date(),
@@ -466,8 +497,18 @@ class MediaProjectionCaptureService : Service() {
             return
         }
         val dm = resources.displayMetrics
-        val screenW = dm.widthPixels.coerceAtLeast(2)
-        val screenH = dm.heightPixels.coerceAtLeast(2)
+        val (screenW, screenH) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = runCatching {
+                getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
+            }.getOrNull()
+            if (bounds != null && bounds.width() > 1 && bounds.height() > 1) {
+                bounds.width() to bounds.height()
+            } else {
+                dm.widthPixels.coerceAtLeast(2) to dm.heightPixels.coerceAtLeast(2)
+            }
+        } else {
+            dm.widthPixels.coerceAtLeast(2) to dm.heightPixels.coerceAtLeast(2)
+        }
         val downW = (screenW / com.example.ui.theme.LiveBackdropManager.DOWNSCALE_FACTOR).coerceAtLeast(2)
         val downH = (screenH / com.example.ui.theme.LiveBackdropManager.DOWNSCALE_FACTOR).coerceAtLeast(2)
         val densityDpi = dm.densityDpi
@@ -511,54 +552,64 @@ class MediaProjectionCaptureService : Service() {
                 app.settingsRepository.settingsState.collect { latestSettings = it }
             }
             var wasCapturing = false
+            var returningFromOpen = false
             try {
                 while (isActive && projection === mp) {
                     val islandState = app.islandController.state.value
-                    val isPanelOpen = islandState.mode == com.example.island.IslandMode.LINE ||
-                        islandState.mode == com.example.island.IslandMode.MEDIUM ||
-                        islandState.mode == com.example.island.IslandMode.EXPANDED
-                    val shouldCaptureLiveBackdrop = isPanelOpen &&
-                        latestSettings.islandEnabled &&
-                        !latestSettings.solidFallback &&
-                        !latestSettings.reduceGlass &&
-                        latestSettings.pillStyle == com.example.system.PillStyle.LIQUID_GLASS &&
-                        !islandState.isDeviceLocked &&
-                        !islandState.isLandscapeHidden
+                    val shouldCaptureIdle = isSafeIdleCaptureState(islandState, latestSettings)
 
-                    if (!shouldCaptureLiveBackdrop) {
+                    if (!shouldCaptureIdle) {
+                        _isActivelyCapturingBackdrop.value = false
                         wasCapturing = false
-                        // Drain any queued buffer without hiding overlay or spinning CPU while idle
+                        val hasOpenUi = islandState.mode == IslandMode.LINE ||
+                            islandState.mode == IslandMode.MEDIUM ||
+                            islandState.mode == IslandMode.EXPANDED ||
+                            islandState.mode == IslandMode.COMPACT ||
+                            islandState.mode == IslandMode.SPLIT ||
+                            islandState.isFlashlightCardOpen ||
+                            islandState.approvalPrompt != null ||
+                            islandState.ocrSelection != null
+                        if (hasOpenUi) {
+                            app.liveBackdropManager.onPanelOpened()
+                        }
+                        // Stop capturing completely while any panel is open; wait reactively until IDLE
                         runCatching { reader.acquireLatestImage()?.close() }
-                        kotlinx.coroutines.flow.combine(
+                        combine(
                             app.islandController.state,
                             app.settingsRepository.settingsState
                         ) { st, cfg ->
-                            val open = st.mode == com.example.island.IslandMode.LINE ||
-                                st.mode == com.example.island.IslandMode.MEDIUM ||
-                                st.mode == com.example.island.IslandMode.EXPANDED
-                            open && cfg.islandEnabled && !cfg.solidFallback && !cfg.reduceGlass &&
-                                cfg.pillStyle == com.example.system.PillStyle.LIQUID_GLASS &&
-                                !st.isDeviceLocked && !st.isLandscapeHidden
+                            isSafeIdleCaptureState(st, cfg)
                         }.first { it }
+                        returningFromOpen = true
+                        app.liveBackdropManager.onPanelClosed()
+                        // Allow panel collapse animation to finish clearing compositor buffers before next idle shot
+                        delay(300L)
                         continue
                     }
 
                     if (!wasCapturing) {
                         wasCapturing = true
-                        app.liveBackdropManager.onPanelOpened()
-                        delay(20L)
+                        _isActivelyCapturingBackdrop.value = true
+                        if (returningFromOpen) {
+                            returningFromOpen = false
+                        }
                     } else {
                         app.liveBackdropManager.evaluateStaleness()
                     }
 
                     val frameBmp = app.liveBackdropManager.runGuardedCapturePass {
-                        // Drain any pre-hide frame so next acquired frame is strictly post-hide background only
+                        // Drain queued pre-hide frame, wait >=3 vsyncs after View.INVISIBLE so pill is never captured
                         runCatching { reader.acquireLatestImage()?.close() }
-                        delay(28L)
+                        delay(55L)
+                        if (!isSafeIdleCaptureState(app.islandController.state.value, latestSettings)) {
+                            return@runGuardedCapturePass null
+                        }
                         var image = runCatching { reader.acquireLatestImage() }.getOrNull()
                         if (image == null) {
-                            delay(24L)
-                            image = runCatching { reader.acquireLatestImage() }.getOrNull()
+                            delay(28L)
+                            if (isSafeIdleCaptureState(app.islandController.state.value, latestSettings)) {
+                                image = runCatching { reader.acquireLatestImage() }.getOrNull()
+                            }
                         }
                         if (image != null) {
                             try {
@@ -572,14 +623,24 @@ class MediaProjectionCaptureService : Service() {
                     }
 
                     if (frameBmp != null) {
-                        app.liveBackdropManager.publishCapturedFrame(frameBmp, screenW, screenH)
+                        val stillIdle = isSafeIdleCaptureState(app.islandController.state.value, latestSettings)
+                        app.liveBackdropManager.publishCapturedFrame(
+                            bitmap = frameBmp,
+                            screenWidthPx = screenW,
+                            screenHeightPx = screenH,
+                            capturedWhileIdle = stillIdle
+                        )
+                        if (!stillIdle) {
+                            app.liveBackdropManager.onPanelOpened()
+                        }
                     } else {
                         app.liveBackdropManager.evaluateStaleness()
                     }
 
-                    delay(180L)
+                    delay(380L)
                 }
             } finally {
+                _isActivelyCapturingBackdrop.value = false
                 settingsCollectJob.cancel()
             }
         }
@@ -608,6 +669,7 @@ class MediaProjectionCaptureService : Service() {
     }
 
     private fun stopLiveBackdropCapture(reason: String) {
+        _isActivelyCapturingBackdrop.value = false
         liveBackdropJob?.cancel()
         liveBackdropJob = null
         (applicationContext as? DynamicIslandApp)?.liveBackdropManager?.onProjectionSessionStopped(reason)
@@ -615,6 +677,7 @@ class MediaProjectionCaptureService : Service() {
     }
 
     private fun tearDownProjectionOnly() {
+        _isActivelyCapturingBackdrop.value = false
         liveBackdropJob?.cancel()
         liveBackdropJob = null
         val mp = projection
