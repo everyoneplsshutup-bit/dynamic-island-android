@@ -736,16 +736,17 @@ class MediaProjectionCaptureService : Service() {
                     if (!shouldCaptureIdle) {
                         _isActivelyCapturingBackdrop.value = false
                         wasCapturing = false
-                        val hasOpenUi = islandState.mode == IslandMode.LINE ||
+                        val hasOpenPanel = islandState.mode == IslandMode.LINE ||
                             islandState.mode == IslandMode.MEDIUM ||
                             islandState.mode == IslandMode.EXPANDED ||
-                            islandState.mode == IslandMode.COMPACT ||
-                            islandState.mode == IslandMode.SPLIT ||
                             islandState.isFlashlightCardOpen ||
                             islandState.approvalPrompt != null ||
                             islandState.ocrSelection != null
-                        if (hasOpenUi) {
-                            app.liveBackdropManager.onPanelOpened()
+                        val isCompactOrSplit = islandState.mode == IslandMode.COMPACT ||
+                            islandState.mode == IslandMode.SPLIT
+                        when {
+                            hasOpenPanel -> app.liveBackdropManager.onPanelOpened()
+                            isCompactOrSplit -> app.liveBackdropManager.onCompactEntered()
                         }
                         // Stop capturing completely while any panel is open; bounded wait until IDLE
                         runCatching { reader.acquireLatestImage()?.close() }

@@ -1034,7 +1034,7 @@ class DynamicIslandRobolectricTest {
         assertEquals(1.0f, MotionTokens.ROUND7_HANDOVER_DAMPING, 0.0001f)
         assertEquals(438f, MotionTokens.ROUND7_HANDOVER_STIFFNESS, 0.0001f)
         assertEquals(0.85f, MotionTokens.HANDOVER_FRACTION_THRESHOLD, 0.0001f)
-        assertEquals(150, MotionTokens.CLOSE_CONTENT_FADE_MS)
+        assertEquals(300, MotionTokens.CLOSE_CONTENT_FADE_MS)
 
         val lineMetrics = com.example.island.DeadZoneGeometry.compactLineMetrics(27f, 34f)
         assertTrue(lineMetrics.totalWidthDp <= com.example.island.DeadZoneGeometry.COMPACT_LINE_HARD_CAP_DP)

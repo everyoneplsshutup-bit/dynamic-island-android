@@ -27,7 +27,7 @@ sealed interface TierAResult {
         val selectionState: OcrSelectionState
     ) : TierAResult
 
-    data class NoText(val bounds: Rect?) : TierAResult
+    data class NoText(val bounds: Rect?, val blockBounds: Rect? = null) : TierAResult
     data class Refused(val reason: String) : TierAResult
 }
 
@@ -95,6 +95,8 @@ object TierAAccessibilityReader {
         var hitSensitive = false
         var smallestBounds: Rect? = null
         var smallestArea = Long.MAX_VALUE
+        var blockLevelBounds: Rect? = null
+        var blockLevelArea = 0L
 
         fun visit(node: AccessibilityNodeInfo, depth: Int) {
             val rect = Rect()
@@ -111,6 +113,13 @@ object TierAAccessibilityReader {
                 smallestArea = area
                 smallestBounds = Rect(rect)
             }
+            // Track largest non-oversize block container containing the tap for Tier B (§10-4)
+            if (!SelectionCoordinateMapper.isOversizeSelection(rect, screenW, screenH, 0.80f) &&
+                area > blockLevelArea
+            ) {
+                blockLevelArea = area
+                blockLevelBounds = Rect(rect)
+            }
 
             val text = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
             val className = node.className?.toString().orEmpty()
@@ -126,8 +135,9 @@ object TierAAccessibilityReader {
                 className.contains("PlayerView", ignoreCase = true) ||
                 className.contains("Video", ignoreCase = true)
 
-            val isHugeContainer = SelectionCoordinateMapper.isOversizeSelection(rect, screenW, screenH, 0.75f) ||
-                (!isTextWidget && (rect.width() > (screenW * 0.78f) || rect.height() > (screenH * 0.65f)))
+            // §10-3: Raised thresholds so normal slightly-bigger paragraph nodes remain candidates
+            val isHugeContainer = SelectionCoordinateMapper.isOversizeSelection(rect, screenW, screenH, 0.82f) ||
+                (!isTextWidget && (rect.width() > (screenW * 0.92f) && rect.height() > (screenH * 0.78f)))
             val isLargeNonTextDesc = text == null && !isTextWidget && (rect.height() > 280 || rect.width() > 700)
 
             val desc = if ((isImageOrVideoWidget && text == null) || isHugeContainer || isLargeNonTextDesc) {
@@ -157,7 +167,7 @@ object TierAAccessibilityReader {
         }
 
         if (candidates.isEmpty()) {
-            return TierAResult.NoText(smallestBounds)
+            return TierAResult.NoText(smallestBounds, blockBounds = blockLevelBounds ?: smallestBounds)
         }
 
         val withText = candidates.filter { it.text != null }
@@ -263,7 +273,7 @@ object TierAAccessibilityReader {
                 putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, 0)
                 putInt(
                     AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH,
-                    text.length.coerceAtMost(256)
+                    text.length.coerceAtMost(2048)
                 )
             }
             val ok = node.refreshWithExtraData(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY, args)
@@ -305,15 +315,27 @@ object TierAAccessibilityReader {
             val width = safeBounds.width().coerceAtLeast(40)
 
             val lineStarts = IntArray(lineCount)
+            val lineBlockIds = IntArray(lineCount)
             var running = 0
+            var currentBlockId = 0
             for (li in 0 until lineCount) {
                 lineStarts[li] = running
+                if (li > 0 && rawLines[li - 1].isBlank() && rawLines[li].isNotBlank()) {
+                    currentBlockId++
+                }
+                lineBlockIds[li] = currentBlockId
                 running += rawLines[li].length + 1
             }
 
             matches.map { match ->
                 val sIdx = match.range.first
                 val eIdx = match.range.last + 1
+
+                var li = 0
+                while (li + 1 < lineCount && lineStarts[li + 1] <= sIdx) {
+                    li++
+                }
+                val tokenBlockId = lineBlockIds[li]
 
                 val exactRect: Rect? = if (charLocations != null && sIdx < charLocations.size) {
                     val lastLocIdx = (eIdx - 1).coerceAtMost(charLocations.lastIndex)
@@ -341,13 +363,10 @@ object TierAAccessibilityReader {
                         leftPx = exactRect.left,
                         topPx = exactRect.top,
                         rightPx = exactRect.right,
-                        bottomPx = exactRect.bottom
+                        bottomPx = exactRect.bottom,
+                        blockId = tokenBlockId
                     )
                 } else {
-                    var li = 0
-                    while (li + 1 < lineCount && lineStarts[li + 1] <= sIdx) {
-                        li++
-                    }
                     val lineStrLen = rawLines[li].length.coerceAtLeast(1)
                     val relStart = (sIdx - lineStarts[li]).coerceIn(0, lineStrLen)
                     val relEnd = (eIdx - lineStarts[li]).coerceIn(relStart + 1, lineStrLen)
@@ -364,7 +383,8 @@ object TierAAccessibilityReader {
                         leftPx = tokLeft,
                         topPx = tokTop,
                         rightPx = tokRight,
-                        bottomPx = tokBot
+                        bottomPx = tokBot,
+                        blockId = tokenBlockId
                     )
                 }
             }
@@ -379,16 +399,48 @@ object TierAAccessibilityReader {
             hypot(cx - tapX, cy - tapY)
         } ?: 0
 
+        // §10-1: First long-press selects the WHOLE hit paragraph/block, never bleeding into the next block
+        val (blockStart, blockEnd) = findBlockRange(tokens, hitIdx)
+
         return OcrSelectionState(
             fullText = text,
             elementBounds = safeBounds,
             tokens = tokens,
-            startTokenIndex = hitIdx,
-            endTokenIndex = hitIdx,
+            startTokenIndex = blockStart,
+            endTokenIndex = blockEnd,
             anchorX = tapX.toFloat(),
             anchorY = tapY.toFloat(),
             isFromTierB = isFromTierB
         )
+    }
+
+    /**
+     * Returns inclusive (startIdx, endIdx) for the contiguous block containing [idx].
+     * Stops strictly at [OcrTextToken.blockId] changes or large vertical paragraph gaps.
+     */
+    fun findBlockRange(tokens: List<OcrTextToken>, idx: Int): Pair<Int, Int> {
+        if (tokens.isEmpty()) return 0 to 0
+        val safeIdx = idx.coerceIn(0, tokens.lastIndex)
+        val targetBlockId = tokens[safeIdx].blockId
+        var s = safeIdx
+        while (s > 0) {
+            val prev = tokens[s - 1]
+            val cur = tokens[s]
+            if (prev.blockId != targetBlockId) break
+            val avgH = ((prev.bottomPx - prev.topPx) + (cur.bottomPx - cur.topPx)).coerceAtLeast(20) / 2f
+            if (cur.topPx - prev.bottomPx > avgH * 1.15f) break
+            s--
+        }
+        var e = safeIdx
+        while (e < tokens.lastIndex) {
+            val cur = tokens[e]
+            val next = tokens[e + 1]
+            if (next.blockId != targetBlockId) break
+            val avgH = ((cur.bottomPx - cur.topPx) + (next.bottomPx - next.topPx)).coerceAtLeast(20) / 2f
+            if (next.topPx - cur.bottomPx > avgH * 1.15f) break
+            e++
+        }
+        return s to e
     }
 
     private fun isSensitiveOrPassword(node: AccessibilityNodeInfo): Boolean {

@@ -1421,8 +1421,8 @@ class Round7FollowUp4FeatureTest {
         // 1. Critically damped close spring & smooth content fade duration
         assertEquals(1.0f, com.example.ui.theme.MotionTokens.ROUND7_CLOSE_DAMPING, 0.0001f)
         assertTrue(
-            "Expected CLOSE_CONTENT_FADE_MS in 120..180ms, got ${com.example.ui.theme.MotionTokens.CLOSE_CONTENT_FADE_MS}",
-            com.example.ui.theme.MotionTokens.CLOSE_CONTENT_FADE_MS in 120..180
+            "Expected CLOSE_CONTENT_FADE_MS in 240..360ms, got ${com.example.ui.theme.MotionTokens.CLOSE_CONTENT_FADE_MS}",
+            com.example.ui.theme.MotionTokens.CLOSE_CONTENT_FADE_MS in 240..360
         )
 
         // Sample vectorized close spring from 1f -> 0f across 1000ms and assert ZERO overshoot below 0f
@@ -1491,4 +1491,423 @@ class Round7FollowUp4FeatureTest {
             host.detach()
         }
     }
+
+    // =========================================================================
+    // Follow-up #11 regression tests (11 tests)
+    // =========================================================================
+
+    @Test
+    fun `followUp11_1 close with queued activity honors 1500ms grace zero overshoot and zero idle blink`(): Unit = kotlinx.coroutines.runBlocking {
+        assertEquals(1500L, LiveBackdropManager.POST_CLOSE_CAPTURE_GRACE_MS)
+        assertEquals(300, com.example.ui.theme.MotionTokens.CLOSE_CONTENT_FADE_MS)
+
+        var now = 100_000L
+        val mgr = LiveBackdropManager(clockMs = { now })
+        mgr.onProjectionSessionStarted()
+        mgr.onPanelOpened()
+        mgr.onPanelClosed()
+
+        // Still guarded at 1499ms
+        now += 1499L
+        assertTrue(mgr.isWithinPostCloseGrace())
+        var hideCalls = 0
+        val skipped = mgr.runGuardedCapturePassOrNull(
+            setOverlayHidden = { hideCalls++ },
+            captureBlock = { "blocked" }
+        )
+        assertNull(skipped)
+        assertEquals(0, hideCalls)
+
+        // Released at 1500ms
+        now += 1L
+        assertFalse(mgr.isWithinPostCloseGrace())
+
+        // Compact dwell frame stays usable up to COMPACT_STALE_THRESHOLD_MS (10s)
+        assertEquals(10_000L, LiveBackdropManager.COMPACT_STALE_THRESHOLD_MS)
+        val bmp = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.rgb(40, 80, 120))
+        val compactFrame = com.example.ui.theme.LiveBackdropSnapshot(
+            bitmap = bmp,
+            frameTimestampMs = now - 9_500L,
+            isProjectionSessionActive = true,
+            capturedWhileIdle = true,
+            isUniformBlack = false,
+            isCompactDwell = true
+        )
+        assertTrue(compactFrame.isCompactDwell)
+        assertTrue(compactFrame.isUsableForCompactAt(now))
+        assertFalse(compactFrame.copy(frameTimestampMs = now - 10_500L).isUsableForCompactAt(now))
+        bmp.recycle()
+
+        // Controller close with queued music stays in COMPACT (never flickers empty IDLE)
+        val controller = com.example.island.IslandController()
+        controller.upsertActivity(
+            com.example.island.IslandActivity.Music(
+                id = "music_1",
+                packageName = "com.example.music",
+                title = "Midnight City",
+                artist = "M83",
+                isPlaying = true,
+                positionMs = 10_000L,
+                durationMs = 240_000L
+            )
+        )
+        controller.expand(com.example.system.IslandTab.MUSIC)
+        assertEquals(com.example.island.IslandMode.EXPANDED, controller.state.value.mode)
+        controller.collapse()
+        assertEquals(com.example.island.IslandMode.COMPACT, controller.state.value.mode)
+        assertNotNull(controller.state.value.primaryActivity)
+    }
+
+    @Test
+    fun `followUp11_2 full expand close freezes measured heights and drops 220dp floor snap`() {
+        assertTrue(
+            com.example.island.shouldFreezeMeasuredHeight(
+                currentState = com.example.island.IslandMode.EXPANDED,
+                targetState = com.example.island.IslandMode.IDLE
+            )
+        )
+        assertTrue(
+            com.example.island.shouldFreezeMeasuredHeight(
+                currentState = com.example.island.IslandMode.MEDIUM,
+                targetState = com.example.island.IslandMode.COMPACT
+            )
+        )
+        assertFalse(
+            com.example.island.shouldFreezeMeasuredHeight(
+                currentState = com.example.island.IslandMode.IDLE,
+                targetState = com.example.island.IslandMode.EXPANDED
+            )
+        )
+
+        // While opening/open, EXPANDED applies the 220dp floor when measured height is small
+        val openHeight = com.example.island.resolveMorphTargetHeightDp(
+            mode = com.example.island.IslandMode.EXPANDED,
+            idleHeightDp = 34f,
+            compactHeightDp = 36f,
+            measuredMediumHeightDp = 120f,
+            measuredExpandedHeightDp = 140f,
+            isClosing = false
+        )
+        assertEquals(220f, openHeight, 0.01f)
+
+        // While closing, EXPANDED keeps the frozen measured height without snapping up to 220dp
+        val closingHeight = com.example.island.resolveMorphTargetHeightDp(
+            mode = com.example.island.IslandMode.EXPANDED,
+            idleHeightDp = 34f,
+            compactHeightDp = 36f,
+            measuredMediumHeightDp = 120f,
+            measuredExpandedHeightDp = 140f,
+            isClosing = true
+        )
+        assertEquals(140f, closingHeight, 0.01f)
+
+        // Target IDLE / COMPACT resolves cleanly to pill height
+        assertEquals(
+            34f,
+            com.example.island.resolveMorphTargetHeightDp(
+                mode = com.example.island.IslandMode.IDLE,
+                idleHeightDp = 34f,
+                compactHeightDp = 36f,
+                measuredMediumHeightDp = 240f,
+                measuredExpandedHeightDp = 380f,
+                isClosing = true
+            ),
+            0.01f
+        )
+    }
+
+    @Test
+    fun `followUp11_3 song disk spins at constant bounded rate and morphs on unified zero-overshoot spring`() {
+        var angle = 0f
+        val dt = 1f / 60f
+        repeat(6000) {
+            val next = com.example.media.advanceDiscAngleDeg(angle, dt)
+            assertTrue("Angle must stay in [0, 360), got $next", next >= 0f && next < 360f)
+            val delta = ((next - angle) + 360f) % 360f
+            assertEquals(
+                com.example.media.DISC_DEGREES_PER_SECOND * dt,
+                delta,
+                0.01f
+            )
+            angle = next
+        }
+
+        // Unified morph helper couples scale & corner progress monotonically
+        val (s0, c0) = com.example.media.computeDiscMorphValues(0f, rotateAlbumArt = true)
+        val (sMid, cMid) = com.example.media.computeDiscMorphValues(0.5f, rotateAlbumArt = true)
+        val (s1, c1) = com.example.media.computeDiscMorphValues(1f, rotateAlbumArt = true)
+        assertTrue(sMid in minOf(s0, s1)..maxOf(s0, s1))
+        assertTrue(cMid in minOf(c0, c1)..maxOf(c0, c1))
+
+        // discMorphSpec has zero overshoot past 1f
+        val discSpec = com.example.ui.theme.MotionTokens.discMorphSpec<Float>()
+            .vectorize(Float.VectorConverter)
+        val v0 = androidx.compose.animation.core.AnimationVector1D(0f)
+        val v1 = androidx.compose.animation.core.AnimationVector1D(1f)
+        val vz = androidx.compose.animation.core.AnimationVector1D(0f)
+        for (ms in 0L..1000L step 8L) {
+            val v = discSpec.getValueFromNanos(ms * 1_000_000L, v0, v1, vz).value
+            assertTrue("discMorphSpec overshot 1f: $v at ${ms}ms", v <= 1.0005f)
+        }
+    }
+
+    @Test
+    fun `followUp11_4 idle ring ON OFF toggle paints black when off and keeps visibility toggle independent`() {
+        val defaultOn = com.example.system.IslandSettings()
+        assertTrue(defaultOn.idleRingOn)
+        assertEquals(
+            androidx.compose.ui.graphics.Color(defaultOn.idleRingColorArgb.toInt()),
+            com.example.island.resolveIdleRingColor(defaultOn)
+        )
+
+        val ringOff = defaultOn.copy(idleRingOn = false, energyRingEnabled = true)
+        assertEquals(
+            androidx.compose.ui.graphics.Color.Black,
+            com.example.island.resolveIdleRingColor(ringOff)
+        )
+        assertTrue("Visibility toggle energyRingEnabled must stay independent", ringOff.energyRingEnabled)
+    }
+
+    @Test
+    fun `followUp11_5 alert lifecycle disables cross-window blur on every path and alert entrance has zero overshoot`() {
+        val settings = com.example.system.IslandSettings(
+            pillStyle = com.example.system.PillStyle.LIQUID_GLASS,
+            reduceGlass = false,
+            solidFallback = false
+        )
+        val alert = com.example.island.IslandActivity.Alert(
+            id = "alert_1",
+            kind = com.example.island.AlertKind.LOW_BATTERY,
+            title = "Low battery",
+            subtitle = "15%"
+        )
+        for (mode in listOf(
+            com.example.island.IslandMode.COMPACT,
+            com.example.island.IslandMode.LINE,
+            com.example.island.IslandMode.MEDIUM,
+            com.example.island.IslandMode.EXPANDED
+        )) {
+            val alertState = com.example.island.IslandState(
+                mode = mode,
+                activityQueue = listOf(alert)
+            )
+            assertFalse(
+                "Blur must be OFF for Alert in $mode",
+                OverlayWindowHost.shouldEnableCrossWindowBlur(alertState, settings, isHoldingBlurForClose = false)
+            )
+            assertFalse(
+                "Blur must be OFF for Alert in $mode even during close hold",
+                OverlayWindowHost.shouldEnableCrossWindowBlur(alertState, settings, isHoldingBlurForClose = true)
+            )
+        }
+
+        // Critically damped alert entrance spring has zero overshoot past 1f
+        val alertSpec = com.example.ui.theme.MotionTokens.alertEntranceSpec<Float>()
+            .vectorize(Float.VectorConverter)
+        val v0 = androidx.compose.animation.core.AnimationVector1D(0f)
+        val v1 = androidx.compose.animation.core.AnimationVector1D(1f)
+        val vz = androidx.compose.animation.core.AnimationVector1D(0f)
+        for (ms in 0L..800L step 8L) {
+            val v = alertSpec.getValueFromNanos(ms * 1_000_000L, v0, v1, vz).value
+            assertTrue("alertEntranceSpec overshot 1f: $v at ${ms}ms", v <= 1.0005f)
+        }
+    }
+
+    @Test
+    fun `followUp11_6 ocr select mode hides compact pill while active and restores on exit`() {
+        val normal = com.example.island.IslandState(
+            mode = com.example.island.IslandMode.COMPACT,
+            isSelectModeActive = false,
+            ocrSelection = null
+        )
+        assertFalse(com.example.island.shouldHideCompactPillForOcr(normal))
+
+        val selecting = normal.copy(isSelectModeActive = true)
+        assertTrue(com.example.island.shouldHideCompactPillForOcr(selecting))
+
+        val withSelection = normal.copy(
+            ocrSelection = com.example.island.OcrSelectionState(
+                fullText = "hello",
+                elementBounds = android.graphics.Rect(10, 10, 80, 40),
+                tokens = listOf(
+                    com.example.island.OcrTextToken("hello", 0, 5, 10, 10, 80, 40)
+                ),
+                startTokenIndex = 0,
+                endTokenIndex = 0,
+                anchorX = 45f,
+                anchorY = 25f
+            )
+        )
+        assertTrue(com.example.island.shouldHideCompactPillForOcr(withSelection))
+        assertFalse(com.example.island.shouldHideCompactPillForOcr(withSelection.copy(ocrSelection = null)))
+    }
+
+    @Test
+    fun `followUp11_7 bluetooth acl connect fires BLUETOOTH_CONNECTED alert even when battery level is minus one`() {
+        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<com.example.DynamicIslandApp>()
+        val controller = com.example.island.IslandController()
+        val monitor = com.example.system.BatteryMonitor(app, controller)
+
+        val intent = android.content.Intent(android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED).apply {
+            putExtra("android.bluetooth.device.extra.BATTERY_LEVEL", -1)
+        }
+        monitor.handleBluetoothIntent(intent)
+
+        val alert = controller.state.value.activityQueue
+            .filterIsInstance<com.example.island.IslandActivity.Alert>()
+            .firstOrNull { it.kind == com.example.island.AlertKind.BLUETOOTH_CONNECTED }
+        assertNotNull("Expected BLUETOOTH_CONNECTED alert even with battery level -1", alert)
+    }
+
+    @Test
+    fun `followUp11_8 ocr selects entire hit multi-line paragraph block and stops sentence at block boundary`() {
+        val text = "First line alpha beta\nSecond line gamma delta\n\nSecond paragraph omega"
+        val bounds = android.graphics.Rect(0, 0, 600, 320)
+        // Tap on first line (y = 20)
+        val selection = com.example.ocr.TierAAccessibilityReader.buildSelectionState(
+            text = text,
+            bounds = bounds,
+            tapX = 80,
+            tapY = 20
+        )
+        val selectedText = selection.selectedText
+        assertTrue("Expected first line in selected block, got '$selectedText'", selectedText.contains("First"))
+        assertTrue("Expected second line of same block in selected block, got '$selectedText'", selectedText.contains("delta"))
+        assertFalse("Must NOT include second paragraph below, got '$selectedText'", selectedText.contains("omega"))
+
+        // findSentenceRange stops at blockId boundary even without terminal punctuation
+        val tokens = listOf(
+            com.example.island.OcrTextToken("Header", 0, 6, 0, 0, 80, 30, blockId = 0),
+            com.example.island.OcrTextToken("Title", 7, 12, 90, 0, 160, 30, blockId = 0),
+            com.example.island.OcrTextToken("Body", 14, 18, 0, 60, 80, 90, blockId = 1),
+            com.example.island.OcrTextToken("Text", 19, 23, 90, 60, 160, 90, blockId = 1)
+        )
+        val (sStart, sEnd) = com.example.ocr.findSentenceRange(tokens, 0)
+        assertEquals(0, sStart)
+        assertEquals(1, sEnd)
+    }
+
+    @Test
+    fun `followUp11_9 drag stretch produces zero at rest and partial arc stretch toward drag vector`() {
+        val (restAngle, restStretch) = com.example.island.computeRingArcStretch(0f, 0f)
+        assertEquals(0f, restAngle, 0.001f)
+        assertEquals(0f, restStretch, 0.001f)
+
+        val (dragAngle, dragStretch) = com.example.island.computeRingArcStretch(18f, 12f)
+        assertTrue("Expected stretchDp in 0.5..10f, got $dragStretch", dragStretch in 0.5f..10f)
+        val expectedCenterDeg = Math.toDegrees(kotlin.math.atan2(12.0, 18.0)).toFloat()
+        assertEquals(expectedCenterDeg - 36f, dragAngle, 0.25f)
+
+        // Clamped at 10dp for extreme drags
+        val (_, maxStretch) = com.example.island.computeRingArcStretch(500f, 0f)
+        assertEquals(10f, maxStretch, 0.001f)
+    }
+
+    @Test
+    fun `followUp11_10 island eye only renders when enabled and purely idle with empty queue`() {
+        val enabled = com.example.system.IslandSettings(islandEyeEnabled = true)
+        val disabled = com.example.system.IslandSettings(islandEyeEnabled = false)
+        val pureIdle = com.example.island.IslandState(
+            mode = com.example.island.IslandMode.IDLE,
+            activityQueue = emptyList(),
+            isSelectModeActive = false,
+            ocrSelection = null,
+            isCalibrationPreview = false
+        )
+
+        assertTrue(com.example.island.shouldShowIslandEye(enabled, pureIdle))
+        assertFalse(com.example.island.shouldShowIslandEye(disabled, pureIdle))
+        assertFalse(
+            com.example.island.shouldShowIslandEye(
+                enabled,
+                pureIdle.copy(mode = com.example.island.IslandMode.COMPACT)
+            )
+        )
+        assertFalse(
+            com.example.island.shouldShowIslandEye(
+                enabled,
+                pureIdle.copy(
+                    activityQueue = listOf(
+                        com.example.island.IslandActivity.Music(
+                            id = "m1",
+                            packageName = "com.example.music",
+                            title = "Song",
+                            artist = "Artist",
+                            isPlaying = true,
+                            positionMs = 0L,
+                            durationMs = 180_000L
+                        )
+                    )
+                )
+            )
+        )
+        assertFalse(com.example.island.shouldShowIslandEye(enabled, pureIdle.copy(isSelectModeActive = true)))
+        assertFalse(com.example.island.shouldShowIslandEye(enabled, pureIdle.copy(isCalibrationPreview = true)))
+    }
+
+    @Test
+    fun `followUp11_11 daily data meter lock screen fallback and focus timer 25_5 cycling`() {
+        // 1. Daily data usage baseline reset & 90% cap alert trigger
+        val baseSettings = com.example.system.IslandSettings(
+            dailyDataUsageEnabled = true,
+            dailyDataCapMb = 1000,
+            dailyDataBaselineBytes = 100L * 1024L * 1024L,
+            dailyDataBaselineDayKey = "2026-12-04",
+            dailyDataAlertedDayKey = ""
+        )
+        // New day resets baseline to current bytes (0 MB used)
+        val resetSnap = com.example.system.SettingsRepository.computeDailyDataUsage(
+            totalBytesNow = 500L * 1024L * 1024L,
+            dayKey = "2026-12-05",
+            settings = baseSettings
+        )
+        assertEquals(0L, resetSnap.usedBytes)
+        assertEquals(500L * 1024L * 1024L, resetSnap.updatedBaselineBytes)
+        assertFalse(resetSnap.shouldFireCapAlert)
+
+        // Same day at 920 MB / 1000 MB triggers cap alert (>= 90%)
+        val sameDaySettings = baseSettings.copy(
+            dailyDataBaselineBytes = 500L * 1024L * 1024L,
+            dailyDataBaselineDayKey = "2026-12-05"
+        )
+        val alertSnap = com.example.system.SettingsRepository.computeDailyDataUsage(
+            totalBytesNow = 1420L * 1024L * 1024L,
+            dayKey = "2026-12-05",
+            settings = sameDaySettings
+        )
+        assertTrue(alertSnap.shouldFireCapAlert)
+        assertEquals("920MB", com.example.system.SettingsRepository.formatDataUsage(alertSnap.usedMb))
+
+        // 2. Lock screen action degrades gracefully when AccessibilityService is inactive
+        assertFalse(com.example.island.IslandService.performLockScreenAction())
+
+        // 3. Focus timer cycles work -> break -> work firing AlertKind.FOCUS_CYCLE_DONE
+        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<com.example.DynamicIslandApp>()
+        val controller = com.example.island.IslandController()
+        val engine = com.example.system.TimerEngine(app, controller)
+
+        engine.startFocusTimer(workMs = 25 * 60_000L, breakMs = 5 * 60_000L)
+        assertTrue(engine.state.value.isFocusMode)
+        assertFalse(engine.state.value.isFocusBreak)
+
+        // Complete work cycle -> transitions to break + posts FOCUS_CYCLE_DONE alert
+        engine.onTimerCompletedFromAlarm()
+        assertTrue(engine.state.value.isFocusMode)
+        assertTrue(engine.state.value.isFocusBreak)
+        assertEquals(1, engine.state.value.focusCycleCount)
+        assertTrue(
+            controller.state.value.activityQueue
+                .filterIsInstance<com.example.island.IslandActivity.Alert>()
+                .any { it.kind == com.example.island.AlertKind.FOCUS_CYCLE_DONE }
+        )
+
+        // Complete break cycle -> transitions back to work
+        engine.onTimerCompletedFromAlarm()
+        assertTrue(engine.state.value.isFocusMode)
+        assertFalse(engine.state.value.isFocusBreak)
+
+        engine.cancelTimer()
+    }
 }
+

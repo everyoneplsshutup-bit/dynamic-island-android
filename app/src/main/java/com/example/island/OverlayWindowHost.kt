@@ -316,7 +316,11 @@ class OverlayWindowHost(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                alpha = if (isContentHiddenForCaptureState.value) 0f else 1f
+                                // Never blank the idle camera pill itself during capture (§1-1);
+                                // only hide while an open panel/OCR layer is hidden for capture.
+                                val shouldHideRoot = isContentHiddenForCaptureState.value &&
+                                    latestState.mode != IslandMode.IDLE
+                                alpha = if (shouldHideRoot) 0f else 1f
                             }
                     ) {
                         CompositionLocalProvider(
@@ -780,7 +784,9 @@ class OverlayWindowHost(
             blurAllowedBySettings &&
             !isAlertOrNotifPrimary
 
+        // Strictly exclude alert/notification primaries on every path including close & LINE (§4-1)
         val canHoldBlurDuringClose = !isInteractive &&
+            !isAlertOrNotifPrimary &&
             blurAllowedBySettings &&
             settings.animationStyle != AnimationStyle.NONE &&
             !settings.reducedMotion
@@ -801,7 +807,7 @@ class OverlayWindowHost(
                 isHoldingBlurForClose = true
                 blurReleaseJob?.cancel()
                 val speed = settings.animationSpeed.coerceIn(0.5f, 1.8f)
-                val settleMs = (BLUR_RELEASE_SETTLE_DELAY_MS / speed).toLong().coerceIn(200L, 700L)
+                val settleMs = (BLUR_RELEASE_SETTLE_DELAY_MS / speed).toLong().coerceIn(360L, 950L)
                 blurReleaseJob = scope.launch {
                     delay(settleMs)
                     isHoldingBlurForClose = false
@@ -1164,7 +1170,33 @@ class OverlayWindowHost(
     }
 
     companion object {
-        const val BLUR_RELEASE_SETTLE_DELAY_MS = 420L
+        const val BLUR_RELEASE_SETTLE_DELAY_MS = 620L
+
+        /**
+         * Pure helper for unit tests & updateDrawingWindowAttributes: returns true iff
+         * FLAG_BLUR_BEHIND should be enabled for [state] + [settings]. Strictly false for
+         * Alert and NotificationPreview primaries on every path (arrival, LINE, dismiss).
+         */
+        fun shouldEnableCrossWindowBlur(
+            state: IslandState,
+            settings: IslandSettings,
+            isHoldingBlurForClose: Boolean = false
+        ): Boolean {
+            val isAlertOrNotif = state.primaryActivity is IslandActivity.Alert ||
+                state.primaryActivity is IslandActivity.NotificationPreview
+            if (isAlertOrNotif) return false
+            val blurAllowed = !settings.solidFallback &&
+                !settings.reduceGlass &&
+                settings.pillStyle != PillStyle.BLACK
+            if (!blurAllowed) return false
+            val isInteractive = state.mode == IslandMode.EXPANDED ||
+                state.mode == IslandMode.MEDIUM ||
+                state.mode == IslandMode.LINE ||
+                state.ocrSelection != null ||
+                state.isFlashlightCardOpen ||
+                state.approvalPrompt != null
+            return isInteractive || isHoldingBlurForClose
+        }
 
         /**
          * Computes the exact drawn pill screen bounds (Gravity.TOP | Gravity.START pixels)

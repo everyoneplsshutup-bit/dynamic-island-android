@@ -495,6 +495,24 @@ fun SettingsGroupDetailScreen(
                             )
                         }
                         item {
+                            SwitchRow(
+                                title = "Idle Ring colour ON",
+                                helper = "ON draws the ring in your chosen colour (default green); OFF keeps the ring drawn in black.",
+                                checked = settings.idleRingOn,
+                                testTag = "look_idle_ring_on_switch",
+                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(idleRingOn = c) } } }
+                            )
+                        }
+                        item {
+                            SwitchRow(
+                                title = "Island eye",
+                                helper = "An occasional animated blue eye peeking from the idle island (blinks & looks around; long-press to hide).",
+                                checked = settings.islandEyeEnabled,
+                                testTag = "look_island_eye_switch",
+                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(islandEyeEnabled = c) } } }
+                            )
+                        }
+                        item {
                             ObsidianGlassCard(accentColor = lookAccent) {
                                 val currentRingColor = Color(settings.idleRingColorArgb.toInt())
                                 val presetColors = listOf(
@@ -1442,6 +1460,33 @@ fun SettingsGroupDetailScreen(
                             SwitchRow("OCR Text Copy Feature", "Allows Select Mode (still gated by Privacy toggle)", settings.ocrFeatureEnabled) { c ->
                                 scope.launch { app.settingsRepository.update { it.copy(ocrFeatureEnabled = c) } }
                             }
+                        }
+                        item {
+                            SwitchRow(
+                                title = "Daily data usage",
+                                helper = "Tracks today's MB/GB via TrafficStats baseline & alerts at 90% of daily cap (${settings.dailyDataCapMb} MB).",
+                                checked = settings.dailyDataUsageEnabled,
+                                testTag = "features_daily_data_switch",
+                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(dailyDataUsageEnabled = c) } } }
+                            )
+                        }
+                        item {
+                            SwitchRow(
+                                title = "Lock screen action",
+                                helper = "Adds a one-tap Lock tile in Tools (uses AccessibilityService, no extra permission).",
+                                checked = settings.lockScreenActionEnabled,
+                                testTag = "features_lock_screen_switch",
+                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(lockScreenActionEnabled = c) } } }
+                            )
+                        }
+                        item {
+                            SwitchRow(
+                                title = "Focus timer",
+                                helper = "Pomodoro 25 min focus / 5 min break cycles inside the Timer panel.",
+                                checked = settings.focusTimerEnabled,
+                                testTag = "features_focus_timer_switch",
+                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(focusTimerEnabled = c) } } }
+                            )
                         }
                         item {
                             val calGranted by app.calendarMonitor.hasPermission.collectAsState()

@@ -86,7 +86,8 @@ object TierBMlKitOcr {
     ): Rect {
         val w = bitmapW.coerceAtLeast(1)
         val h = bitmapH.coerceAtLeast(1)
-        if (bounds != null && !bounds.isEmpty && bounds.width() <= 960 && bounds.height() <= 600 &&
+        // §10-3: Use block's full bounds directly whenever not an oversize (>=80%) full-screen block
+        if (bounds != null && !bounds.isEmpty &&
             !SelectionCoordinateMapper.isOversizeSelection(bounds, w, h)
         ) {
             return Rect(
@@ -98,8 +99,8 @@ object TierBMlKitOcr {
         }
         val cx = if (tapX >= 0) tapX.coerceIn(0, w - 1) else w / 2
         val cy = if (tapY >= 0) tapY.coerceIn(0, h - 1) else h / 2
-        val halfW = 460
-        val halfH = 280
+        val halfW = (w * 0.46f).toInt().coerceAtLeast(460)
+        val halfH = (h * 0.24f).toInt().coerceAtLeast(360)
         val left = (cx - halfW).coerceIn(0, (w - 2).coerceAtLeast(0))
         val top = (cy - halfH).coerceIn(0, (h - 2).coerceAtLeast(0))
         val right = (cx + halfW).coerceIn(left + 1, w)
@@ -147,33 +148,9 @@ object TierBMlKitOcr {
             hypot(dx, dy)
         } ?: return null
 
-        val blockLines = hitBlock.lines
-        val hitLine = blockLines.firstOrNull { line ->
-            val box = line.boundingBox
-            box != null && box.contains(localX, localY)
-        } ?: blockLines.minByOrNull { line ->
-            val box = line.boundingBox ?: return@minByOrNull Double.MAX_VALUE
-            val dx = when {
-                localX < box.left -> (box.left - localX).toDouble()
-                localX > box.right -> (localX - box.right).toDouble()
-                else -> 0.0
-            }
-            val dy = when {
-                localY < box.top -> (box.top - localY).toDouble()
-                localY > box.bottom -> (localY - box.bottom).toDouble()
-                else -> 0.0
-            }
-            hypot(dx, dy)
-        }
-
-        val linesToUse = if (blockLines.size <= 4) {
-            blockLines
-        } else {
-            val hitIdx = blockLines.indexOf(hitLine).coerceAtLeast(0)
-            val from = (hitIdx - 1).coerceAtLeast(0)
-            val to = (from + 4).coerceAtMost(blockLines.size)
-            blockLines.subList(from, to)
-        }
+        // §10-1: Select the hit block's FULL lines (no 4-line cap on ordinary blocks)
+        val hitBlockId = blocks.indexOf(hitBlock).coerceAtLeast(0)
+        val linesToUse = hitBlock.lines
         if (linesToUse.isEmpty()) return null
 
         val fullBuilder = StringBuilder()
@@ -227,7 +204,8 @@ object TierBMlKitOcr {
                             leftPx = screenRect.left,
                             topPx = screenRect.top,
                             rightPx = screenRect.right,
-                            bottomPx = screenRect.bottom
+                            bottomPx = screenRect.bottom,
+                            blockId = hitBlockId
                         )
                     )
                 }
@@ -244,7 +222,8 @@ object TierBMlKitOcr {
                         leftPx = screenRect.left,
                         topPx = screenRect.top,
                         rightPx = screenRect.right,
-                        bottomPx = screenRect.bottom
+                        bottomPx = screenRect.bottom,
+                        blockId = hitBlockId
                     )
                 )
             }
@@ -271,18 +250,13 @@ object TierBMlKitOcr {
             ).tokens
         }
 
-        val hitTokenIdx = SelectionCoordinateMapper.findNearestTokenIndex(
-            tokens = finalTokens,
-            x = rawX.toFloat(),
-            y = rawY.toFloat()
-        ).coerceAtLeast(0)
-
+        // §10-1: Select the whole hit block (never bleeding into the next block below)
         val selectionState = OcrSelectionState(
             fullText = combinedText,
             elementBounds = screenBlockRect,
             tokens = finalTokens,
-            startTokenIndex = hitTokenIdx,
-            endTokenIndex = hitTokenIdx,
+            startTokenIndex = 0,
+            endTokenIndex = finalTokens.lastIndex.coerceAtLeast(0),
             anchorX = rawX.toFloat(),
             anchorY = rawY.toFloat(),
             isFromTierB = true

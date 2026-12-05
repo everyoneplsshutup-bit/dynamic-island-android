@@ -155,6 +155,22 @@ fun MusicCompactWaveform(isPlaying: Boolean, accentColor: Color, positionMs: Lon
     }
 }
 
+internal const val DISC_DEGREES_PER_SECOND = 28.5f
+
+internal fun advanceDiscAngleDeg(currentDeg: Float, deltaSec: Float, speedDegPerSec: Float = DISC_DEGREES_PER_SECOND): Float {
+    val safeDelta = deltaSec.coerceAtLeast(0f)
+    val raw = currentDeg + (safeDelta * speedDegPerSec)
+    val modded = raw % 360f
+    return if (modded < 0f) modded + 360f else modded
+}
+
+internal fun computeDiscMorphValues(progress: Float, rotateAlbumArt: Boolean): Pair<Float, Float> {
+    val p = progress.coerceIn(0f, 1f)
+    val scale = 0.92f + (0.08f * p)
+    val cornerDp = if (rotateAlbumArt) 13f + (14f * p) else 13f
+    return scale to cornerDp
+}
+
 /**
  * Rebuilt Liquid Glass Music Expanded Stage:
  * - Real Compose SharedTransitionLayout + sharedElement hero album-art morph
@@ -189,34 +205,30 @@ fun MusicExpandedView(
     var lyricsNoticeExpanded by remember { mutableStateOf(false) }
     var titleHoldPaused by remember { mutableStateOf(false) }
 
-    val discSettleAngle = remember(state.title, state.isPlaying) { Animatable(if (state.isPlaying) -14f else 0f) }
-    LaunchedEffect(state.title, state.isPlaying) {
-        if (state.isPlaying) {
-            discSettleAngle.animateTo(0f, animationSpec = MotionTokens.appleSpring())
-        } else {
-            discSettleAngle.snapTo(0f)
+    // §2 Smooth constant-rate frame-clock spin (bounded mod 360 at source; zero positionMs stepping, zero -14° wobble)
+    var discAngleDeg by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(state.isPlaying, rotateAlbumArt) {
+        if (!state.isPlaying || !rotateAlbumArt) return@LaunchedEffect
+        var lastFrameNanos = 0L
+        while (true) {
+            androidx.compose.runtime.withFrameNanos { frameNanos ->
+                if (lastFrameNanos != 0L) {
+                    val deltaSec = ((frameNanos - lastFrameNanos).coerceIn(0L, 100_000_000L)) / 1_000_000_000f
+                    discAngleDeg = advanceDiscAngleDeg(discAngleDeg, deltaSec)
+                }
+                lastFrameNanos = frameNanos
+            }
         }
     }
-
-    var continuousSpin by remember(state.title) { mutableFloatStateOf(0f) }
-    if (state.isPlaying && rotateAlbumArt) {
-        continuousSpin = state.positionMs / 35f
-    }
-    val smoothDiscAngle by animateFloatAsState(
-        targetValue = if (rotateAlbumArt) continuousSpin + discSettleAngle.value else discSettleAngle.value,
-        animationSpec = MotionTokens.effectsDefault(),
-        label = "deck_disc_angle"
+    // Single unified spring driving both scale and corner radius together with identical timing (§2-3)
+    val discMorphProgress by animateFloatAsState(
+        targetValue = if (state.isPlaying) 1f else 0f,
+        animationSpec = MotionTokens.discMorphSpec(),
+        label = "deck_disc_morph"
     )
-    val discScale by animateFloatAsState(
-        targetValue = if (state.isPlaying) 1.0f else 0.92f,
-        animationSpec = MotionTokens.spatialDefault(),
-        label = "deck_disc_scale"
-    )
-    val discCornerDp by animateFloatAsState(
-        targetValue = if (rotateAlbumArt && state.isPlaying) 27f else 13f,
-        animationSpec = MotionTokens.spatialFast(),
-        label = "deck_disc_corner"
-    )
+    val discScale = 0.92f + (0.08f * discMorphProgress)
+    val discCornerDp = if (rotateAlbumArt) 13f + (14f * discMorphProgress) else 13f
+    val smoothDiscAngle = discAngleDeg
 
     val pillToPanelArtMod = musicHeroSharedElementModifier("music_hero_album_art")
 

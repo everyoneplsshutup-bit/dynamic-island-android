@@ -23,6 +23,9 @@ enum class AlertKind {
     ACCESSIBILITY_RECOVERED,
     OCR_COPIED,
     EARBUDS_BATTERY,
+    BLUETOOTH_CONNECTED,
+    DATA_USAGE_WARNING,
+    FOCUS_CYCLE_DONE,
     RINGER_MODE,
     GENERAL
 }
@@ -114,7 +117,8 @@ data class OcrTextToken(
     val leftPx: Int,
     val topPx: Int,
     val rightPx: Int,
-    val bottomPx: Int
+    val bottomPx: Int,
+    val blockId: Int = 0
 )
 
 data class OcrSelectionState(

@@ -50,8 +50,23 @@ import kotlinx.coroutines.launch
 class IslandService : AccessibilityService() {
 
     companion object {
+        @Volatile
+        private var activeInstance: IslandService? = null
+
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        /**
+         * Locks the screen via AccessibilityService GLOBAL_ACTION_LOCK_SCREEN (API 28+).
+         * Degrades gracefully (returns false) when Accessibility service is not active (§12-2).
+         */
+        fun performLockScreenAction(): Boolean {
+            val svc = activeInstance ?: return false
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+            return runCatching {
+                svc.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+            }.getOrDefault(false)
+        }
 
         private val _isHostingOverlay = MutableStateFlow(false)
         val isHostingOverlay: StateFlow<Boolean> = _isHostingOverlay.asStateFlow()
@@ -116,6 +131,7 @@ class IslandService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        activeInstance = this
         _isRunning.value = true
 
         val app = applicationContext as? DynamicIslandApp ?: return
@@ -316,6 +332,7 @@ class IslandService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         _isRunning.value = false
         _isHostingOverlay.value = false
         landscapeDebounceJob?.cancel()
@@ -421,73 +438,87 @@ class IslandService : AccessibilityService() {
             overlayHost?.hideTouchForSelectCapture()
             app.islandController.setSelectMode(false)
 
-            if (!allowed) {
-                app.islandController.showTransientBanner("Refused: Screen Reading is OFF")
-                return@launch
-            }
-
-            delay(65L)
-
-            val result = TierAAccessibilityReader.readNodeAtPoint(
-                service = this@IslandService,
-                screenReadingAllowed = true,
-                x = rawX,
-                y = rawY,
-                ownPackageName = packageName,
-                context = this@IslandService
-            )
-
-            when (result) {
-                is TierAResult.DelegatedToHost -> {
-                    app.soundManager.playCopy()
-                    app.islandController.showTransientBanner("Copied: ${result.copiedText.take(40)}")
+            try {
+                if (!allowed) {
+                    app.islandController.showTransientBanner("Refused: Screen Reading is OFF")
+                    return@launch
                 }
-                is TierAResult.TextFound -> {
-                    OcrBitmapHolder.clear()
-                    app.islandController.setOcrSelection(result.selectionState)
-                }
-                is TierAResult.Refused -> {
-                    app.islandController.showTransientBanner(result.reason)
-                }
-                is TierAResult.NoText -> {
-                    val tierBAllowed = OcrPrivacyGate.isTierBAllowed(app.settingsRepository)
-                    if (!tierBAllowed) {
-                        app.islandController.showTransientBanner("No text at pressed point (Enable Tier B OCR for image text)")
-                        return@launch
+
+                delay(65L)
+
+                val result = TierAAccessibilityReader.readNodeAtPoint(
+                    service = this@IslandService,
+                    screenReadingAllowed = true,
+                    x = rawX,
+                    y = rawY,
+                    ownPackageName = packageName,
+                    context = this@IslandService
+                )
+
+                when (result) {
+                    is TierAResult.DelegatedToHost -> {
+                        app.soundManager.playCopy()
+                        app.islandController.showTransientBanner("Copied: ${result.copiedText.take(40)}")
                     }
-
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        overlayHost?.setOverlayHiddenForCapture(true)
-                        delay(60L)
-                        val captured = captureDisplayScreenshotR()
-                        overlayHost?.setOverlayHiddenForCapture(false)
-                        if (captured != null) {
-                            val recognized = TierBMlKitOcr.recognizeSelectionAtPoint(
-                                fullFrame = captured,
-                                elementBounds = result.bounds,
-                                tapX = rawX,
-                                tapY = rawY,
-                                preserveFrozenFrameForOverlay = true
-                            )
-                            if (recognized != null) {
-                                app.soundManager.playTap()
-                                app.islandController.setOcrSelection(recognized.selectionState)
-                            } else {
-                                OcrBitmapHolder.clear()
-                                if (!captured.isRecycled) captured.recycle()
-                                app.islandController.showTransientBanner("No text detected at pressed point")
-                            }
+                    is TierAResult.TextFound -> {
+                        OcrBitmapHolder.clear()
+                        app.islandController.setOcrSelection(result.selectionState)
+                    }
+                    is TierAResult.Refused -> {
+                        app.islandController.showTransientBanner(result.reason)
+                    }
+                    is TierAResult.NoText -> {
+                        val tierBAllowed = OcrPrivacyGate.isTierBAllowed(app.settingsRepository)
+                        if (!tierBAllowed) {
+                            app.islandController.showTransientBanner("No text at pressed point (Enable Tier B OCR for image text)")
                             return@launch
                         }
-                    }
 
-                    MediaProjectionPromptActivity.launchForTierBOcr(
-                        context = this@IslandService,
-                        bounds = result.bounds,
-                        tapX = rawX,
-                        tapY = rawY
-                    )
+                        // §10-4: Pass block-level bounds to Tier B, falling back to smallestBounds
+                        val targetBounds = result.blockBounds ?: result.bounds
+
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            overlayHost?.setOverlayHiddenForCapture(true)
+                            delay(60L)
+                            val captured = captureDisplayScreenshotR()
+                            overlayHost?.setOverlayHiddenForCapture(false)
+                            if (captured != null) {
+                                val recognized = TierBMlKitOcr.recognizeSelectionAtPoint(
+                                    fullFrame = captured,
+                                    elementBounds = targetBounds,
+                                    tapX = rawX,
+                                    tapY = rawY,
+                                    preserveFrozenFrameForOverlay = true
+                                )
+                                if (recognized != null) {
+                                    app.soundManager.playTap()
+                                    app.islandController.setOcrSelection(recognized.selectionState)
+                                } else {
+                                    OcrBitmapHolder.clear()
+                                    if (!captured.isRecycled) captured.recycle()
+                                    app.islandController.showTransientBanner("No text detected at pressed point")
+                                }
+                                return@launch
+                            }
+                        }
+
+                        MediaProjectionPromptActivity.launchForTierBOcr(
+                            context = this@IslandService,
+                            bounds = targetBounds,
+                            tapX = rawX,
+                            tapY = rawY
+                        )
+                    }
                 }
+            } finally {
+                // §4-3: Always restore touch window on every OCR select exit path (including Tier A)
+                overlayHost?.updateLayout(
+                    state = app.islandController.state.value,
+                    settings = latestSettings,
+                    keepAwake = latestKeepAwake,
+                    zone = _liveExclusionZone.value,
+                    forceTouch = true
+                )
             }
         }
     }

@@ -23,6 +23,7 @@ data class LiveBackdropSnapshot(
     val isCapturingOverlayHidden: Boolean = false,
     val capturedWhileIdle: Boolean = true,
     val isFrozenForOpenPanel: Boolean = false,
+    val isCompactDwell: Boolean = false,
     val fallbackReason: String? = null
 ) {
     fun isUsableAt(nowMs: Long, staleThresholdMs: Long = LiveBackdropManager.STALE_THRESHOLD_MS): Boolean {
@@ -34,7 +35,26 @@ data class LiveBackdropSnapshot(
         }
         if (frameTimestampMs <= 0L) return false
         if (isFrozenForOpenPanel) return true
-        return (nowMs - frameTimestampMs) <= staleThresholdMs
+        val effectiveWindow = if (isCompactDwell) {
+            maxOf(staleThresholdMs, LiveBackdropManager.COMPACT_STALE_THRESHOLD_MS)
+        } else {
+            staleThresholdMs
+        }
+        return (nowMs - frameTimestampMs) <= effectiveWindow
+    }
+
+    fun isUsableForCompactAt(
+        nowMs: Long,
+        compactThresholdMs: Long = LiveBackdropManager.COMPACT_STALE_THRESHOLD_MS
+    ): Boolean {
+        val bmp = bitmap ?: return false
+        if (bmp.isRecycled) return false
+        if (!capturedWhileIdle) return false
+        if (!isProjectionSessionActive || isConsentDeclined || isDeviceLocked || isUniformBlack) {
+            return false
+        }
+        if (frameTimestampMs <= 0L) return false
+        return (nowMs - frameTimestampMs) <= compactThresholdMs
     }
 }
 
@@ -56,7 +76,8 @@ class LiveBackdropManager(
 ) {
     companion object {
         const val STALE_THRESHOLD_MS = 1200L
-        const val POST_CLOSE_CAPTURE_GRACE_MS = 650L
+        const val COMPACT_STALE_THRESHOLD_MS = 10_000L
+        const val POST_CLOSE_CAPTURE_GRACE_MS = 1500L
         const val DOWNSCALE_FACTOR = 2
         private const val SPARSE_GRID_SIZE = 8
         private const val BLACK_CHANNEL_THRESHOLD = 4
@@ -157,15 +178,34 @@ class LiveBackdropManager(
      * Called when all panels close and the island returns to IDLE.
      * Unfreezes backdrop freshness tracking so idle capture can safely resume.
      */
+    /**
+     * Called when the island enters COMPACT/SPLIT dwell (e.g. music playback).
+     * Keeps the last clean idle frame usable for up to [COMPACT_STALE_THRESHOLD_MS] (10s)
+     * without capturing while the compact pill is on screen (#9 self-capture rule preserved).
+     */
+    fun onCompactEntered() {
+        val cur = _snapshot.value
+        if (!cur.isProjectionSessionActive || cur.isDeviceLocked || cur.isConsentDeclined) return
+        if (!cur.isCompactDwell && cur.bitmap != null && !cur.bitmap.isRecycled && cur.capturedWhileIdle && !cur.isUniformBlack) {
+            _snapshot.value = cur.copy(
+                isCompactDwell = true,
+                isFrozenForOpenPanel = false,
+                isStale = false,
+                fallbackReason = null
+            )
+        }
+    }
+
     fun onPanelClosed() {
         val cur = _snapshot.value
         val now = clockMs()
         lastHeartbeatMs = now
         lastPanelClosedAtMs = now
         val hasCleanIdleFrame = cur.bitmap != null && !cur.bitmap.isRecycled && cur.capturedWhileIdle && !cur.isUniformBlack
-        if (cur.isFrozenForOpenPanel || (hasCleanIdleFrame && cur.isStale)) {
+        if (cur.isFrozenForOpenPanel || cur.isCompactDwell || (hasCleanIdleFrame && cur.isStale)) {
             _snapshot.value = cur.copy(
                 isFrozenForOpenPanel = false,
+                isCompactDwell = false,
                 isStale = false,
                 frameTimestampMs = if (hasCleanIdleFrame) now else cur.frameTimestampMs,
                 fallbackReason = if (hasCleanIdleFrame) null else cur.fallbackReason
@@ -384,14 +424,20 @@ class LiveBackdropManager(
         if (cur.isFrozenForOpenPanel && cur.capturedWhileIdle) {
             return false
         }
+        val threshold = if (cur.isCompactDwell && cur.capturedWhileIdle) {
+            maxOf(staleThresholdMs, COMPACT_STALE_THRESHOLD_MS)
+        } else {
+            staleThresholdMs
+        }
         val refTime = maxOf(lastHeartbeatMs, cur.frameTimestampMs)
-        if (refTime > 0L && (nowMs - refTime) > staleThresholdMs) {
+        if (refTime > 0L && (nowMs - refTime) > threshold) {
             if (!cur.isStale || cur.bitmap != null) {
                 val prev = cur.bitmap
                 _snapshot.value = cur.copy(
                     bitmap = null,
                     isStale = true,
                     isFrozenForOpenPanel = false,
+                    isCompactDwell = false,
                     fallbackReason = "Blur-only fallback (live frame paused or stale)"
                 )
                 rotateRetiredBitmap(prev)

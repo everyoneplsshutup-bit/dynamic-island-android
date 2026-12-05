@@ -128,6 +128,12 @@ class ReusableLiquidRefractionPainter {
     private val shaderMatrix = Matrix()
     private var cachedBitmapRef: Any? = null
     private var cachedBitmapShader: BitmapShader? = null
+    private var cachedBrush: ShaderBrush? = null
+    private var cachedW: Float = -1f
+    private var cachedH: Float = -1f
+    private var cachedOx: Float = Float.NaN
+    private var cachedOy: Float = Float.NaN
+    private var cachedRadius: Float = -1f
 
     fun createBrush(
         snapshot: LiveBackdropSnapshot,
@@ -142,7 +148,23 @@ class ReusableLiquidRefractionPainter {
         val bmp = snapshot.bitmap ?: return null
         if (bmp.isRecycled || widthPx < 8f || heightPx < 8f) return null
 
-        val bmpShader = if (cachedBitmapRef === bmp && cachedBitmapShader != null) {
+        val ox = originInScreenPx.x + localOffsetX
+        val oy = originInScreenPx.y + localOffsetY
+        val clampedRadius = cornerRadiusPx.coerceAtLeast(4f)
+        val sameBitmap = cachedBitmapRef === bmp && cachedBitmapShader != null
+        val existingBrush = cachedBrush
+        if (sameBitmap &&
+            existingBrush != null &&
+            kotlin.math.abs(cachedW - widthPx) < 0.5f &&
+            kotlin.math.abs(cachedH - heightPx) < 0.5f &&
+            kotlin.math.abs(cachedOx - ox) < 0.5f &&
+            kotlin.math.abs(cachedOy - oy) < 0.5f &&
+            kotlin.math.abs(cachedRadius - clampedRadius) < 0.5f
+        ) {
+            return existingBrush
+        }
+
+        val bmpShader = if (sameBitmap) {
             cachedBitmapShader!!
         } else {
             BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).also {
@@ -155,19 +177,27 @@ class ReusableLiquidRefractionPainter {
         val scaleY = snapshot.downscaleHeightPx.toFloat() / snapshot.screenHeightPx.coerceAtLeast(1)
         shaderMatrix.reset()
         shaderMatrix.setScale(1f / scaleX.coerceAtLeast(0.01f), 1f / scaleY.coerceAtLeast(0.01f))
-        shaderMatrix.postTranslate(-(originInScreenPx.x + localOffsetX), -(originInScreenPx.y + localOffsetY))
+        shaderMatrix.postTranslate(-ox, -oy)
         bmpShader.setLocalMatrix(shaderMatrix)
 
         return runCatching {
             shader.setInputShader("backgroundTex", bmpShader)
             shader.setFloatUniform("iResolution", widthPx, heightPx)
-            shader.setFloatUniform("iLightPos", widthPx * 0.25f, heightPx * 0.12f)
-            val refractStrengthPx = if (minOf(widthPx, heightPx) >= 240f) 14.0f else 10.0f
+            shader.setFloatUniform("iLightPos", widthPx * 0.24f, heightPx * 0.11f)
+            // Stronger, crisper rim refraction within locked deepika defaults (iBendScale = -112f)
+            val refractStrengthPx = if (minOf(widthPx, heightPx) >= 240f) 16.5f else 12.5f
             shader.setFloatUniform("iRefractStrength", refractStrengthPx)
             shader.setFloatUniform("iBendScale", -112f)
             shader.setFloatUniform("iChroma", 6.0f)
-            shader.setFloatUniform("iCornerRadius", cornerRadiusPx.coerceAtLeast(4f))
-            ShaderBrush(shader)
+            shader.setFloatUniform("iCornerRadius", clampedRadius)
+            ShaderBrush(shader).also {
+                cachedBrush = it
+                cachedW = widthPx
+                cachedH = heightPx
+                cachedOx = ox
+                cachedOy = oy
+                cachedRadius = clampedRadius
+            }
         }.getOrNull()
     }
 }
@@ -224,7 +254,8 @@ fun Modifier.islandGlassChrome(
     backdrop: LayerBackdrop? = null,
     crossWindowBlurActive: Boolean = false,
     allowDarkBorder: Boolean = true,
-    liveBackdrop: LiveBackdropSnapshot? = null
+    liveBackdrop: LiveBackdropSnapshot? = null,
+    isCompactDwell: Boolean = false
 ): Modifier = composed {
     val effectiveStyle = if (solidFallback) PillStyle.BLACK else pillStyle
     if (effectiveStyle == PillStyle.BLACK) {
@@ -248,7 +279,7 @@ fun Modifier.islandGlassChrome(
     val hasLiveBitmap = isLiquid &&
         !reduceGlass &&
         activeLiveSnapshot != null &&
-        activeLiveSnapshot.isUsableAt(nowElapsed)
+        if (isCompactDwell) activeLiveSnapshot.isUsableForCompactAt(nowElapsed) else activeLiveSnapshot.isUsableAt(nowElapsed)
 
     val glassBrush = IslandColors.blendGlassBase(
         materialYouColor = accentColor,
@@ -282,7 +313,8 @@ fun Modifier.islandGlassChrome(
         Modifier
     }
 
-    var originInScreenPx by remember { mutableStateOf(Offset.Zero) }
+    // Plain non-snapshot position holder: avoids Compose state write / recomposition storm during morphs & drags (§1-6, §8-2)
+    val originRef = remember { floatArrayOf(0f, 0f) }
     val painter = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) ReusableLiquidRefractionPainter() else null
     }
@@ -290,7 +322,9 @@ fun Modifier.islandGlassChrome(
     val positionTrackMod = if (hasLiveBitmap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Modifier
             .onGloballyPositioned { coords ->
-                originInScreenPx = coords.positionInWindow()
+                val p = coords.positionInWindow()
+                originRef[0] = p.x
+                originRef[1] = p.y
             }
             .drawBehind {
                 val snap = activeLiveSnapshot ?: return@drawBehind
@@ -301,7 +335,7 @@ fun Modifier.islandGlassChrome(
                 }
                 val brush = painter?.createBrush(
                     snapshot = snap,
-                    originInScreenPx = originInScreenPx,
+                    originInScreenPx = Offset(originRef[0], originRef[1]),
                     widthPx = size.width,
                     heightPx = size.height,
                     cornerRadiusPx = radiusPx
@@ -321,9 +355,9 @@ fun Modifier.islandGlassChrome(
         .background(glassBrush)
         .drawWithContent {
             drawContent()
-            // Subtle crisp specular rim light ONLY (no opaque tinting or un-premultiplied glow)
-            val topAlpha = if (isLiquid) 0.56f else 0.34f
-            val botAlpha = if (isLiquid) 0.28f else 0.14f
+            // Crisper optical specular rim highlight (§8-3)
+            val topAlpha = if (isLiquid) 0.68f else 0.36f
+            val botAlpha = if (isLiquid) 0.34f else 0.16f
             drawLine(
                 brush = Brush.horizontalGradient(
                     colors = listOf(Color.Transparent, Color.White.copy(alpha = topAlpha), Color.Transparent)

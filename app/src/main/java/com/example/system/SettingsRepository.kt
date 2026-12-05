@@ -113,7 +113,8 @@ enum class IdleWidgetType(val label: String) {
     CLOCK("Clock"),
     BATTERY_RING("Battery Ring"),
     SEARCH_SHORTCUT("Search"),
-    QUICK_NOTE("Quick Note")
+    QUICK_NOTE("Quick Note"),
+    DATA_USAGE("Data Usage")
 }
 
 enum class LockScreenPreset { MINIMAL, PRIVACY_HIDE_TEXT, HIDDEN }
@@ -167,7 +168,8 @@ enum class QuickToggleType(val label: String) {
     WIFI("Wi-Fi"),
     BLUETOOTH("Bluetooth"),
     SELECT_OCR("Select OCR"),
-    VAULT_CAPTURE("Shot->Shelf")
+    VAULT_CAPTURE("Shot->Shelf"),
+    LOCK_SCREEN("Lock")
 }
 
 @Serializable
@@ -185,7 +187,9 @@ data class IslandSettings(
     val rotateAlbumArt: Boolean = true,
     val appleWidthIdlePill: Boolean = false,
     val energyRingEnabled: Boolean = true,
+    val idleRingOn: Boolean = true,
     val idleRingColorArgb: Long = DEFAULT_IDLE_RING_COLOR_ARGB,
+    val islandEyeEnabled: Boolean = true,
     val privacyDotsEnabled: Boolean = true,
 
     // 2. Motion & Audio
@@ -271,6 +275,13 @@ data class IslandSettings(
     val ocrFeatureEnabled: Boolean = true,
     val floatingEnabled: Boolean = true,
     val alertsEnabled: Boolean = true,
+    val dailyDataUsageEnabled: Boolean = true,
+    val dailyDataCapMb: Int = 2048,
+    val dailyDataBaselineBytes: Long = -1L,
+    val dailyDataBaselineDayKey: String = "",
+    val dailyDataAlertedDayKey: String = "",
+    val lockScreenActionEnabled: Boolean = true,
+    val focusTimerEnabled: Boolean = true,
     val includedQuickToggles: List<QuickToggleType> = listOf(
         QuickToggleType.FLASHLIGHT,
         QuickToggleType.DND,
@@ -278,6 +289,7 @@ data class IslandSettings(
         QuickToggleType.BRIGHTNESS,
         QuickToggleType.WIFI,
         QuickToggleType.BLUETOOTH,
+        QuickToggleType.LOCK_SCREEN,
         QuickToggleType.SELECT_OCR
     ),
     val allowedMusicPackages: Set<String> = setOf("com.unshoo.pixelmusic"),
@@ -455,6 +467,17 @@ class SettingsRepository(private val context: Context) {
         val ACCESSIBILITY_WAS_ENABLED = booleanPreferencesKey("accessibility_was_enabled")
         val VERIFIED_FLOATING_PATH = stringPreferencesKey("verified_floating_path")
         val VAULT_SCREENSHOTS_TREE_URI = stringPreferencesKey("vault_screenshots_tree_uri")
+
+        // Follow-up #11 keys
+        val IDLE_RING_ON = booleanPreferencesKey("idle_ring_on")
+        val ISLAND_EYE_ENABLED = booleanPreferencesKey("island_eye_enabled")
+        val DAILY_DATA_USAGE_ENABLED = booleanPreferencesKey("daily_data_usage_enabled")
+        val DAILY_DATA_CAP_MB = intPreferencesKey("daily_data_cap_mb")
+        val DAILY_DATA_BASELINE_BYTES = longPreferencesKey("daily_data_baseline_bytes")
+        val DAILY_DATA_BASELINE_DAY_KEY = stringPreferencesKey("daily_data_baseline_day_key")
+        val DAILY_DATA_ALERTED_DAY_KEY = stringPreferencesKey("daily_data_alerted_day_key")
+        val LOCK_SCREEN_ACTION_ENABLED = booleanPreferencesKey("lock_screen_action_enabled")
+        val FOCUS_TIMER_ENABLED = booleanPreferencesKey("focus_timer_enabled")
     }
 
     val settingsFlow: Flow<IslandSettings> = context.settingsDataStore.data.map { prefs ->
@@ -566,6 +589,15 @@ class SettingsRepository(private val context: Context) {
             ocrFeatureEnabled = prefs[Keys.OCR_FEATURE_ENABLED] ?: default.ocrFeatureEnabled,
             floatingEnabled = prefs[Keys.FLOATING_ENABLED] ?: default.floatingEnabled,
             alertsEnabled = prefs[Keys.ALERTS_ENABLED] ?: default.alertsEnabled,
+            idleRingOn = prefs[Keys.IDLE_RING_ON] ?: default.idleRingOn,
+            islandEyeEnabled = prefs[Keys.ISLAND_EYE_ENABLED] ?: default.islandEyeEnabled,
+            dailyDataUsageEnabled = prefs[Keys.DAILY_DATA_USAGE_ENABLED] ?: default.dailyDataUsageEnabled,
+            dailyDataCapMb = (prefs[Keys.DAILY_DATA_CAP_MB] ?: default.dailyDataCapMb).coerceIn(100, 102_400),
+            dailyDataBaselineBytes = prefs[Keys.DAILY_DATA_BASELINE_BYTES] ?: default.dailyDataBaselineBytes,
+            dailyDataBaselineDayKey = prefs[Keys.DAILY_DATA_BASELINE_DAY_KEY] ?: default.dailyDataBaselineDayKey,
+            dailyDataAlertedDayKey = prefs[Keys.DAILY_DATA_ALERTED_DAY_KEY] ?: default.dailyDataAlertedDayKey,
+            lockScreenActionEnabled = prefs[Keys.LOCK_SCREEN_ACTION_ENABLED] ?: default.lockScreenActionEnabled,
+            focusTimerEnabled = prefs[Keys.FOCUS_TIMER_ENABLED] ?: default.focusTimerEnabled,
             includedQuickToggles = prefs[Keys.QUICK_TOGGLES]?.let {
                 runCatching { json.decodeFromString<List<QuickToggleType>>(it) }.getOrNull()
             } ?: default.includedQuickToggles,
@@ -715,6 +747,69 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.VAULT_SCREENSHOTS_TREE_URI] = s.vaultScreenshotsTreeUri
             } else {
                 prefs.remove(Keys.VAULT_SCREENSHOTS_TREE_URI)
+            }
+            prefs[Keys.IDLE_RING_ON] = s.idleRingOn
+            prefs[Keys.ISLAND_EYE_ENABLED] = s.islandEyeEnabled
+            prefs[Keys.DAILY_DATA_USAGE_ENABLED] = s.dailyDataUsageEnabled
+            prefs[Keys.DAILY_DATA_CAP_MB] = s.dailyDataCapMb.coerceIn(100, 102_400)
+            prefs[Keys.DAILY_DATA_BASELINE_BYTES] = s.dailyDataBaselineBytes
+            prefs[Keys.DAILY_DATA_BASELINE_DAY_KEY] = s.dailyDataBaselineDayKey
+            prefs[Keys.DAILY_DATA_ALERTED_DAY_KEY] = s.dailyDataAlertedDayKey
+            prefs[Keys.LOCK_SCREEN_ACTION_ENABLED] = s.lockScreenActionEnabled
+            prefs[Keys.FOCUS_TIMER_ENABLED] = s.focusTimerEnabled
+        }
+    }
+
+    companion object {
+        const val DATA_USAGE_ALERT_FRACTION = 0.90f
+
+        data class DailyDataSnapshot(
+            val usedBytes: Long,
+            val usedMb: Float,
+            val capMb: Int,
+            val fraction: Float,
+            val shouldFireCapAlert: Boolean,
+            val updatedBaselineBytes: Long,
+            val dayKey: String
+        )
+
+        /**
+         * Computes today's data usage from a midnight [TrafficStats] byte baseline.
+         * Resets the baseline on day rollover or device reboot (totalBytes < baseline).
+         */
+        fun computeDailyDataUsage(
+            totalBytesNow: Long,
+            dayKey: String,
+            settings: IslandSettings
+        ): DailyDataSnapshot {
+            val safeTotal = totalBytesNow.coerceAtLeast(0L)
+            val needsReset = settings.dailyDataBaselineBytes < 0L ||
+                settings.dailyDataBaselineDayKey != dayKey ||
+                safeTotal < settings.dailyDataBaselineBytes
+            val baseline = if (needsReset) safeTotal else settings.dailyDataBaselineBytes
+            val usedBytes = (safeTotal - baseline).coerceAtLeast(0L)
+            val usedMb = usedBytes / (1024f * 1024f)
+            val capMb = settings.dailyDataCapMb.coerceAtLeast(100)
+            val frac = (usedMb / capMb.toFloat()).coerceAtLeast(0f)
+            val shouldAlert = settings.dailyDataUsageEnabled &&
+                frac >= DATA_USAGE_ALERT_FRACTION &&
+                settings.dailyDataAlertedDayKey != dayKey
+            return DailyDataSnapshot(
+                usedBytes = usedBytes,
+                usedMb = usedMb,
+                capMb = capMb,
+                fraction = frac,
+                shouldFireCapAlert = shouldAlert,
+                updatedBaselineBytes = baseline,
+                dayKey = dayKey
+            )
+        }
+
+        fun formatDataUsage(usedMb: Float): String {
+            return if (usedMb >= 1024f) {
+                String.format(java.util.Locale.US, "%.2fGB", usedMb / 1024f)
+            } else {
+                "${usedMb.toInt()}MB"
             }
         }
     }

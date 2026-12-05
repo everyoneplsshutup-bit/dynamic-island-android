@@ -161,30 +161,56 @@ class BatteryMonitor(
                         }
                     }
                 }
-                "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED",
-                android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED -> {
-                    val lvl = intent.getIntExtra("android.bluetooth.device.extra.BATTERY_LEVEL", -1)
-                    @Suppress("DEPRECATION")
-                    val device = intent.getParcelableExtra<android.bluetooth.BluetoothDevice>(
-                        android.bluetooth.BluetoothDevice.EXTRA_DEVICE
-                    )
-                    val devName = runCatching { device?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Earbuds"
-                    if (lvl in 0..100) {
-                        islandController.updateEarbudsBattery(devName, lvl)
-                        if (latestSettings.batteryEnabled) {
-                            islandController.upsertActivity(
-                                IslandActivity.Alert(
-                                    id = "alert_earbuds_${devName.hashCode()}",
-                                    kind = AlertKind.EARBUDS_BATTERY,
-                                    title = "$devName · $lvl%",
-                                    subtitle = "Bluetooth audio connected"
-                                ),
-                                autoShowCompact = true,
-                                autoDismissMs = 2000L
-                            )
-                        }
-                    }
+                android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED,
+                "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED" -> {
+                    handleBluetoothIntent(intent)
                 }
+            }
+        }
+    }
+
+    internal fun handleBluetoothIntent(intent: Intent) {
+        val action = intent.action ?: return
+        val lvl = intent.getIntExtra("android.bluetooth.device.extra.BATTERY_LEVEL", -1)
+        @Suppress("DEPRECATION")
+        val device = intent.getParcelableExtra<android.bluetooth.BluetoothDevice>(
+            android.bluetooth.BluetoothDevice.EXTRA_DEVICE
+        )
+        val devName = runCatching { device?.name }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: intent.getStringExtra("extra_device_name_override")?.takeIf { it.isNotBlank() }
+            ?: "Bluetooth Device"
+
+        if (action == android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED) {
+            if (lvl in 0..100) {
+                islandController.updateEarbudsBattery(devName, lvl)
+            }
+            val titleText = if (lvl in 0..100) "$devName · $lvl%" else devName
+            islandController.upsertActivity(
+                IslandActivity.Alert(
+                    id = "alert_bt_connect_${devName.hashCode()}",
+                    kind = AlertKind.BLUETOOTH_CONNECTED,
+                    title = titleText,
+                    subtitle = "Bluetooth connected"
+                ),
+                autoShowCompact = true,
+                autoDismissMs = 2500L
+            )
+            return
+        }
+
+        if (lvl in 0..100) {
+            islandController.updateEarbudsBattery(devName, lvl)
+            if (latestSettings.batteryEnabled) {
+                islandController.upsertActivity(
+                    IslandActivity.Alert(
+                        id = "alert_earbuds_${devName.hashCode()}",
+                        kind = AlertKind.EARBUDS_BATTERY,
+                        title = "$devName · $lvl%",
+                        subtitle = "Bluetooth audio connected"
+                    ),
+                    autoShowCompact = true,
+                    autoDismissMs = 2000L
+                )
             }
         }
     }

@@ -482,9 +482,14 @@ class CameraDeadZoneTest {
             node.children.forEach { collectTexts(it) }
         }
         collectTexts(composeRule.onRoot(useUnmergedTree = true).fetchSemanticsNode())
-        assertFalse(
-            "Music compact pill must NEVER render track title text, found: $textNodes",
+        assertTrue(
+            "Follow-up #11 music compact pill renders marquee title inside <=210dp cap, found: $textNodes",
             textNodes.any { it.contains("VeryLongTrack") || it == longTitle }
+        )
+        assertNoTextIntersectsExclusionZone(
+            root = composeRule.onRoot(useUnmergedTree = true).fetchSemanticsNode(),
+            zone = zone,
+            contextLabel = "music_compact_pill_marquee"
         )
     }
 

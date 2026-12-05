@@ -241,11 +241,12 @@ fun OcrSelectionOverlay(
                                         currentOnUpdateRange(hitTokIdx, hitTokIdx, 0, pos.x, pos.y)
                                     }
                                     tappedInsideCurrent -> {
-                                        val nextTier = (cycleTier + 1) % 3
+                                        val nextTier = (cycleTier + 1) % 4
                                         cycleTier = nextTier
                                         val (nS, nE) = when (nextTier) {
                                             1 -> findSentenceRange(tokens, hitTokIdx)
-                                            2 -> 0 to tokens.lastIndex
+                                            2 -> TierAAccessibilityReader.findBlockRange(tokens, hitTokIdx)
+                                            3 -> 0 to tokens.lastIndex
                                             else -> hitTokIdx to hitTokIdx
                                         }
                                         draftStartIdx = nS
@@ -648,19 +649,24 @@ private fun buildLineBands(
     return bands
 }
 
-private fun findSentenceRange(tokens: List<OcrTextToken>, idx: Int): Pair<Int, Int> {
+internal fun findSentenceRange(tokens: List<OcrTextToken>, idx: Int): Pair<Int, Int> {
     if (tokens.isEmpty()) return 0 to 0
     val safeIdx = idx.coerceIn(0, tokens.lastIndex)
+    val targetBlockId = tokens[safeIdx].blockId
     var s = safeIdx
     while (s > 0) {
-        val prev = tokens[s - 1].text
+        val prevTok = tokens[s - 1]
+        if (prevTok.blockId != targetBlockId) break
+        val prev = prevTok.text
         if (prev.endsWith('.') || prev.endsWith('!') || prev.endsWith('?') || prev.endsWith('\n')) break
         s--
     }
     var e = safeIdx
     while (e < tokens.lastIndex) {
-        val cur = tokens[e].text
+        val curTok = tokens[e]
+        val cur = curTok.text
         if (cur.endsWith('.') || cur.endsWith('!') || cur.endsWith('?') || cur.endsWith('\n')) break
+        if (tokens[e + 1].blockId != targetBlockId) break
         e++
     }
     return s to e

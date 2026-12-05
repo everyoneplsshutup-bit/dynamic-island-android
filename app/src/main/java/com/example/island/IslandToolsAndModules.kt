@@ -76,6 +76,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.CropFree
+import androidx.compose.material.icons.filled.DataUsage
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Download
@@ -85,6 +86,7 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FlashlightOn
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Pause
@@ -1238,9 +1240,11 @@ fun ToolsIslandPanel(
         settings.pinnedAppPackages.mapNotNull { byPkg[it] }
     }
 
-    val gridToggles = remember(settings.includedQuickToggles) {
+    val gridToggles = remember(settings.includedQuickToggles, settings.lockScreenActionEnabled) {
         val primary = settings.includedQuickToggles.filter {
-            it != QuickToggleType.SELECT_OCR && it != QuickToggleType.VAULT_CAPTURE
+            it != QuickToggleType.SELECT_OCR &&
+                it != QuickToggleType.VAULT_CAPTURE &&
+                (it != QuickToggleType.LOCK_SCREEN || settings.lockScreenActionEnabled)
         }
         (if (primary.isNotEmpty()) primary else settings.includedQuickToggles).take(6)
     }
@@ -1313,10 +1317,25 @@ fun ToolsIslandPanel(
                             app.islandController.collapseToIdle()
                             MediaProjectionPromptActivity.launchForVaultScreenshot(context)
                         }
+                        QuickToggleType.LOCK_SCREEN -> Triple(Icons.Filled.Lock, IslandService.isRunning.value) {
+                            onHaptic()
+                            val locked = IslandService.performLockScreenAction()
+                            if (locked) {
+                                app.soundManager.playTap()
+                            } else {
+                                app.soundManager.playError()
+                                app.islandController.showTransientBanner("Lock screen needs Accessibility enabled")
+                            }
+                        }
                     }
 
+                    val tileLabel = if (type == QuickToggleType.LOCK_SCREEN && !IslandService.isRunning.value) {
+                        "Needs Access."
+                    } else {
+                        type.label
+                    }
                     ToggleTile(
-                        label = type.label,
+                        label = tileLabel,
                         icon = icon,
                         isActive = active,
                         accentColor = accentColor,
@@ -1530,6 +1549,61 @@ fun ToolsIslandPanel(
                     app.islandController.collapseToIdle()
                     ScreenRecorderManager.startRecording(context)
                 }
+            }
+        }
+
+        // §12-1 Daily Data-Usage Meter Card (zero new permissions, TrafficStats midnight baseline)
+        if (settings.dailyDataUsageEnabled) {
+            val dayKey = remember {
+                java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+            }
+            val totalBytesNow = remember {
+                (android.net.TrafficStats.getTotalRxBytes().coerceAtLeast(0L) +
+                    android.net.TrafficStats.getTotalTxBytes().coerceAtLeast(0L))
+            }
+            val dataSnap = remember(totalBytesNow, dayKey, settings.dailyDataBaselineBytes, settings.dailyDataBaselineDayKey, settings.dailyDataCapMb) {
+                com.example.system.SettingsRepository.computeDailyDataUsage(totalBytesNow, dayKey, settings)
+            }
+            LaunchedEffect(dataSnap.updatedBaselineBytes, dataSnap.shouldFireCapAlert) {
+                if (settings.dailyDataBaselineBytes != dataSnap.updatedBaselineBytes || settings.dailyDataBaselineDayKey != dayKey) {
+                    app.settingsRepository.update {
+                        it.copy(dailyDataBaselineBytes = dataSnap.updatedBaselineBytes, dailyDataBaselineDayKey = dayKey)
+                    }
+                }
+                if (dataSnap.shouldFireCapAlert) {
+                    app.settingsRepository.update { it.copy(dailyDataAlertedDayKey = dayKey) }
+                    app.islandController.upsertActivity(
+                        IslandActivity.Alert(
+                            id = "alert_data_cap_$dayKey",
+                            kind = AlertKind.DATA_USAGE_WARNING,
+                            title = "Data ${(dataSnap.fraction * 100f).toInt()}% of cap",
+                            subtitle = "${com.example.system.SettingsRepository.formatDataUsage(dataSnap.usedMb)} / ${dataSnap.capMb}MB today"
+                        ),
+                        autoShowCompact = true,
+                        autoDismissMs = 2500L
+                    )
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0x18FFFFFF))
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .testTag("tools_daily_data_card")
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Filled.DataUsage, contentDescription = "Daily data", tint = IslandColors.AccentCyan, modifier = Modifier.size(14.dp))
+                    Text("Today's data", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                }
+                Text(
+                    text = "${com.example.system.SettingsRepository.formatDataUsage(dataSnap.usedMb)} / ${com.example.system.SettingsRepository.formatDataUsage(dataSnap.capMb.toFloat())}",
+                    color = if (dataSnap.fraction >= 0.9f) IslandColors.AccentAmber else IslandColors.AccentCyan,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
 

@@ -95,9 +95,11 @@ fun TimerStopwatchPanel(
     onLapStopwatch: () -> Unit,
     onHaptic: () -> Unit = {},
     onTimerSetSound: () -> Unit = {},
-    onStartSleepTimer: (Long) -> Unit = {}
+    onStartSleepTimer: (Long) -> Unit = {},
+    focusTimerEnabled: Boolean = true,
+    onStartFocusTimer: () -> Unit = {}
 ) {
-    var modeIndex by remember { mutableIntStateOf(0) } // 0 = Timer, 1 = Stopwatch, 2 = Sleep
+    var modeIndex by remember { mutableIntStateOf(0) } // 0 = Timer, 1 = Stopwatch, 2 = Sleep, 3 = Focus
     val stageShape = RoundedCornerShape(18.dp)
     val stageFill = if (!useGlass) {
         Brush.verticalGradient(colors = listOf(Color(0xFF1F222A), Color(0xFF15171F)))
@@ -142,9 +144,18 @@ fun TimerStopwatchPanel(
                 .padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            listOf("Timer", "Stopwatch", "Sleep").forEachIndexed { idx, label ->
+            val modes = if (focusTimerEnabled) {
+                listOf("Timer", "Stopwatch", "Sleep", "Focus")
+            } else {
+                listOf("Timer", "Stopwatch", "Sleep")
+            }
+            modes.forEachIndexed { idx, label ->
                 val selected = modeIndex == idx
-                val segColor = if (idx == 2) IslandColors.AccentPurple else accentColor
+                val segColor = when (idx) {
+                    2 -> IslandColors.AccentPurple
+                    3 -> IslandColors.AccentGreen
+                    else -> accentColor
+                }
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -164,13 +175,22 @@ fun TimerStopwatchPanel(
                             color = if (selected) segColor.copy(alpha = 0.72f) else Color.Transparent,
                             shape = CircleShape
                         )
-                        .clickable { onHaptic(); onTimerSetSound(); modeIndex = idx }
+                        .clickable {
+                            onHaptic()
+                            onTimerSetSound()
+                            if (idx == 3) {
+                                onStartFocusTimer()
+                                modeIndex = 0
+                            } else {
+                                modeIndex = idx
+                            }
+                        }
                         .testTag("timer_mode_${label.lowercase()}"),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = label,
-                        fontSize = 12.sp,
+                        fontSize = if (focusTimerEnabled) 11.sp else 12.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         color = if (selected) Color.White else Color.White.copy(alpha = 0.74f),
                         maxLines = 1

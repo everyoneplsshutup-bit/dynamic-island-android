@@ -38,7 +38,11 @@ data class TimerUiState(
     // Stopwatch state in the same panel
     val stopwatchElapsedMs: Long = 0L,
     val isStopwatchRunning: Boolean = false,
-    val laps: List<Long> = emptyList()
+    val laps: List<Long> = emptyList(),
+    // Pomodoro Focus Timer 25/5 state (§12-3)
+    val isFocusMode: Boolean = false,
+    val isFocusBreak: Boolean = false,
+    val focusCycleCount: Int = 0
 )
 
 class TimerEngine(
@@ -61,6 +65,8 @@ class TimerEngine(
     private var stopwatchJob: Job? = null
     private var stopwatchStartWallMs: Long = 0L
     private var stopwatchAccumulatedMs: Long = 0L
+    private var focusWorkDurationMs: Long = FOCUS_WORK_MS
+    private var focusBreakDurationMs: Long = FOCUS_BREAK_MS
 
     init {
         settingsRepository?.let { repo ->
@@ -137,6 +143,31 @@ class TimerEngine(
         startTicker(_state.value.label)
     }
 
+    fun startFocusTimer(
+        workMs: Long = FOCUS_WORK_MS,
+        breakMs: Long = FOCUS_BREAK_MS
+    ) {
+        if (workMs <= 0L || breakMs <= 0L) return
+        focusWorkDurationMs = workMs
+        focusBreakDurationMs = breakMs
+        timerEndWallMs = System.currentTimeMillis() + workMs
+        _state.update {
+            it.copy(
+                label = "Focus",
+                totalMs = workMs,
+                remainingMs = workMs,
+                isRunning = true,
+                isActive = true,
+                isDone = false,
+                isFocusMode = true,
+                isFocusBreak = false
+            )
+        }
+        scheduleExactAlarm(timerEndWallMs)
+        pushTimerToIsland(label = "Focus", isInitialStart = true)
+        startTicker(label = "Focus")
+    }
+
     fun cancelTimer() {
         timerJob?.cancel()
         cancelExactAlarm()
@@ -146,7 +177,9 @@ class TimerEngine(
                 remainingMs = 0L,
                 isRunning = false,
                 isActive = false,
-                isDone = false
+                isDone = false,
+                isFocusMode = false,
+                isFocusBreak = false
             )
         }
         islandController.removeActivity("timer_primary")
@@ -154,6 +187,42 @@ class TimerEngine(
 
     fun onTimerCompletedFromAlarm() {
         timerJob?.cancel()
+        val cur = _state.value
+        if (cur.isFocusMode) {
+            val nextIsBreak = !cur.isFocusBreak
+            val nextDuration = if (nextIsBreak) focusBreakDurationMs else focusWorkDurationMs
+            val nextLabel = if (nextIsBreak) "Break" else "Focus"
+            val nextCycles = if (nextIsBreak) cur.focusCycleCount + 1 else cur.focusCycleCount
+            timerEndWallMs = System.currentTimeMillis() + nextDuration
+            _state.update {
+                it.copy(
+                    label = nextLabel,
+                    totalMs = nextDuration,
+                    remainingMs = nextDuration,
+                    isRunning = true,
+                    isActive = true,
+                    isDone = false,
+                    isFocusMode = true,
+                    isFocusBreak = nextIsBreak,
+                    focusCycleCount = nextCycles
+                )
+            }
+            onTimerCompletedSound()
+            islandController.upsertActivity(
+                IslandActivity.Alert(
+                    id = "alert_focus_cycle_${System.currentTimeMillis()}",
+                    kind = AlertKind.FOCUS_CYCLE_DONE,
+                    title = if (nextIsBreak) "Focus Done · 5m Break" else "Break Over · Focus",
+                    subtitle = "Cycle #$nextCycles"
+                ),
+                autoShowCompact = true,
+                autoDismissMs = 3000L
+            )
+            scheduleExactAlarm(timerEndWallMs)
+            pushTimerToIsland(label = nextLabel, isInitialStart = false)
+            startTicker(label = nextLabel)
+            return
+        }
         _state.update {
             it.copy(
                 remainingMs = 0L,
@@ -313,6 +382,9 @@ class TimerEngine(
     }
 
     companion object {
+        const val FOCUS_WORK_MS = 25 * 60_000L
+        const val FOCUS_BREAK_MS = 5 * 60_000L
+
         fun formatDuration(ms: Long): String {
             val totalSec = ((ms + 500L) / 1000L).coerceAtLeast(0L)
             val h = totalSec / 3600

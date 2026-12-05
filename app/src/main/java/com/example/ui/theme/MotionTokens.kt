@@ -78,7 +78,7 @@ object MotionTokens {
     const val ROUND7_HANDOVER_DAMPING = Spring.DampingRatioNoBouncy // 1.0f
     const val ROUND7_HANDOVER_STIFFNESS = 438f
     const val HANDOVER_FRACTION_THRESHOLD = 0.85f
-    const val CLOSE_CONTENT_FADE_MS = 150
+    const val CLOSE_CONTENT_FADE_MS = 300
 
     fun <T> round7OpenSpec(
         style: AnimationStyle = AnimationStyle.FRUIT,
@@ -112,6 +112,56 @@ object MotionTokens {
         return spring(
             dampingRatio = ROUND7_HANDOVER_DAMPING,
             stiffness = ROUND7_HANDOVER_STIFFNESS * durationScale.coerceIn(0.5f, 1.8f)
+        )
+    }
+
+    /** Critically-damped alert entrance: zero overshoot, zero wobble (§4-2). */
+    fun <T> alertEntranceSpec(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): FiniteAnimationSpec<T> {
+        if (style == AnimationStyle.NONE) return snap()
+        return spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = 460f * durationScale.coerceIn(0.5f, 1.8f)
+        )
+    }
+
+    /** Dramatic Bluetooth connect bloom with soft overshoot (§5). */
+    fun <T> bluetoothBloomSpec(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): FiniteAnimationSpec<T> {
+        if (style == AnimationStyle.NONE) return snap()
+        val damping = if (style == AnimationStyle.SMOOTH) Spring.DampingRatioNoBouncy else 0.66f
+        return spring(
+            dampingRatio = damping,
+            stiffness = 320f * durationScale.coerceIn(0.5f, 1.8f)
+        )
+    }
+
+    /** Unified single spring for song disk scale + corner morph (§2-3). */
+    fun <T> discMorphSpec(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): FiniteAnimationSpec<T> {
+        if (style == AnimationStyle.NONE) return snap()
+        return spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = 380f * durationScale.coerceIn(0.5f, 1.8f)
+        )
+    }
+
+    /** Springy elastic snap-back for drag / ring arc stretch (§9). */
+    fun <T> dragSnapBackSpec(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): FiniteAnimationSpec<T> {
+        if (style == AnimationStyle.NONE) return snap()
+        val damping = if (style == AnimationStyle.SMOOTH) Spring.DampingRatioNoBouncy else 0.68f
+        return spring(
+            dampingRatio = damping,
+            stiffness = 360f * durationScale.coerceIn(0.5f, 1.8f)
         )
     }
 

@@ -37,6 +37,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -44,6 +45,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -68,10 +70,12 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.DataUsage
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DoNotDisturbOn
@@ -554,6 +558,13 @@ fun IslandOverlayRoot(
     val densityPx = androidx.compose.ui.platform.LocalDensity.current.density
 
     val morphTransition = updateTransition(targetState = state.mode, label = "island_morph")
+    val isClosingMorph = shouldFreezeMeasuredHeight(morphTransition.currentState, state.mode)
+    var frozenExpandedHeightDp by remember { mutableFloatStateOf(316f) }
+    var frozenMediumHeightDp by remember { mutableFloatStateOf(202f) }
+    if (!isClosingMorph) {
+        frozenExpandedHeightDp = measuredExpandedHeightDp
+        frozenMediumHeightDp = measuredMediumHeightDp
+    }
     val morphSpringSpec: @Composable Transition.Segment<IslandMode>.() -> FiniteAnimationSpec<Float> = {
         when {
             effectiveStyle == AnimationStyle.NONE -> snap()
@@ -606,13 +617,14 @@ fun IslandOverlayRoot(
         transitionSpec = morphSpringSpec,
         label = "morph_height"
     ) { mode ->
-        when (mode) {
-            IslandMode.IDLE -> idleHeightDp
-            IslandMode.COMPACT, IslandMode.SPLIT -> compactMetrics.pillHeightDp
-            IslandMode.LINE -> DeadZoneGeometry.LINE_HEIGHT_DP
-            IslandMode.MEDIUM -> measuredMediumHeightDp.coerceIn(DeadZoneGeometry.MEDIUM_MIN_HEIGHT_DP, DeadZoneGeometry.MEDIUM_MAX_HEIGHT_DP)
-            IslandMode.EXPANDED -> measuredExpandedHeightDp.coerceIn(220f, DeadZoneGeometry.FULL_MAX_HEIGHT_DP)
-        }
+        resolveMorphTargetHeightDp(
+            mode = mode,
+            idleHeightDp = idleHeightDp,
+            compactHeightDp = compactMetrics.pillHeightDp,
+            measuredMediumHeightDp = if (isClosingMorph) frozenMediumHeightDp else measuredMediumHeightDp,
+            measuredExpandedHeightDp = if (isClosingMorph) frozenExpandedHeightDp else measuredExpandedHeightDp,
+            isClosing = isClosingMorph
+        )
     }
     val morphRadiusDpState = morphTransition.animateFloat(
         transitionSpec = morphSpringSpec,
@@ -917,7 +929,8 @@ fun IslandOverlayRoot(
         val liquidPainter = remember {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) ReusableLiquidRefractionPainter() else null
         }
-        var morphOriginPx by remember { mutableStateOf(Offset.Zero) }
+        // Plain non-snapshot array avoids per-frame recomposition during morph/drag (§1-6, §8-2)
+        val morphOriginRef = remember { floatArrayOf(0f, 0f) }
 
         @OptIn(ExperimentalSharedTransitionApi::class)
         val stageKey = when {
@@ -940,23 +953,27 @@ fun IslandOverlayRoot(
             }
         }
 
+        // §9-a: Single drag pipeline — host touch handler only (removed duplicate Compose appleInteractiveGestureModifier)
         @OptIn(ExperimentalSharedTransitionApi::class)
         SharedTransitionLayout(
             modifier = Modifier
                 .align(anchorAlign)
                 .offset(x = anchorOffsetX, y = anchorOffsetY)
-                .then(appleInteractiveGestureModifier)
         ) {
             val sharedScope = this
             val morphChromeMod = if (isOpenChromeStage) {
                 Modifier
                     .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
-                    .onGloballyPositioned { morphOriginPx = it.positionInWindow() }
+                    .onGloballyPositioned {
+                        val p = it.positionInWindow()
+                        morphOriginRef[0] = p.x
+                        morphOriginRef[1] = p.y
+                    }
                     .graphicsLayer {
-                        val pull = (pullDownProgressProvider() + localPullProgress.value).coerceIn(0f, 1f)
-                        val hold = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f)
-                        val dx = dragOffsetXProvider() + localDragX.value
-                        val dy = dragOffsetYProvider() + localDragY.value
+                        val pull = pullDownProgressProvider().coerceIn(0f, 1f)
+                        val hold = holdProgressProvider().coerceIn(0f, 1f)
+                        val dx = dragOffsetXProvider()
+                        val dy = dragOffsetYProvider()
                         val press = pressScaleState.value
                         val downDenom = when (stageKey) { 1 -> 36f; else -> 38f }
                         val upDenom = when (stageKey) { 1 -> 22f; else -> 24f }
@@ -1007,7 +1024,7 @@ fun IslandOverlayRoot(
                             isHighlighted = state.isDragOverIsland || holdGlow,
                             livePainter = liquidPainter,
                             liveBackdrop = liveBackdrop,
-                            originInScreenPx = morphOriginPx
+                            originInScreenPx = Offset(morphOriginRef[0], morphOriginRef[1])
                         )
                     }
             } else {
@@ -1018,8 +1035,13 @@ fun IslandOverlayRoot(
                 AnimatedContent(
                     targetState = stageKey,
                     transitionSpec = {
-                        val ms = if (effectiveStyle == AnimationStyle.NONE) 0 else 110
-                        fadeIn(tween(ms)) togetherWith fadeOut(tween((ms * 2) / 3))
+                        // §1-5: Avoid competing nested stage swap fade while closing morph settles
+                        val isReturningToPill = (initialState in 1..3) && (targetState == 0 || targetState == 4 || targetState == 5)
+                        when {
+                            effectiveStyle == AnimationStyle.NONE -> fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                            isReturningToPill -> fadeIn(tween(90, delayMillis = 80)) togetherWith fadeOut(tween(90))
+                            else -> fadeIn(tween(110)) togetherWith fadeOut(tween(73))
+                        }
                     },
                     contentAlignment = anchorAlign,
                     label = "island_hero_stage_transition"
@@ -1074,9 +1096,12 @@ fun IslandOverlayRoot(
                             1 -> {
                                 Box(
                                     modifier = Modifier.onSizeChanged { sz ->
-                                        val hDp = sz.height / densityPx
-                                        if (hDp >= 120f && abs(hDp - measuredExpandedHeightDp) > 2f) {
-                                            measuredExpandedHeightDp = hDp.coerceIn(220f, DeadZoneGeometry.FULL_MAX_HEIGHT_DP)
+                                        // §1-3: Freeze measured heights while closing to prevent feedback loop / height jump
+                                        if (!isClosingMorph) {
+                                            val hDp = sz.height / densityPx
+                                            if (hDp >= 120f && abs(hDp - measuredExpandedHeightDp) > 2f) {
+                                                measuredExpandedHeightDp = hDp.coerceIn(220f, DeadZoneGeometry.FULL_MAX_HEIGHT_DP)
+                                            }
                                         }
                                     }
                                 ) {
@@ -1106,9 +1131,11 @@ fun IslandOverlayRoot(
                             2 -> {
                                 Box(
                                     modifier = Modifier.onSizeChanged { sz ->
-                                        val hDp = sz.height / densityPx
-                                        if (hDp >= 120f && abs(hDp - measuredMediumHeightDp) > 2f) {
-                                            measuredMediumHeightDp = hDp.coerceIn(DeadZoneGeometry.MEDIUM_MIN_HEIGHT_DP, DeadZoneGeometry.MEDIUM_MAX_HEIGHT_DP)
+                                        if (!isClosingMorph) {
+                                            val hDp = sz.height / densityPx
+                                            if (hDp >= 120f && abs(hDp - measuredMediumHeightDp) > 2f) {
+                                                measuredMediumHeightDp = hDp.coerceIn(DeadZoneGeometry.MEDIUM_MIN_HEIGHT_DP, DeadZoneGeometry.MEDIUM_MAX_HEIGHT_DP)
+                                            }
                                         }
                                     }
                                 ) {
@@ -1148,9 +1175,11 @@ fun IslandOverlayRoot(
                             }
 
                             4 -> {
+                                // §9-b/c: Ring stays strictly UNTRANSLATED on the camera cutout;
+                                // only a small elastic arc segment stretches toward the drag vector.
                                 Box(
+                                    contentAlignment = Alignment.Center,
                                     modifier = Modifier
-                                        .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                                         .onGloballyPositioned { coords ->
                                             if (isIdleVisible) {
                                                 val b = coords.boundsInWindow()
@@ -1163,22 +1192,6 @@ fun IslandOverlayRoot(
                                                     )
                                                 )
                                             }
-                                        }
-                                        .graphicsLayer {
-                                            val pull = pullDownProgressProvider() + localPullProgress.value
-                                            val hold = holdProgressProvider() + localHoldProgress.value
-                                            val dx = dragOffsetXProvider() + localDragX.value
-                                            val dy = dragOffsetYProvider() + localDragY.value
-                                            val press = pressScaleState.value
-                                            val downFrac = (dy.coerceAtLeast(0f) / 42f).coerceIn(0f, 1f)
-                                            val boost = press * (1f + pull * 0.14f + hold * 0.16f)
-                                            val ratioX = (morphWidthDpState.value / idleWidthDp.coerceAtLeast(1f)).coerceIn(0.85f, 1.25f)
-                                            transformOrigin = TransformOrigin(0.5f, 0f)
-                                            scaleX = ratioX * boost * (1f - downFrac * 0.04f)
-                                            scaleY = boost * (1f + downFrac * 0.12f)
-                                            translationX = dx * densityPx
-                                            translationY = pull * 22f + (if (dy < 0f) dy * densityPx * 0.6f else 0f)
-                                            rotationZ = (dx / 28f).coerceIn(-1f, 1f) * 1.5f
                                         }
                                         .then(
                                             if (isIdleVisible) {
@@ -1200,13 +1213,25 @@ fun IslandOverlayRoot(
                                         exclusionZone = exclusionZone,
                                         accentColor = accentColor,
                                         isCalibrationPreview = state.isCalibrationPreview,
-                                        isDragOverIsland = state.isDragOverIsland || (holdProgressProvider() + localHoldProgress.value) > 0.18f,
-                                        isLowBatteryWarning = state.isLowBatteryWarning
+                                        isDragOverIsland = state.isDragOverIsland || holdProgressProvider() > 0.18f,
+                                        isLowBatteryWarning = state.isLowBatteryWarning,
+                                        dragOffsetXProvider = dragOffsetXProvider,
+                                        dragOffsetYProvider = dragOffsetYProvider,
+                                        onDisableEye = {
+                                            gestureScope.launch {
+                                                app.settingsRepository.update { it.copy(islandEyeEnabled = false) }
+                                            }
+                                        }
                                     )
                                 }
                             }
 
                             else -> {
+                                // §4-3: Hide compact pill completely during OCR Select Mode so no black bar lingers at top
+                                if (shouldHideCompactPillForOcr(state)) {
+                                    Spacer(Modifier.size(1.dp))
+                                    return@CompositionLocalProvider
+                                }
                                 val showCompanion = state.mode == IslandMode.SPLIT && state.secondaryActivity != null
                                 val companionView: @Composable () -> Unit = {
                                     AnimatedVisibility(
@@ -1349,26 +1374,28 @@ fun IslandOverlayRoot(
             }
         }
 
-        // 16th Feature: Floating Tilt-to-Rotate Suggestion Chip (clear of cutout, suppressed during OTP & landscape)
+        // §6 Tilt-to-Rotate Horizontal Bar (clear of cutout, suppressed during OTP & landscape)
         AnimatedVisibility(
             visible = settings.autoRotateButtonEnabled &&
                 state.tiltRotateUi.visible &&
                 !state.hasActiveVisibleOtp &&
                 !state.isLandscapeHidden &&
                 !exclusionZone.isLandscape,
-            enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.86f),
-            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.86f),
+            enter = fadeIn(tween(160)) + slideInVertically(tween(200)) { -it / 2 },
+            exit = fadeOut(tween(120)) + slideOutVertically(tween(140)) { -it / 2 },
             modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = (exclusionZone.holeBottomPlusMarginDp + 6f).dp, end = 14.dp)
+                .align(Alignment.TopCenter)
+                .padding(top = (exclusionZone.holeBottomPlusMarginDp + 8f).dp)
         ) {
+            val canWriteSys = remember(state.tiltRotateUi.visible) { app.tiltRotateMonitor.canWriteSettings() }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
+                    .widthIn(min = 176.dp, max = 260.dp)
                     .minimumInteractiveComponentSize()
                     .islandGlassChrome(
-                        shape = CircleShape,
+                        shape = RoundedCornerShape(20.dp),
                         pillStyle = effectivePillStyle,
                         glassDensity = settings.glassDensity,
                         reduceGlass = settings.reduceGlass,
@@ -1383,7 +1410,7 @@ fun IslandOverlayRoot(
                         app.soundManager.playTap()
                         app.tiltRotateMonitor.onRotateChipTapped()
                     }
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .padding(horizontal = 16.dp, vertical = 9.dp)
                     .debugCameraDeadZoneGuard(exclusionZone, "tilt_rotate_chip")
                     .testTag("tilt_rotate_chip")
             ) {
@@ -1391,18 +1418,27 @@ fun IslandOverlayRoot(
                     imageVector = if (state.tiltRotateUi.isLockedLandscape) Icons.Filled.Lock else Icons.Filled.ScreenRotation,
                     contentDescription = if (state.tiltRotateUi.isLockedLandscape) "Unlock rotation" else "Rotate screen",
                     tint = IslandColors.AccentCyan,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(18.dp)
                 )
-                Text(
-                    text = when {
-                        state.tiltRotateUi.isLockedLandscape -> "Unlock"
-                        state.tiltRotateUi.isVerifyingRotation -> "Lock rotation"
-                        else -> "Rotate"
-                    },
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
+                Column(verticalArrangement = Arrangement.Center) {
+                    Text(
+                        text = when {
+                            state.tiltRotateUi.isLockedLandscape -> "Unlock rotation"
+                            state.tiltRotateUi.isVerifyingRotation -> "Lock rotation"
+                            else -> "Rotate"
+                        },
+                        color = Color.White,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = if (canWriteSys) "Toggles system auto-rotate" else "Rotates this app only",
+                        color = Color.White.copy(alpha = 0.68f),
+                        fontSize = 10.sp,
+                        maxLines = 1
+                    )
+                }
             }
         }
 
@@ -1569,8 +1605,9 @@ private fun activityAccent(
     is IslandActivity.NotificationPreview -> activity.iconAccentArgb?.let { Color(it) } ?: defaultAccent
     is IslandActivity.Alert -> when (activity.kind) {
         AlertKind.LOW_BATTERY -> IslandColors.AccentRed
-        AlertKind.EARBUDS_BATTERY -> IslandColors.AccentCyan
-        AlertKind.RINGER_MODE -> IslandColors.AccentAmber
+        AlertKind.EARBUDS_BATTERY, AlertKind.BLUETOOTH_CONNECTED -> IslandColors.AccentCyan
+        AlertKind.RINGER_MODE, AlertKind.DATA_USAGE_WARNING -> IslandColors.AccentAmber
+        AlertKind.FOCUS_CYCLE_DONE -> IslandColors.AccentGreen
         else -> defaultAccent
     }
 }
@@ -1586,7 +1623,10 @@ fun IdlePillView(
     accentColor: Color,
     isCalibrationPreview: Boolean,
     isDragOverIsland: Boolean,
-    isLowBatteryWarning: Boolean
+    isLowBatteryWarning: Boolean,
+    dragOffsetXProvider: () -> Float = { 0f },
+    dragOffsetYProvider: () -> Float = { 0f },
+    onDisableEye: () -> Unit = {}
 ) {
     if (settings.whenIdleMode == WhenIdleMode.HIDDEN && !isCalibrationPreview && !isDragOverIsland) {
         return
@@ -1679,52 +1719,118 @@ fun IdlePillView(
     val idleBorder = when {
         isCalibrationPreview -> IslandColors.AccentRed.copy(alpha = 0.90f)
         isDragOverIsland -> accentColor
-        else -> Color(settings.idleRingColorArgb.toInt())
+        else -> resolveIdleRingColor(settings)
     }
-    val energyRingColor = remember(settings.idleRingColorArgb) {
-        Color(settings.idleRingColorArgb.toInt())
+    val energyRingColor = remember(settings.idleRingOn, settings.idleRingColorArgb) {
+        resolveIdleRingColor(settings)
+    }
+    // §7-8 Live moments on top of CAMERA_ONLY (transient only while charging / low <20% / earbuds connected)
+    val liveMoment = remember(state.isBatteryCharging, state.batteryLevelPercent, state.earbudsBatteryPercent, isCalibrationPreview) {
+        if (isCalibrationPreview || settings.whenIdleMode != WhenIdleMode.CAMERA_ONLY) null
+        else resolveIdleLiveMomentLabel(state)
     }
 
-    // Idle CAMERA_ONLY state: transparent-center thin circle hugging only the front camera lens (§10).
+    // Idle CAMERA_ONLY state: ring stays strictly anchored on camera cutout (§9-b);
+    // only a partial arc segment stretches elastically toward any drag (§9-c).
     val idleShape = RoundedCornerShape(idleMetrics.cornerRadiusDp.dp)
-    Box(
-        modifier = Modifier
-            .width(idleMetrics.widthDp.dp)
-            .height(idleMetrics.heightDp.dp)
-            .clip(idleShape)
-            .then(
-                if (settings.appleWidthIdlePill) {
-                    Modifier.background(IslandColors.PillBlack)
-                } else {
-                    Modifier
-                }
-            )
-            .drawBehind {
-                when {
-                    hasExplicitBorder -> {
-                        val strokeW = 1.6.dp.toPx()
-                        val inset = strokeW * 0.55f
-                        drawOval(
-                            color = idleBorder,
-                            topLeft = Offset(inset, inset),
-                            size = Size((size.width - inset * 2f).coerceAtLeast(1f), (size.height - inset * 2f).coerceAtLeast(1f)),
-                            style = Stroke(width = strokeW)
-                        )
+    Box(contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier
+                .width(idleMetrics.widthDp.dp)
+                .height(idleMetrics.heightDp.dp)
+                .clip(idleShape)
+                .then(
+                    if (settings.appleWidthIdlePill) {
+                        Modifier.background(IslandColors.PillBlack)
+                    } else {
+                        Modifier
                     }
-                    settings.energyRingEnabled -> {
-                        val strokeW = 2.dp.toPx()
-                        val inset = strokeW * 0.65f
-                        drawOval(
-                            color = energyRingColor.copy(alpha = 0.94f),
-                            topLeft = Offset(inset, inset),
-                            size = Size((size.width - inset * 2f).coerceAtLeast(1f), (size.height - inset * 2f).coerceAtLeast(1f)),
-                            style = Stroke(width = strokeW)
-                        )
+                )
+                .drawBehind {
+                    when {
+                        hasExplicitBorder -> {
+                            val strokeW = 1.6.dp.toPx()
+                            val inset = strokeW * 0.55f
+                            drawOval(
+                                color = idleBorder,
+                                topLeft = Offset(inset, inset),
+                                size = Size((size.width - inset * 2f).coerceAtLeast(1f), (size.height - inset * 2f).coerceAtLeast(1f)),
+                                style = Stroke(width = strokeW)
+                            )
+                        }
+                        settings.energyRingEnabled -> {
+                            val strokeW = 2.dp.toPx()
+                            val inset = strokeW * 0.65f
+                            val ringAlpha = if (settings.idleRingOn) 0.94f else 1.0f
+                            val ovalSize = Size(
+                                (size.width - inset * 2f).coerceAtLeast(1f),
+                                (size.height - inset * 2f).coerceAtLeast(1f)
+                            )
+                            drawOval(
+                                color = energyRingColor.copy(alpha = ringAlpha),
+                                topLeft = Offset(inset, inset),
+                                size = ovalSize,
+                                style = Stroke(width = strokeW)
+                            )
+                            // §9-c Elastic partial arc stretching toward the drag vector
+                            val dx = dragOffsetXProvider()
+                            val dy = dragOffsetYProvider()
+                            val (startAngle, stretchDp) = computeRingArcStretch(dx, dy)
+                            if (stretchDp > 0.25f) {
+                                val stretchPx = stretchDp.dp.toPx()
+                                val rad = Math.toRadians((startAngle + 36f).toDouble())
+                                val ox = (kotlin.math.cos(rad) * stretchPx).toFloat()
+                                val oy = (kotlin.math.sin(rad) * stretchPx).toFloat()
+                                drawArc(
+                                    color = energyRingColor.copy(alpha = 0.96f),
+                                    startAngle = startAngle,
+                                    sweepAngle = 72f,
+                                    useCenter = false,
+                                    topLeft = Offset(inset + ox, inset + oy),
+                                    size = ovalSize,
+                                    style = Stroke(width = (strokeW * 1.15f), cap = StrokeCap.Round)
+                                )
+                            }
+                        }
                     }
                 }
+                .testTag("idle_camera_ring")
+        )
+
+        // §7-8 Live moment chip (only while charging / low battery <20% / earbuds connected — zero text at rest)
+        if (liveMoment != null && !exclusionZone.isLandscape) {
+            val (momentText, momentColor) = liveMoment
+            Box(
+                modifier = Modifier
+                    .offset(x = ((idleMetrics.widthDp * 0.5f) + 28f).dp)
+                    .clip(CircleShape)
+                    .background(Color(0xD80A0C12))
+                    .border(0.75.dp, momentColor.copy(alpha = 0.65f), CircleShape)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                    .testTag("idle_live_moment_chip")
+            ) {
+                Text(
+                    text = momentText,
+                    style = TextStyle(
+                        color = momentColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    maxLines = 1
+                )
             }
-            .testTag("idle_camera_ring")
-    )
+        }
+
+        // §11 Removable Island Eye: emitted ONLY when enabled + purely IDLE + no queued activity
+        if (shouldShowIslandEye(settings, state)) {
+            IslandEyeView(
+                reducedMotion = settings.reducedMotion,
+                offsetXDp = (idleMetrics.widthDp * 0.5f) + 12f,
+                onLongPressDisable = onDisableEye
+            )
+        }
+    }
 }
 
 @Composable
@@ -1825,6 +1931,19 @@ private fun IdleWidgetSlot(
             Icon(Icons.Filled.Edit, contentDescription = "Quick note", tint = IslandColors.AccentLime, modifier = Modifier.size(12.dp))
             Text("Note", color = IslandColors.TextSecondary, fontSize = 11.sp, maxLines = 1)
         }
+        IdleWidgetType.DATA_USAGE -> {
+            val totalBytes = remember(nowMs) {
+                (TrafficStats.getTotalRxBytes().coerceAtLeast(0L) + TrafficStats.getTotalTxBytes().coerceAtLeast(0L))
+            }
+            val app = context.applicationContext as? DynamicIslandApp
+            val dayKey = remember(nowMs) { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs)) }
+            val label = remember(totalBytes, dayKey) {
+                val cfg = app?.settingsRepository?.settingsState?.value ?: IslandSettings()
+                val snap = com.example.system.SettingsRepository.computeDailyDataUsage(totalBytes, dayKey, cfg)
+                com.example.system.SettingsRepository.formatDataUsage(snap.usedMb)
+            }
+            Text(label, color = IslandColors.AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        }
     }
 }
 
@@ -1870,15 +1989,56 @@ fun CompactPillView(
     val isLowBattery = (activity is IslandActivity.Alert && activity.kind == AlertKind.LOW_BATTERY) ||
         (state.isLowBatteryWarning && activity is IslandActivity.Charging)
 
-    // Per-feature signature animations (§5 + §9): zero scale wobble or blur tint on Alert;
-    // crisp Music stretch-X lead; one-shot Charging energy sweep when Charging arrives/updates.
-    val musicScaleX = remember(activity?.id) { Animatable(if (activity is IslandActivity.Music) 0.90f else 1f) }
+    val isAlert = activity is IslandActivity.Alert
+    val isBluetoothConnect = activity is IslandActivity.Alert && activity.kind == AlertKind.BLUETOOTH_CONNECTED
+
+    // Per-feature signature animations (§4-2, §5, §8-4):
+    // - Generic Alert: critically-damped pop from scale 0.94 + fade, zero overshoot, zero wobble
+    // - Bluetooth Connect: dramatic bloom with soft overshoot & brief pill widen
+    // - Music: crisp stretch-X lead
+    // - Charging: one-shot energy sweep
+    val entranceScale = remember(activity?.id) {
+        Animatable(
+            when {
+                isBluetoothConnect -> 0.84f
+                isAlert -> 0.94f
+                else -> 1f
+            }
+        )
+    }
+    val entranceAlpha = remember(activity?.id) { Animatable(if (isAlert) 0f else 1f) }
+    val musicScaleX = remember(activity?.id) {
+        Animatable(
+            when {
+                isBluetoothConnect -> 1.10f
+                activity is IslandActivity.Music -> 0.90f
+                else -> 1f
+            }
+        )
+    }
     val chargeSweepFrac = remember(activity?.id) { Animatable(if (activity is IslandActivity.Charging) 0f else 1f) }
     LaunchedEffect(activity?.id) {
-        if (activity is IslandActivity.Music) {
+        if (isBluetoothConnect) {
+            entranceScale.snapTo(0.84f)
+            entranceAlpha.snapTo(0f)
+            musicScaleX.snapTo(1.10f)
+            launch { entranceScale.animateTo(1f, animationSpec = MotionTokens.bluetoothBloomSpec()) }
+            launch { entranceAlpha.animateTo(1f, animationSpec = tween(durationMillis = 160)) }
+            launch { musicScaleX.animateTo(1f, animationSpec = MotionTokens.bluetoothBloomSpec()) }
+        } else if (isAlert) {
+            entranceScale.snapTo(0.94f)
+            entranceAlpha.snapTo(0f)
+            musicScaleX.snapTo(1f)
+            launch { entranceScale.animateTo(1f, animationSpec = MotionTokens.alertEntranceSpec()) }
+            launch { entranceAlpha.animateTo(1f, animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing)) }
+        } else if (activity is IslandActivity.Music) {
+            entranceScale.snapTo(1f)
+            entranceAlpha.snapTo(1f)
             musicScaleX.snapTo(0.90f)
             musicScaleX.animateTo(1f, animationSpec = MotionTokens.round7OpenSpec())
         } else {
+            entranceScale.snapTo(1f)
+            entranceAlpha.snapTo(1f)
             musicScaleX.snapTo(1f)
         }
         if (activity is IslandActivity.Charging) {
@@ -1887,9 +2047,13 @@ fun CompactPillView(
         }
     }
 
+    // §4-1: Alerts render on a clean, solid legible surface (never frosted dark blur over bright status bar)
+    val effectiveCompactSolid = settings.solidFallback || isAlert
     val pillModifier = Modifier
         .graphicsLayer {
-            scaleX = musicScaleX.value
+            scaleX = musicScaleX.value * entranceScale.value
+            scaleY = entranceScale.value
+            alpha = entranceAlpha.value
         }
         .drawBehind {
             if (activity is IslandActivity.Charging && chargeSweepFrac.value in 0.01f..0.98f) {
@@ -1910,14 +2074,19 @@ fun CompactPillView(
         }
         .islandGlassChrome(
             shape = CircleShape,
-            pillStyle = effectivePillStyle,
+            pillStyle = if (isAlert) PillStyle.BLACK else effectivePillStyle,
             glassDensity = settings.glassDensity,
             reduceGlass = settings.reduceGlass,
-            solidFallback = settings.solidFallback,
-            accentColor = if (isLowBattery) IslandColors.AccentRed else accentColor,
-            isHighlighted = state.isDragOverIsland || state.isCalibrationPreview || isLowBattery,
+            solidFallback = effectiveCompactSolid,
+            accentColor = when {
+                isLowBattery -> IslandColors.AccentRed
+                isBluetoothConnect -> IslandColors.AccentCyan
+                else -> accentColor
+            },
+            isHighlighted = state.isDragOverIsland || state.isCalibrationPreview || isLowBattery || isBluetoothConnect,
             backdrop = LocalAppBackdrop.current,
-            crossWindowBlurActive = crossWindowBlurSupported
+            crossWindowBlurActive = if (isAlert) false else crossWindowBlurSupported,
+            isCompactDwell = !isAlert
         )
 
     if (metrics.isVerticalLandscape) {
@@ -2030,8 +2199,40 @@ fun CompactPillView(
             ) {
                 when (activity) {
                     is IslandActivity.Music -> {
-                        // §0 CRITICAL RULE: NO song title text in the compact pill EVER — visualizer bars ONLY.
-                        MusicCompactWaveform(isPlaying = isPlaying, accentColor = musicAccent, positionMs = activity.positionMs)
+                        // §7-9 COMPACT redesign: compact song title + artist (single line marquee if long) + visualizer within ≤210dp cap
+                        val maxSlotW = (metrics.rightSlotDp - metrics.innerSafetyInsetDp).dp
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                            modifier = Modifier
+                                .widthIn(max = maxSlotW)
+                                .debugCameraDeadZoneGuard(exclusionZone, "music_compact_slot")
+                        ) {
+                            val labelText = if (!hideTextOnLock) {
+                                buildString {
+                                    append(activity.title.ifBlank { "Music" })
+                                    if (activity.artist.isNotBlank()) {
+                                        append(" · ")
+                                        append(activity.artist)
+                                    }
+                                }
+                            } else {
+                                "Playing"
+                            }
+                            Text(
+                                text = labelText,
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .basicMarquee(iterations = if (isPlaying) Int.MAX_VALUE else 0)
+                            )
+                            MusicCompactWaveform(isPlaying = isPlaying, accentColor = musicAccent, positionMs = activity.positionMs)
+                        }
                     }
                     is IslandActivity.Timer -> {
                         val secText = TimerEngine.formatDuration(activity.remainingMs)
@@ -2312,7 +2513,20 @@ fun CompactPillView(
                                 .debugCameraDeadZoneGuard(exclusionZone, "alert_title")
                         )
                     }
-                    null -> Spacer(Modifier.width(12.dp))
+                    null -> {
+                        // §7-9: Battery % chip when no other activity is primary
+                        val batColor = if (state.batteryLevelPercent in 1..19) IslandColors.AccentRed else IslandColors.AccentGreen
+                        Text(
+                            text = "${state.batteryLevelPercent}%",
+                            style = TextStyle(
+                                color = batColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }
@@ -2433,9 +2647,20 @@ private fun CompactLeftGlyph(
         }
         is IslandActivity.Alert -> {
             val isLow = activity.kind == AlertKind.LOW_BATTERY
+            val isBt = activity.kind == AlertKind.BLUETOOTH_CONNECTED
+            val btGlyphScale = remember(activity.id) { Animatable(if (isBt) 0.35f else 1f) }
+            LaunchedEffect(activity.id) {
+                if (isBt) {
+                    btGlyphScale.snapTo(0.35f)
+                    btGlyphScale.animateTo(1f, animationSpec = MotionTokens.bluetoothBloomSpec())
+                }
+            }
             val alertIcon = when (activity.kind) {
                 AlertKind.LOW_BATTERY -> Icons.Filled.BatteryAlert
                 AlertKind.EARBUDS_BATTERY -> Icons.Filled.Headphones
+                AlertKind.BLUETOOTH_CONNECTED -> Icons.Filled.Bluetooth
+                AlertKind.DATA_USAGE_WARNING -> Icons.Filled.DataUsage
+                AlertKind.FOCUS_CYCLE_DONE -> Icons.Filled.Timer
                 AlertKind.RINGER_MODE -> when (activity.title) {
                     "Silent" -> Icons.Filled.NotificationsOff
                     "Vibrate" -> Icons.Filled.Vibration
@@ -2445,7 +2670,9 @@ private fun CompactLeftGlyph(
             }
             val alertTint = when (activity.kind) {
                 AlertKind.LOW_BATTERY -> IslandColors.AccentRed
-                AlertKind.EARBUDS_BATTERY -> IslandColors.AccentCyan
+                AlertKind.EARBUDS_BATTERY, AlertKind.BLUETOOTH_CONNECTED -> IslandColors.AccentCyan
+                AlertKind.DATA_USAGE_WARNING -> IslandColors.AccentAmber
+                AlertKind.FOCUS_CYCLE_DONE -> IslandColors.AccentGreen
                 AlertKind.RINGER_MODE -> IslandColors.AccentAmber
                 else -> accentColor
             }
@@ -2453,7 +2680,12 @@ private fun CompactLeftGlyph(
                 imageVector = alertIcon,
                 contentDescription = activity.title,
                 tint = if (isLow) IslandColors.AccentRed else alertTint,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier
+                    .size(20.dp)
+                    .graphicsLayer {
+                        scaleX = btGlyphScale.value
+                        scaleY = btGlyphScale.value
+                    }
             )
         }
         null -> Spacer(Modifier.width(12.dp))
@@ -4926,7 +5158,9 @@ private fun ExpandedTabBodyStage(
                     onLapStopwatch = { app.timerEngine.lapStopwatch() },
                     onHaptic = onRequestHaptic,
                     onTimerSetSound = { app.soundManager.playTimerSet() },
-                    onStartSleepTimer = { durationMs -> app.timerEngine.startSleepTimer(durationMs) }
+                    onStartSleepTimer = { durationMs -> app.timerEngine.startSleepTimer(durationMs) },
+                    focusTimerEnabled = settings.focusTimerEnabled,
+                    onStartFocusTimer = { app.timerEngine.startFocusTimer() }
                 )
 
                 IslandTab.SEARCH -> SearchIslandPanel(
@@ -5189,3 +5423,196 @@ fun tabIcon(tab: IslandTab): ImageVector = when (tab) {
     IslandTab.MEMO -> Icons.Filled.Mic
     IslandTab.ALERTS -> Icons.Filled.Notifications
 }
+
+// ---------------------------------------------------------------------------
+// Follow-up #11 pure state/geometry helpers & removable Island Eye
+// ---------------------------------------------------------------------------
+
+internal fun shouldFreezeMeasuredHeight(
+    currentState: IslandMode,
+    targetState: IslandMode
+): Boolean {
+    val isFromExpanded = currentState == IslandMode.MEDIUM || currentState == IslandMode.EXPANDED
+    val isToCollapsed = targetState == IslandMode.IDLE ||
+        targetState == IslandMode.COMPACT ||
+        targetState == IslandMode.SPLIT ||
+        targetState == IslandMode.LINE
+    return isFromExpanded && isToCollapsed
+}
+
+internal fun resolveMorphTargetHeightDp(
+    mode: IslandMode,
+    idleHeightDp: Float,
+    compactHeightDp: Float,
+    measuredMediumHeightDp: Float,
+    measuredExpandedHeightDp: Float,
+    isClosing: Boolean
+): Float = when (mode) {
+    IslandMode.IDLE -> idleHeightDp
+    IslandMode.COMPACT, IslandMode.SPLIT -> compactHeightDp
+    IslandMode.LINE -> DeadZoneGeometry.LINE_HEIGHT_DP
+    IslandMode.MEDIUM -> if (isClosing) {
+        measuredMediumHeightDp.coerceAtLeast(compactHeightDp)
+    } else {
+        measuredMediumHeightDp.coerceAtLeast(180f)
+    }
+    IslandMode.EXPANDED -> if (isClosing) {
+        // Freeze measured height without snapping to a 220dp floor mid-close.
+        measuredExpandedHeightDp.coerceAtLeast(compactHeightDp)
+    } else {
+        measuredExpandedHeightDp.coerceAtLeast(220f)
+    }
+}
+
+internal fun resolveIdleRingColor(settings: IslandSettings): Color =
+    if (settings.idleRingOn) Color(settings.idleRingColorArgb.toInt()) else Color.Black
+
+/**
+ * Returns (startAngleDeg, stretchDp) for the partial 72-degree elastic arc drawn
+ * on the camera cutout ring when dragged. The ring center itself remains fixed.
+ */
+internal fun computeRingArcStretch(dragX: Float, dragY: Float): Pair<Float, Float> {
+    val dist = kotlin.math.hypot(dragX.toDouble(), dragY.toDouble()).toFloat()
+    if (dist < 1.5f) return 0f to 0f
+    val angleDeg = Math.toDegrees(kotlin.math.atan2(dragY.toDouble(), dragX.toDouble())).toFloat()
+    val startAngleDeg = angleDeg - 36f // centered 72-degree sweep
+    val stretchDp = (dist * 0.24f).coerceIn(0f, 10f)
+    return startAngleDeg to stretchDp
+}
+
+internal fun shouldHideCompactPillForOcr(state: IslandState): Boolean =
+    state.isSelectModeActive || state.ocrSelection != null
+
+internal fun shouldShowIslandEye(settings: IslandSettings, state: IslandState): Boolean =
+    settings.islandEyeEnabled &&
+        state.mode == IslandMode.IDLE &&
+        state.activityQueue.isEmpty() &&
+        !state.isSelectModeActive &&
+        state.ocrSelection == null &&
+        !state.isCalibrationPreview
+
+/**
+ * Transient live-moment micro-chip shown on CAMERA_ONLY idle pill ONLY during
+ * active power/audio events. Returns null (zero text) at rest.
+ */
+internal fun resolveIdleLiveMomentLabel(state: IslandState): Pair<String, Color>? {
+    val pct = state.batteryLevelPercent
+    if (state.isBatteryCharging && pct in 0..100) {
+        return "${pct}%" to IslandColors.AccentGreen
+    }
+    if (pct in 1..19) {
+        return "${pct}%" to IslandColors.AccentRed
+    }
+    val btPct = state.earbudsBatteryPercent
+    if (btPct != null && btPct in 0..100) {
+        return "${btPct}%" to IslandColors.AccentCyan
+    }
+    return null
+}
+
+/**
+ * Removable animated blue vector eye that peeks briefly from the idle island
+ * (4-8 s every 3-7 min), blinks every 3-5 s, and glances subtly. Long-pressing
+ * immediately sets `islandEyeEnabled = false`. Never composed when OFF.
+ */
+@Composable
+private fun IslandEyeView(
+    reducedMotion: Boolean,
+    offsetXDp: Float,
+    onLongPressDisable: () -> Unit
+) {
+    val peekAlpha = remember { Animatable(0f) }
+    val lidOpen = remember { Animatable(1f) }
+    val pupilX = remember { Animatable(0f) }
+    val pupilY = remember { Animatable(0f) }
+
+    LaunchedEffect(reducedMotion) {
+        if (reducedMotion) {
+            peekAlpha.snapTo(0f)
+            return@LaunchedEffect
+        }
+        val rng = kotlin.random.Random(System.currentTimeMillis())
+        // Brief initial peek delay so first impression is calm, then 3-7 min cadence.
+        var waitMs = rng.nextLong(180_000L, 420_000L)
+        while (isActive) {
+            delay(waitMs)
+            val showMs = rng.nextLong(4_000L, 8_000L)
+            peekAlpha.animateTo(1f, tween(280, easing = FastOutSlowInEasing))
+            val startedAt = System.currentTimeMillis()
+            while (isActive && System.currentTimeMillis() - startedAt < showMs) {
+                val tx = rng.nextFloat() * 2f - 1f
+                val ty = (rng.nextFloat() * 2f - 1f) * 0.45f
+                pupilX.animateTo(tx, tween(420, easing = FastOutSlowInEasing))
+                pupilY.animateTo(ty, tween(260, easing = FastOutSlowInEasing))
+                delay(rng.nextLong(1_400L, 2_800L))
+                if (System.currentTimeMillis() - startedAt + 360L < showMs) {
+                    // Natural blink every ~3-5 s
+                    lidOpen.animateTo(0.08f, tween(90))
+                    lidOpen.animateTo(1f, tween(130))
+                }
+            }
+            peekAlpha.animateTo(0f, tween(260, easing = FastOutLinearInEasing))
+            pupilX.snapTo(0f)
+            pupilY.snapTo(0f)
+            lidOpen.snapTo(1f)
+            waitMs = rng.nextLong(180_000L, 420_000L)
+        }
+    }
+
+    val alpha = peekAlpha.value
+    if (alpha <= 0.01f) return
+
+    Box(
+        modifier = Modifier
+            .offset(x = offsetXDp.dp)
+            .size(16.dp)
+            .testTag("island_eye_view")
+            .graphicsLayer {
+                this.alpha = alpha
+                scaleX = 0.85f + 0.15f * alpha
+                scaleY = 0.85f + 0.15f * alpha
+            }
+            .pointerInput(onLongPressDisable) {
+                detectTapGestures(onLongPress = { onLongPressDisable() })
+            }
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val open = lidOpen.value.coerceIn(0.06f, 1f)
+            val cx = size.width * 0.5f
+            val cy = size.height * 0.5f
+            val rx = size.width * 0.46f
+            val ry = size.height * 0.34f * open
+
+            // Sclera glow
+            drawOval(
+                color = Color(0xFFEAF6FF),
+                topLeft = Offset(cx - rx, cy - ry),
+                size = Size(rx * 2f, ry * 2f)
+            )
+            // Blue iris
+            val irisR = (ry * 0.82f).coerceAtMost(rx * 0.56f)
+            val px = cx + pupilX.value * (rx * 0.32f)
+            val py = cy + pupilY.value * (ry * 0.25f)
+            drawCircle(
+                color = Color(0xFF1E90FF),
+                radius = irisR,
+                center = Offset(px, py)
+            )
+            // Pupil
+            drawCircle(
+                color = Color(0xFF061529),
+                radius = irisR * 0.52f,
+                center = Offset(px, py)
+            )
+            // Specular glint
+            if (open > 0.35f) {
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.9f),
+                    radius = (irisR * 0.24f).coerceAtLeast(0.8f),
+                    center = Offset(px - irisR * 0.24f, py - irisR * 0.24f)
+                )
+            }
+        }
+    }
+}
+
