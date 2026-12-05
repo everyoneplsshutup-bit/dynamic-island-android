@@ -14,6 +14,7 @@ import android.os.Build
 import android.provider.Settings
 import android.view.OrientationEventListener
 import android.view.Surface
+import androidx.compose.animation.core.VectorConverter
 import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
@@ -1259,5 +1260,235 @@ class Round7FollowUp4FeatureTest {
         assertTrue(
             IslandColors.glassAlphaRange(PillStyle.LIQUID_GLASS, 0.5f, false).first <= 0.34f
         )
+    }
+
+    @Test
+    fun `followUp10 collapseToIdle with queued activity lands on IDLE for safe capture`() {
+        val controller = IslandController()
+        val settings = com.example.system.IslandSettings(
+            islandEnabled = true,
+            solidFallback = false,
+            reduceGlass = false,
+            pillStyle = PillStyle.LIQUID_GLASS
+        )
+
+        // Enqueue active Music + Timer activities (queued background activities)
+        controller.upsertActivity(
+            IslandActivity.Music(
+                packageName = "com.spotify.music",
+                title = "Midnight City",
+                artist = "M83",
+                isPlaying = true,
+                positionMs = 15_000L,
+                durationMs = 240_000L
+            ),
+            autoShowCompact = true
+        )
+        controller.upsertActivity(
+            IslandActivity.Timer(
+                id = "timer_7",
+                label = "Focus",
+                remainingMs = 120_000L,
+                totalMs = 300_000L,
+                isRunning = true
+            ),
+            autoShowCompact = true
+        )
+        controller.expand()
+        assertEquals(IslandMode.EXPANDED, controller.state.value.mode)
+
+        // Regular collapse() falls back to SPLIT/COMPACT when activities are queued
+        controller.collapse()
+        assertTrue(
+            "Expected collapse() to land on COMPACT or SPLIT, got ${controller.state.value.mode}",
+            controller.state.value.mode == IslandMode.COMPACT || controller.state.value.mode == IslandMode.SPLIT
+        )
+        assertFalse(
+            com.example.ocr.MediaProjectionCaptureService.isSafeIdleCaptureState(controller.state.value, settings)
+        )
+
+        // Re-expand and call collapseToIdle() (used by Shelf Snap & Record) -> lands strictly on IDLE
+        controller.expand()
+        assertEquals(IslandMode.EXPANDED, controller.state.value.mode)
+        controller.collapseToIdle()
+        assertEquals(IslandMode.IDLE, controller.state.value.mode)
+        assertTrue(
+            com.example.ocr.MediaProjectionCaptureService.isSafeIdleCaptureState(controller.state.value, settings)
+        )
+    }
+
+    @Test
+    fun `followUp10 captureSingleFrame timeout with no frame cleans up shows error banner and resumes backdrop`() {
+        val app = ApplicationProvider.getApplicationContext<com.example.DynamicIslandApp>()
+        val controller = org.robolectric.Robolectric.buildService(com.example.ocr.MediaProjectionCaptureService::class.java).create()
+        val service = controller.get()
+        var backdropResumed = false
+        service.singleFrameTimeoutMsForTest = 60L
+        service.singleFrameStartDelayMsForTest = 0L
+        service.allowNullVirtualDisplayForTimeoutTest = true
+        service.backdropResumeCallbackForTest = { backdropResumed = true }
+
+        app.liveBackdropManager.onProjectionSessionStarted()
+        app.liveBackdropManager.onPanelOpened()
+
+        service.beginSingleFrameCaptureForTest(
+            mp = null,
+            mode = com.example.ocr.MediaProjectionPromptActivity.MODE_VAULT_SCREENSHOT,
+            wasLiveBackdropActive = true
+        )
+        assertTrue(
+            "Single-frame resources should be active while waiting for frame",
+            service.hasActiveSingleFrameResourcesForTest()
+        )
+
+        // Advance Robolectric main looper virtual clock past 60ms timeout so coroutine timeout fires deterministically
+        val mainLooper = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        repeat(12) {
+            if (!service.hasActiveSingleFrameResourcesForTest()) return@repeat
+            mainLooper.idleFor(java.time.Duration.ofMillis(25L))
+        }
+        mainLooper.idle()
+
+        assertFalse("Expected single-frame resources released after timeout", service.hasActiveSingleFrameResourcesForTest())
+        assertTrue("Expected ImageReader closed on timeout", service.imageReaderCloseCountForTest >= 1)
+        assertEquals("", service.activeModeForTest())
+        assertTrue("Expected live backdrop resume signal after timeout", backdropResumed)
+        assertEquals(
+            com.example.ocr.MediaProjectionCaptureService.SCREENSHOT_FAILED_BANNER,
+            app.islandController.state.value.statusBanner
+        )
+
+        controller.destroy()
+    }
+
+    @Test
+    fun `followUp10 pressing Shelf Snap twice in a row leaks nothing and keeps island usable`() {
+        val app = ApplicationProvider.getApplicationContext<com.example.DynamicIslandApp>()
+        val controller = org.robolectric.Robolectric.buildService(com.example.ocr.MediaProjectionCaptureService::class.java).create()
+        val service = controller.get()
+        service.singleFrameTimeoutMsForTest = 80L
+        service.singleFrameStartDelayMsForTest = 250L
+        service.allowNullVirtualDisplayForTimeoutTest = true
+
+        // First Shelf Snap tap
+        app.islandController.collapseToIdle()
+        service.beginSingleFrameCaptureForTest(
+            mp = null,
+            mode = com.example.ocr.MediaProjectionPromptActivity.MODE_VAULT_SCREENSHOT
+        )
+        assertTrue(service.hasActiveSingleFrameResourcesForTest())
+        assertEquals(0, service.imageReaderCloseCountForTest)
+
+        // Second Shelf Snap tap immediately before first finishes -> must release first ImageReader immediately
+        app.islandController.collapseToIdle()
+        service.beginSingleFrameCaptureForTest(
+            mp = null,
+            mode = com.example.ocr.MediaProjectionPromptActivity.MODE_VAULT_SCREENSHOT
+        )
+        assertTrue(
+            "Expected first ImageReader to be closed before creating second, got ${service.imageReaderCloseCountForTest}",
+            service.imageReaderCloseCountForTest >= 1
+        )
+
+        // Advance Robolectric main looper virtual clock so second request times out and cleans up completely
+        val mainLooper = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        repeat(16) {
+            if (!service.hasActiveSingleFrameResourcesForTest()) return@repeat
+            mainLooper.idleFor(java.time.Duration.ofMillis(25L))
+        }
+        mainLooper.idle()
+
+        assertFalse("Expected zero leaked single-frame resources", service.hasActiveSingleFrameResourcesForTest())
+        assertTrue(
+            "Expected both ImageReaders closed, got ${service.imageReaderCloseCountForTest}",
+            service.imageReaderCloseCountForTest >= 2
+        )
+        assertEquals("", service.activeModeForTest())
+
+        // Verify island remains fully interactive after back-to-back captures
+        app.islandController.openFromPill(twoStageOpen = true)
+        assertEquals(IslandMode.MEDIUM, app.islandController.state.value.mode)
+        app.islandController.expand()
+        assertEquals(IslandMode.EXPANDED, app.islandController.state.value.mode)
+        app.islandController.collapseToIdle()
+        assertEquals(IslandMode.IDLE, app.islandController.state.value.mode)
+
+        controller.destroy()
+    }
+
+    @Test
+    fun `followUp10 pill stays visible through close with post-close grace and zero spring overshoot`() = kotlinx.coroutines.runBlocking {
+        // 1. Critically damped close spring & smooth content fade duration
+        assertEquals(1.0f, com.example.ui.theme.MotionTokens.ROUND7_CLOSE_DAMPING, 0.0001f)
+        assertTrue(
+            "Expected CLOSE_CONTENT_FADE_MS in 120..180ms, got ${com.example.ui.theme.MotionTokens.CLOSE_CONTENT_FADE_MS}",
+            com.example.ui.theme.MotionTokens.CLOSE_CONTENT_FADE_MS in 120..180
+        )
+
+        // Sample vectorized close spring from 1f -> 0f across 1000ms and assert ZERO overshoot below 0f
+        val closeSpec = com.example.ui.theme.MotionTokens.round7CloseSpec<Float>(
+            style = com.example.system.AnimationStyle.FRUIT,
+            durationScale = 1.0f
+        ).vectorize(Float.VectorConverter)
+        val initialVec = androidx.compose.animation.core.AnimationVector1D(1f)
+        val targetVec = androidx.compose.animation.core.AnimationVector1D(0f)
+        val zeroVel = androidx.compose.animation.core.AnimationVector1D(0f)
+        var minVal = Float.POSITIVE_INFINITY
+        for (ms in 0L..1000L step 8L) {
+            val v = closeSpec.getValueFromNanos(ms * 1_000_000L, initialVec, targetVec, zeroVel).value
+            if (v < minVal) minVal = v
+        }
+        assertTrue("Expected critically damped close spring with no overshoot below 0f, min=$minVal", minVal >= -0.0005f)
+
+        // 2. Post-close grace period blocks capture hiding for 650ms after onPanelClosed()
+        var now = 50_000L
+        val mgr = LiveBackdropManager(clockMs = { now })
+        mgr.onProjectionSessionStarted()
+        mgr.onPanelOpened()
+        mgr.onPanelClosed()
+        assertTrue(mgr.isWithinPostCloseGrace())
+
+        var hideCalledCount = 0
+        val skipped = mgr.runGuardedCapturePassOrNull(
+            setOverlayHidden = { hideCalledCount++ },
+            captureBlock = { "should_not_run" }
+        )
+        assertNull("Capture pass must be skipped inside post-close grace window", skipped)
+        assertEquals("Overlay content must not be hidden inside post-close grace window", 0, hideCalledCount)
+
+        // After 650ms grace elapses, guarded capture pass runs normally
+        now += LiveBackdropManager.POST_CLOSE_CAPTURE_GRACE_MS
+        assertFalse(mgr.isWithinPostCloseGrace())
+        val executed = mgr.runGuardedCapturePassOrNull(
+            setOverlayHidden = { hideCalledCount++ },
+            captureBlock = { "captured" }
+        )
+        assertEquals("captured", executed)
+        assertEquals(2, hideCalledCount) // hide(true) + hide(false)
+
+        // 3. OverlayWindowHost hides content via graphicsLayer alpha and never sets drawingComposeView to View.INVISIBLE
+        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<com.example.DynamicIslandApp>()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
+        val host = OverlayWindowHost(
+            serviceContext = app,
+            scope = scope,
+            preferAccessibilityOverlay = false,
+            pullDownFractionState = androidx.compose.runtime.mutableFloatStateOf(0f),
+            liveExclusionZone = kotlinx.coroutines.flow.MutableStateFlow(null),
+            crossWindowBlurSupported = kotlinx.coroutines.flow.MutableStateFlow(true),
+            onBlurSupportedChanged = {},
+            onSelectModePoint = { _, _ -> }
+        )
+        try {
+            host.setOverlayVisualHiddenForCapture(true)
+            assertTrue(host.isContentHiddenForCaptureForTest())
+            host.drawingViewForTest()?.let { dv ->
+                assertEquals(android.view.View.VISIBLE, dv.visibility)
+            }
+            host.setOverlayVisualHiddenForCapture(false)
+            assertFalse(host.isContentHiddenForCaptureForTest())
+        } finally {
+            host.detach()
+        }
     }
 }

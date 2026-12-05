@@ -56,6 +56,7 @@ class LiveBackdropManager(
 ) {
     companion object {
         const val STALE_THRESHOLD_MS = 1200L
+        const val POST_CLOSE_CAPTURE_GRACE_MS = 650L
         const val DOWNSCALE_FACTOR = 2
         private const val SPARSE_GRID_SIZE = 8
         private const val BLACK_CHANNEL_THRESHOLD = 4
@@ -66,6 +67,9 @@ class LiveBackdropManager(
 
     @Volatile
     private var lastHeartbeatMs: Long = 0L
+
+    @Volatile
+    private var lastPanelClosedAtMs: Long = 0L
 
     @Volatile
     private var retiredBitmap: Bitmap? = null
@@ -157,6 +161,7 @@ class LiveBackdropManager(
         val cur = _snapshot.value
         val now = clockMs()
         lastHeartbeatMs = now
+        lastPanelClosedAtMs = now
         val hasCleanIdleFrame = cur.bitmap != null && !cur.bitmap.isRecycled && cur.capturedWhileIdle && !cur.isUniformBlack
         if (cur.isFrozenForOpenPanel || (hasCleanIdleFrame && cur.isStale)) {
             _snapshot.value = cur.copy(
@@ -166,6 +171,15 @@ class LiveBackdropManager(
                 fallbackReason = if (hasCleanIdleFrame) null else cur.fallbackReason
             )
         }
+    }
+
+    /**
+     * Returns true during the post-close morph settling grace window so live-backdrop capture
+     * never hides the pill immediately after a close.
+     */
+    fun isWithinPostCloseGrace(nowMs: Long = clockMs()): Boolean {
+        val closedAt = lastPanelClosedAtMs
+        return closedAt > 0L && (nowMs - closedAt) < POST_CLOSE_CAPTURE_GRACE_MS
     }
 
     fun onProjectionSessionStopped(reason: String = "Blur-only fallback active (capture session stopped)") {
@@ -212,6 +226,20 @@ class LiveBackdropManager(
             setOverlayHidden(false)
             _snapshot.value = _snapshot.value.copy(isCapturingOverlayHidden = false)
         }
+    }
+
+    /**
+     * Runs [runGuardedCapturePass] only when outside the post-close grace window; returns null
+     * without hiding overlay content if a close just completed.
+     */
+    suspend fun <T> runGuardedCapturePassOrNull(
+        setOverlayHidden: suspend (Boolean) -> Unit = { hidden ->
+            overlayHideHandlers.forEach { handler -> handler(hidden) }
+        },
+        captureBlock: suspend () -> T?
+    ): T? {
+        if (isWithinPostCloseGrace()) return null
+        return runGuardedCapturePass(setOverlayHidden = setOverlayHidden, captureBlock = captureBlock)
     }
 
     /**
@@ -381,6 +409,7 @@ class LiveBackdropManager(
         val cur = _snapshot.value
         val prev = cur.bitmap
         lastHeartbeatMs = 0L
+        lastPanelClosedAtMs = 0L
         _snapshot.value = LiveBackdropSnapshot(
             bitmap = null,
             frameTimestampMs = 0L,

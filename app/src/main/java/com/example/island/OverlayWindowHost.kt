@@ -32,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.AndroidUiDispatcher
 import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.Lifecycle
@@ -49,6 +50,7 @@ import com.example.DynamicIslandApp
 import com.example.MainActivity
 import com.example.R
 import com.example.ocr.OcrPrivacyGate
+import com.example.system.AnimationStyle
 import com.example.system.HapticsStrength
 import com.example.system.IslandGesture
 import com.example.system.IslandSettings
@@ -121,6 +123,10 @@ class OverlayWindowHost(
     private var latestDrawnPillWindowRect: android.graphics.Rect? = null
     private var isTouchGestureActive: Boolean = false
     private var hasPendingTouchBoundsUpdate: Boolean = false
+    private val isContentHiddenForCaptureState = androidx.compose.runtime.mutableStateOf(false)
+    private var blurReleaseJob: Job? = null
+    private var isHoldingBlurForClose: Boolean = false
+    private var lastActiveBlurRadius: Int = 0
     private val liveCaptureHideHandler: (Boolean) -> Unit = { hidden ->
         setOverlayVisualHiddenForCapture(hidden)
     }
@@ -146,6 +152,15 @@ class OverlayWindowHost(
 
     @androidx.annotation.VisibleForTesting
     internal fun attachedTouchViewForTest(): View? = touchView
+
+    @androidx.annotation.VisibleForTesting
+    internal fun drawingViewForTest(): View? = drawingComposeView
+
+    @androidx.annotation.VisibleForTesting
+    internal fun isContentHiddenForCaptureForTest(): Boolean = isContentHiddenForCaptureState.value
+
+    @androidx.annotation.VisibleForTesting
+    internal fun drawingParamsForTest(): WindowManager.LayoutParams? = drawingParams
 
     @SuppressLint("ClickableViewAccessibility")
     fun attach(
@@ -297,7 +312,13 @@ class OverlayWindowHost(
                 )
                 val resolvedZone = hostZone ?: liveZone ?: initialZoneSnapshot
                 DynamicIslandTheme(darkTheme = true, dynamicColor = false) {
-                    Box(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                alpha = if (isContentHiddenForCaptureState.value) 0f else 1f
+                            }
+                    ) {
                         CompositionLocalProvider(
                             LocalAppBackdrop provides null,
                             LocalLiveBackdropSnapshot provides liveBackdrop
@@ -661,11 +682,17 @@ class OverlayWindowHost(
     }
 
     fun setOverlayVisualHiddenForCapture(hidden: Boolean) {
-        drawingComposeView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+        isContentHiddenForCaptureState.value = hidden
+        if (drawingComposeView?.visibility != View.VISIBLE) {
+            drawingComposeView?.visibility = View.VISIBLE
+        }
     }
 
     fun setOverlayHiddenForCapture(hidden: Boolean) {
-        drawingComposeView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+        isContentHiddenForCaptureState.value = hidden
+        if (drawingComposeView?.visibility != View.VISIBLE) {
+            drawingComposeView?.visibility = View.VISIBLE
+        }
         if (hidden) {
             hideTouchForSelectCapture()
         } else {
@@ -678,6 +705,11 @@ class OverlayWindowHost(
         attachedApp = null
         holdBloomJob?.cancel()
         snapBackJob?.cancel()
+        blurReleaseJob?.cancel()
+        blurReleaseJob = null
+        isHoldingBlurForClose = false
+        lastActiveBlurRadius = 0
+        isContentHiddenForCaptureState.value = false
         holdProgressState.floatValue = 0f
         dragOffsetXState.floatValue = 0f
         dragOffsetYState.floatValue = 0f
@@ -741,11 +773,51 @@ class OverlayWindowHost(
         // Enable hardware cross-window blur only on interactive expanded panels (never full-screen blur behind compact/idle pills)
         val isAlertOrNotifPrimary = state.primaryActivity is IslandActivity.Alert ||
             state.primaryActivity is IslandActivity.NotificationPreview
-        val useCrossBlur = isInteractive &&
-            !settings.solidFallback &&
+        val blurAllowedBySettings = !settings.solidFallback &&
             !settings.reduceGlass &&
-            settings.pillStyle != PillStyle.BLACK &&
+            settings.pillStyle != PillStyle.BLACK
+        val wantsCrossBlurNow = isInteractive &&
+            blurAllowedBySettings &&
             !isAlertOrNotifPrimary
+
+        val canHoldBlurDuringClose = !isInteractive &&
+            blurAllowedBySettings &&
+            settings.animationStyle != AnimationStyle.NONE &&
+            !settings.reducedMotion
+
+        val effectiveBlurRadius: Int
+        val applyCrossBlur: Boolean
+        if (wantsCrossBlurNow) {
+            blurReleaseJob?.cancel()
+            blurReleaseJob = null
+            isHoldingBlurForClose = false
+            effectiveBlurRadius = if (settings.pillStyle == PillStyle.APPLE_GLASS) 26 else 22
+            lastActiveBlurRadius = effectiveBlurRadius
+            applyCrossBlur = true
+        } else if (canHoldBlurDuringClose && (isHoldingBlurForClose || lastActiveBlurRadius > 0)) {
+            applyCrossBlur = true
+            effectiveBlurRadius = lastActiveBlurRadius.coerceAtLeast(22)
+            if (!isHoldingBlurForClose) {
+                isHoldingBlurForClose = true
+                blurReleaseJob?.cancel()
+                val speed = settings.animationSpeed.coerceIn(0.5f, 1.8f)
+                val settleMs = (BLUR_RELEASE_SETTLE_DELAY_MS / speed).toLong().coerceIn(200L, 700L)
+                blurReleaseJob = scope.launch {
+                    delay(settleMs)
+                    isHoldingBlurForClose = false
+                    lastActiveBlurRadius = 0
+                    blurReleaseJob = null
+                    updateDrawingWindowAttributes(latestState, latestSettings, latestKeepAwake)
+                }
+            }
+        } else {
+            blurReleaseJob?.cancel()
+            blurReleaseJob = null
+            isHoldingBlurForClose = false
+            lastActiveBlurRadius = 0
+            applyCrossBlur = false
+            effectiveBlurRadius = 0
+        }
 
         val isOtpVisible = state.hasActiveVisibleOtp
 
@@ -763,23 +835,19 @@ class OverlayWindowHost(
         if (keepAwake) {
             flags = flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         }
-        if (useCrossBlur) {
+        if (applyCrossBlur) {
             flags = flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
         }
         if (isOtpVisible) {
             flags = flags or WindowManager.LayoutParams.FLAG_SECURE
         }
 
-        val blurRadius = if (useCrossBlur) {
-            if (settings.pillStyle == PillStyle.APPLE_GLASS) 26 else 22
-        } else 0
-
-        val sig = "$flags:$blurRadius:$isOtpVisible"
+        val sig = "$flags:$effectiveBlurRadius:$isOtpVisible"
         if (lastDrawingSignature != sig) {
             lastDrawingSignature = sig
             params.flags = flags
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                params.blurBehindRadius = blurRadius
+                params.blurBehindRadius = effectiveBlurRadius
             }
             runCatching { wm.updateViewLayout(view, params) }
         }
@@ -1096,6 +1164,8 @@ class OverlayWindowHost(
     }
 
     companion object {
+        const val BLUR_RELEASE_SETTLE_DELAY_MS = 420L
+
         /**
          * Computes the exact drawn pill screen bounds (Gravity.TOP | Gravity.START pixels)
          * matching [IslandOverlayRoot] layout anchor & metrics with zero extra bloat padding.

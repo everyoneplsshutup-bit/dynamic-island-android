@@ -1310,7 +1310,7 @@ fun ToolsIslandPanel(
                         QuickToggleType.VAULT_CAPTURE -> Triple(Icons.Filled.CameraAlt, false) {
                             onHaptic()
                             app.soundManager.playTap()
-                            onCollapse()
+                            app.islandController.collapseToIdle()
                             MediaProjectionPromptActivity.launchForVaultScreenshot(context)
                         }
                     }
@@ -1491,7 +1491,7 @@ fun ToolsIslandPanel(
                 ) {
                     onHaptic()
                     app.soundManager.playShelfAdd()
-                    onCollapse()
+                    app.islandController.collapseToIdle()
                     MediaProjectionPromptActivity.launchForVaultScreenshot(context)
                 }
             }
@@ -1527,7 +1527,7 @@ fun ToolsIslandPanel(
                 if (isScreenRecording) {
                     ScreenRecorderManager.stopRecording(context)
                 } else {
-                    onCollapse()
+                    app.islandController.collapseToIdle()
                     ScreenRecorderManager.startRecording(context)
                 }
             }
@@ -2129,7 +2129,7 @@ fun VaultIslandPanel(
                             if (mediaPicker != null) {
                                 mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                             } else {
-                                onCollapse()
+                                app.islandController.collapseToIdle()
                                 MediaProjectionPromptActivity.launchForVaultScreenshot(hostContext)
                             }
                         },

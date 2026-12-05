@@ -20,11 +20,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.view.WindowManager
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.example.DynamicIslandApp
@@ -35,6 +37,7 @@ import com.example.island.IslandMode
 import com.example.island.IslandState
 import com.example.system.IslandSettings
 import com.example.system.PillStyle
+import com.example.ui.theme.LiveBackdropManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,6 +50,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Handles both:
@@ -61,6 +66,10 @@ class MediaProjectionCaptureService : Service() {
         const val ACTION_STOP_RECORDING = "com.example.action.STOP_SCREEN_RECORDING"
         const val ACTION_STOP_LIVE_BACKDROP = "com.example.action.STOP_LIVE_BACKDROP"
         private const val NOTIF_ID = 3042
+        const val IDLE_WAIT_TIMEOUT_MS = 8_000L
+        const val SINGLE_FRAME_TIMEOUT_MS = 3_000L
+        const val BACKDROP_TEARDOWN_TIMEOUT_MS = 1_000L
+        const val SCREENSHOT_FAILED_BANNER = "Screenshot failed, try again"
 
         private val _isActivelyCapturingBackdrop = MutableStateFlow(false)
         val isActivelyCapturingBackdrop: StateFlow<Boolean> = _isActivelyCapturingBackdrop.asStateFlow()
@@ -107,12 +116,62 @@ class MediaProjectionCaptureService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaRecorder: MediaRecorder? = null
     private var recordingJob: Job? = null
     private var liveBackdropJob: Job? = null
+    private var singleFrameTimeoutJob: Job? = null
+    private var pendingSingleFrameRunnable: Runnable? = null
+    private var pendingStartJob: Job? = null
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
+    private var backdropInterruptedBySingleFrame: Boolean = false
     private var activeMode: String = ""
     private var outputUri: Uri? = null
     private var outputPfd: ParcelFileDescriptor? = null
+
+    @VisibleForTesting
+    internal var singleFrameTimeoutMsForTest: Long = SINGLE_FRAME_TIMEOUT_MS
+
+    @VisibleForTesting
+    internal var singleFrameStartDelayMsForTest: Long = 180L
+
+    @VisibleForTesting
+    internal var allowNullVirtualDisplayForTimeoutTest: Boolean = false
+
+    @VisibleForTesting
+    internal var virtualDisplayReleaseCountForTest: Int = 0
+
+    @VisibleForTesting
+    internal var imageReaderCloseCountForTest: Int = 0
+
+    @VisibleForTesting
+    internal var backdropResumeCallbackForTest: (() -> Unit)? = null
+
+    @VisibleForTesting
+    internal fun activeModeForTest(): String = activeMode
+
+    @VisibleForTesting
+    internal fun hasActiveSingleFrameResourcesForTest(): Boolean =
+        virtualDisplay != null || imageReader != null || singleFrameTimeoutJob?.isActive == true
+
+    @VisibleForTesting
+    internal fun beginSingleFrameCaptureForTest(
+        mp: MediaProjection? = null,
+        mode: String = MediaProjectionPromptActivity.MODE_VAULT_SCREENSHOT,
+        wasLiveBackdropActive: Boolean = false,
+        bounds: Rect? = null,
+        tapX: Int = -1,
+        tapY: Int = -1,
+        onVirtualDisplayCreated: ((VirtualDisplay?) -> Unit)? = null
+    ) {
+        if (wasLiveBackdropActive) {
+            backdropInterruptedBySingleFrame = true
+        }
+        activeMode = mode
+        projection = mp
+        captureSingleFrame(mp, mode, bounds, tapX, tapY, onVirtualDisplayCreated)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -128,16 +187,6 @@ class MediaProjectionCaptureService : Service() {
 
         val mode = intent?.getStringExtra(MediaProjectionPromptActivity.EXTRA_MODE)
             ?: MediaProjectionPromptActivity.MODE_VAULT_SCREENSHOT
-
-        if (activeMode == MediaProjectionPromptActivity.MODE_LIVE_BACKDROP &&
-            mode != MediaProjectionPromptActivity.MODE_LIVE_BACKDROP
-        ) {
-            tearDownProjectionOnly()
-            (applicationContext as? DynamicIslandApp)?.liveBackdropManager?.onProjectionSessionStopped(
-                "Blur-only fallback active (switched to single-frame capture)"
-            )
-        }
-        activeMode = mode
 
         val notif = buildNotification(
             isRecording = mode == MediaProjectionPromptActivity.MODE_SCREEN_RECORD,
@@ -167,11 +216,43 @@ class MediaProjectionCaptureService : Service() {
             return START_NOT_STICKY
         }
 
+        val switchingFromBackdrop = activeMode == MediaProjectionPromptActivity.MODE_LIVE_BACKDROP &&
+            mode != MediaProjectionPromptActivity.MODE_LIVE_BACKDROP
+
+        pendingStartJob?.cancel()
+        if (switchingFromBackdrop) {
+            backdropInterruptedBySingleFrame = mode != MediaProjectionPromptActivity.MODE_SCREEN_RECORD
+            activeMode = mode
+            pendingStartJob = scope.launch {
+                tearDownProjectionAndAwaitBackdrop()
+                (applicationContext as? DynamicIslandApp)?.liveBackdropManager?.onProjectionSessionStopped(
+                    "Blur-only fallback active (switched to single-frame capture)"
+                )
+                startProjectionForMode(resultCode, data, mode, bounds, tapX, tapY)
+            }
+        } else {
+            // Release any prior in-flight single-frame resources so repeated taps never leak displays
+            releaseSingleFrameResources()
+            releaseCurrentProjectionOnly()
+            activeMode = mode
+            startProjectionForMode(resultCode, data, mode, bounds, tapX, tapY)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startProjectionForMode(
+        resultCode: Int,
+        data: Intent,
+        mode: String,
+        bounds: Rect?,
+        tapX: Int,
+        tapY: Int
+    ) {
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         val mp = mgr?.getMediaProjection(resultCode, data)
         if (mp == null) {
             cleanupAndStop()
-            return START_NOT_STICKY
+            return
         }
         projection = mp
 
@@ -180,7 +261,6 @@ class MediaProjectionCaptureService : Service() {
             MediaProjectionPromptActivity.MODE_LIVE_BACKDROP -> startLiveBackdropCapture(mp)
             else -> captureSingleFrame(mp, mode, bounds, tapX, tapY)
         }
-        return START_NOT_STICKY
     }
 
     private fun hasMinimumRecordingSpace(): Boolean {
@@ -232,7 +312,7 @@ class MediaProjectionCaptureService : Service() {
 
         recordingJob?.cancel()
         recordingJob = scope.launch {
-            app?.islandController?.collapse()
+            app?.islandController?.collapseToIdle()
             for (sec in 3 downTo 1) {
                 app?.soundManager?.playTap()
                 app?.islandController?.upsertActivity(
@@ -393,7 +473,61 @@ class MediaProjectionCaptureService : Service() {
         cleanupAndStop()
     }
 
-    private fun captureSingleFrame(mp: MediaProjection, mode: String, bounds: Rect?, tapX: Int, tapY: Int) {
+    private fun ensureCaptureHandler(): Handler {
+        val existing = captureHandler
+        if (existing != null && captureThread?.isAlive == true) return existing
+        val thread = HandlerThread("DynamicIslandSingleFrameCapture").apply { start() }
+        captureThread = thread
+        return Handler(thread.looper).also { captureHandler = it }
+    }
+
+    private fun releaseSingleFrameResources() {
+        singleFrameTimeoutJob?.cancel()
+        singleFrameTimeoutJob = null
+        pendingSingleFrameRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSingleFrameRunnable = null
+        virtualDisplay?.let { vd ->
+            virtualDisplay = null
+            runCatching { vd.release() }
+            virtualDisplayReleaseCountForTest++
+        }
+        imageReader?.let { ir ->
+            imageReader = null
+            runCatching { ir.setOnImageAvailableListener(null, null) }
+            runCatching { ir.close() }
+            imageReaderCloseCountForTest++
+        }
+    }
+
+    private fun releaseCurrentProjectionOnly() {
+        val mp = projection
+        val cb = projectionCallback
+        projection = null
+        projectionCallback = null
+        if (mp != null && cb != null) {
+            runCatching { mp.unregisterCallback(cb) }
+        }
+        runCatching { mp?.stop() }
+    }
+
+    private fun notifyBackdropResumableIfInterrupted() {
+        if (!backdropInterruptedBySingleFrame) return
+        backdropInterruptedBySingleFrame = false
+        (applicationContext as? DynamicIslandApp)?.liveBackdropManager?.onPanelClosed()
+        backdropResumeCallbackForTest?.invoke()
+    }
+
+    private fun captureSingleFrame(
+        mp: MediaProjection?,
+        mode: String,
+        bounds: Rect?,
+        tapX: Int,
+        tapY: Int,
+        onVirtualDisplayCreated: ((VirtualDisplay?) -> Unit)? = null
+    ) {
+        // Release any prior single-frame VirtualDisplay / ImageReader before creating new ones
+        releaseSingleFrameResources()
+
         val dm = resources.displayMetrics
         val width = dm.widthPixels.coerceAtLeast(1)
         val height = dm.heightPixels.coerceAtLeast(1)
@@ -401,20 +535,39 @@ class MediaProjectionCaptureService : Service() {
 
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
+        val completed = AtomicBoolean(false)
 
-        val mainHandler = Handler(Looper.getMainLooper())
         val callback = object : MediaProjection.Callback() {
             override fun onStop() {
-                cleanupAndStop()
+                if (completed.compareAndSet(false, true)) {
+                    notifyBackdropResumableIfInterrupted()
+                    cleanupAndStop()
+                }
             }
         }
         projectionCallback = callback
-        runCatching { mp.registerCallback(callback, mainHandler) }
+        if (mp != null) {
+            runCatching { mp.registerCallback(callback, mainHandler) }
+        }
 
-        mainHandler.postDelayed({
-            if (projection !== mp) return@postDelayed
-            virtualDisplay = runCatching {
-                mp.createVirtualDisplay(
+        val timeoutMs = singleFrameTimeoutMsForTest.coerceAtLeast(1L)
+        singleFrameTimeoutJob = scope.launch {
+            delay(timeoutMs)
+            if (completed.compareAndSet(false, true)) {
+                val app = applicationContext as? DynamicIslandApp
+                app?.soundManager?.playError()
+                app?.islandController?.showTransientBanner(SCREENSHOT_FAILED_BANNER)
+                notifyBackdropResumableIfInterrupted()
+                cleanupAndStop()
+            }
+        }
+
+        val startRunnable = Runnable {
+            pendingSingleFrameRunnable = null
+            if (completed.get() || projection !== mp || imageReader !== reader) return@Runnable
+            val bgHandler = ensureCaptureHandler()
+            val vd = runCatching {
+                mp?.createVirtualDisplay(
                     "DynamicIslandSingleCapture",
                     width,
                     height,
@@ -422,39 +575,60 @@ class MediaProjectionCaptureService : Service() {
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                     reader.surface,
                     null,
-                    mainHandler
+                    bgHandler
                 )
             }.getOrNull()
-            if (virtualDisplay == null) {
-                cleanupAndStop()
-                return@postDelayed
+            virtualDisplay = vd
+            onVirtualDisplayCreated?.invoke(vd)
+            if (vd == null && !allowNullVirtualDisplayForTimeoutTest) {
+                if (completed.compareAndSet(false, true)) {
+                    val app = applicationContext as? DynamicIslandApp
+                    app?.soundManager?.playError()
+                    app?.islandController?.showTransientBanner(SCREENSHOT_FAILED_BANNER)
+                    notifyBackdropResumableIfInterrupted()
+                    cleanupAndStop()
+                }
+                return@Runnable
             }
 
             reader.setOnImageAvailableListener({ r ->
-                r.setOnImageAvailableListener(null, null)
-                val image = r.acquireLatestImage()
-                if (image != null) {
-                    val plane = image.planes[0]
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * width
-                    val bmp = Bitmap.createBitmap(
-                        width + rowPadding / pixelStride,
-                        height,
-                        Bitmap.Config.ARGB_8888
-                    )
-                    bmp.copyPixelsFromBuffer(plane.buffer)
-                    image.close()
-
-                    val croppedScreen = Bitmap.createBitmap(bmp, 0, 0, width, height)
-                    if (croppedScreen !== bmp) bmp.recycle()
-
-                    processCapturedBitmap(croppedScreen, mode, bounds, tapX, tapY)
-                } else {
-                    cleanupAndStop()
+                if (!completed.compareAndSet(false, true)) {
+                    runCatching { r.acquireLatestImage()?.close() }
+                    return@setOnImageAvailableListener
                 }
-            }, Handler(Looper.getMainLooper()))
-        }, 180L)
+                r.setOnImageAvailableListener(null, null)
+                // Full-frame bitmap allocation & copy executes off the main thread on captureThread
+                val croppedScreen = runCatching {
+                    val image = r.acquireLatestImage() ?: return@runCatching null
+                    try {
+                        copyImageToBitmap(image, width, height)
+                    } finally {
+                        runCatching { image.close() }
+                    }
+                }.getOrNull()
+
+                if (croppedScreen != null) {
+                    scope.launch {
+                        processCapturedBitmap(croppedScreen, mode, bounds, tapX, tapY)
+                    }
+                } else {
+                    scope.launch {
+                        val app = applicationContext as? DynamicIslandApp
+                        app?.soundManager?.playError()
+                        app?.islandController?.showTransientBanner(SCREENSHOT_FAILED_BANNER)
+                        notifyBackdropResumableIfInterrupted()
+                        cleanupAndStop()
+                    }
+                }
+            }, bgHandler)
+        }
+        pendingSingleFrameRunnable = startRunnable
+        val startDelay = singleFrameStartDelayMsForTest.coerceAtLeast(0L)
+        if (startDelay == 0L) {
+            startRunnable.run()
+        } else {
+            mainHandler.postDelayed(startRunnable, startDelay)
+        }
     }
 
     private fun processCapturedBitmap(frame: Bitmap, mode: String, bounds: Rect?, tapX: Int, tapY: Int) {
@@ -486,6 +660,7 @@ class MediaProjectionCaptureService : Service() {
                     if (!frame.isRecycled) frame.recycle()
                 }
             } finally {
+                notifyBackdropResumableIfInterrupted()
                 cleanupAndStop()
             }
         }
@@ -572,18 +747,24 @@ class MediaProjectionCaptureService : Service() {
                         if (hasOpenUi) {
                             app.liveBackdropManager.onPanelOpened()
                         }
-                        // Stop capturing completely while any panel is open; wait reactively until IDLE
+                        // Stop capturing completely while any panel is open; bounded wait until IDLE
                         runCatching { reader.acquireLatestImage()?.close() }
-                        combine(
-                            app.islandController.state,
-                            app.settingsRepository.settingsState
-                        ) { st, cfg ->
-                            isSafeIdleCaptureState(st, cfg)
-                        }.first { it }
+                        val becameIdle = withTimeoutOrNull(IDLE_WAIT_TIMEOUT_MS) {
+                            combine(
+                                app.islandController.state,
+                                app.settingsRepository.settingsState
+                            ) { st, cfg ->
+                                isSafeIdleCaptureState(st, cfg)
+                            }.first { it }
+                        }
+                        if (becameIdle != true) {
+                            app.liveBackdropManager.evaluateStaleness()
+                            continue
+                        }
                         returningFromOpen = true
                         app.liveBackdropManager.onPanelClosed()
-                        // Allow panel collapse animation to finish clearing compositor buffers before next idle shot
-                        delay(300L)
+                        // Allow panel collapse animation + blur release to finish before any idle capture
+                        delay(LiveBackdropManager.POST_CLOSE_CAPTURE_GRACE_MS)
                         continue
                     }
 
@@ -597,12 +778,12 @@ class MediaProjectionCaptureService : Service() {
                         app.liveBackdropManager.evaluateStaleness()
                     }
 
-                    val frameBmp = app.liveBackdropManager.runGuardedCapturePass {
-                        // Drain queued pre-hide frame, wait >=3 vsyncs after View.INVISIBLE so pill is never captured
+                    val frameBmp = app.liveBackdropManager.runGuardedCapturePassOrNull {
+                        // Drain queued pre-hide frame, wait >=3 vsyncs after content alpha=0 so pill is never captured
                         runCatching { reader.acquireLatestImage()?.close() }
                         delay(55L)
                         if (!isSafeIdleCaptureState(app.islandController.state.value, latestSettings)) {
-                            return@runGuardedCapturePass null
+                            return@runGuardedCapturePassOrNull null
                         }
                         var image = runCatching { reader.acquireLatestImage() }.getOrNull()
                         if (image == null) {
@@ -676,30 +857,43 @@ class MediaProjectionCaptureService : Service() {
         cleanupAndStop()
     }
 
+    private suspend fun tearDownProjectionAndAwaitBackdrop() {
+        _isActivelyCapturingBackdrop.value = false
+        val job = liveBackdropJob
+        liveBackdropJob = null
+        if (job != null) {
+            job.cancel()
+            withTimeoutOrNull(BACKDROP_TEARDOWN_TIMEOUT_MS) {
+                job.join()
+            }
+        }
+        releaseSingleFrameResources()
+        releaseCurrentProjectionOnly()
+    }
+
     private fun tearDownProjectionOnly() {
         _isActivelyCapturingBackdrop.value = false
+        pendingStartJob?.cancel()
+        pendingStartJob = null
         liveBackdropJob?.cancel()
         liveBackdropJob = null
-        val mp = projection
-        val cb = projectionCallback
-        projection = null
-        projectionCallback = null
-        runCatching { virtualDisplay?.release() }
-        runCatching { imageReader?.close() }
-        if (mp != null && cb != null) {
-            runCatching { mp.unregisterCallback(cb) }
-        }
-        runCatching { mp?.stop() }
-        virtualDisplay = null
-        imageReader = null
+        releaseSingleFrameResources()
+        releaseCurrentProjectionOnly()
+        activeMode = ""
     }
 
     private fun cleanupAndStop() {
-        liveBackdropJob?.cancel()
-        liveBackdropJob = null
         tearDownProjectionOnly()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    override fun onDestroy() {
+        tearDownProjectionOnly()
+        captureThread?.quitSafely()
+        captureThread = null
+        captureHandler = null
+        super.onDestroy()
     }
 
     private fun buildNotification(isRecording: Boolean, isLiveBackdrop: Boolean = false): Notification {

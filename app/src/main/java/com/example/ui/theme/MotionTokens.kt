@@ -73,12 +73,12 @@ object MotionTokens {
     // Round 7 Dynamic Island Signature Springs (§5)
     const val ROUND7_OPEN_DAMPING = 0.74f
     const val ROUND7_OPEN_STIFFNESS = 247f
-    const val ROUND7_CLOSE_DAMPING = 0.80f
+    const val ROUND7_CLOSE_DAMPING = Spring.DampingRatioNoBouncy // 1.0f
     const val ROUND7_CLOSE_STIFFNESS = 341f
     const val ROUND7_HANDOVER_DAMPING = Spring.DampingRatioNoBouncy // 1.0f
     const val ROUND7_HANDOVER_STIFFNESS = 438f
     const val HANDOVER_FRACTION_THRESHOLD = 0.85f
-    const val CLOSE_CONTENT_FADE_MS = 32
+    const val CLOSE_CONTENT_FADE_MS = 150
 
     fun <T> round7OpenSpec(
         style: AnimationStyle = AnimationStyle.FRUIT,
