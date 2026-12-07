@@ -1196,30 +1196,37 @@ class OverlayWindowHost(
             }
 
             val density = zone.density.coerceAtLeast(1f)
+            val screenWidthDp = (zone.screenWidthPx / density).coerceAtLeast(320f)
             val holeW = zone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
             val holeH = zone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
 
-            val compactMetrics = if (state.primaryActivity is IslandActivity.Music && state.mode == IslandMode.COMPACT) {
-                DeadZoneGeometry.musicCompactPillMetrics(holeW, holeH, zone.isLandscape)
-            } else {
-                DeadZoneGeometry.compactLineMetrics(
-                    holeWidthDp = holeW,
-                    holeHeightDp = holeH,
-                    isLandscape = zone.isLandscape,
-                    slotWidthDp = settings.pillSizePreset.slotWidthDp
-                )
-            }
+            val compactMetrics = DeadZoneGeometry.resolveCompactPillMetrics(
+                primaryActivity = state.primaryActivity,
+                holeWidthDp = holeW,
+                holeHeightDp = holeH,
+                isLandscape = zone.isLandscape,
+                slotWidthDp = settings.pillSizePreset.slotWidthDp,
+                customPillLengthDp = settings.pillLengthDp,
+                screenWidthDp = screenWidthDp,
+                exemptMusicFromCustomLength = state.mode == IslandMode.COMPACT
+            )
 
             val widthDp: Float
             val heightDp: Float
             when (state.mode) {
                 IslandMode.IDLE -> {
                     if (settings.whenIdleMode == WhenIdleMode.INFO_PILL && !state.isCalibrationPreview) {
-                        val infoMetrics = DeadZoneGeometry.compactSlotMetrics(
+                        val baseInfoMetrics = DeadZoneGeometry.compactSlotMetrics(
                             holeWidthDp = holeW,
                             holeHeightDp = holeH,
                             isLandscape = zone.isLandscape,
                             slotWidthDp = settings.pillSizePreset.slotWidthDp
+                        )
+                        val infoMetrics = DeadZoneGeometry.applyCustomPillLength(
+                            base = baseInfoMetrics,
+                            customPillLengthDp = settings.pillLengthDp,
+                            screenWidthDp = screenWidthDp,
+                            holeWidthDp = holeW
                         )
                         if (infoMetrics.isVerticalLandscape) {
                             widthDp = infoMetrics.pillHeightDp

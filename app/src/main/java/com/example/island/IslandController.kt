@@ -20,24 +20,31 @@ import kotlinx.coroutines.launch
  */
 class IslandController(
     private val onSoundEvent: (IslandSoundEvent) -> Unit = {},
-    private val onBeforeOpenFromIdle: () -> Unit = {}
+    private val onBeforeOpenFromIdle: () -> Unit = {},
+    dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val elapsedTimeProvider: () -> Long = { SystemClock.elapsedRealtime() }
 ) {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
 
     private val _state = MutableStateFlow(IslandState())
     val state: StateFlow<IslandState> = _state.asStateFlow()
 
-    private var transientCollapseJob: Job? = null
+    private data class PendingDwell(
+        val activityId: String,
+        val totalMs: Long,
+        var remainingMs: Long,
+        var resumedAtElapsedMs: Long,
+        var job: Job? = null
+    )
+
+    private val dwellEntries = java.util.concurrent.ConcurrentHashMap<String, PendingDwell>()
     private var bannerClearJob: Job? = null
     private var undoClearJob: Job? = null
     private var modeBeforeInboxClear: IslandMode? = null
     private val otpExpiryJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
 
     private var activeDwellActivityId: String? = null
-    private var activeDwellTotalMs: Long = 0L
-    private var activeDwellRemainingMs: Long = 0L
-    private var activeDwellResumedAtElapsedMs: Long = 0L
     private val dwellPauseReasons = mutableSetOf<DwellPauseReason>()
 
     fun upsertActivity(
@@ -174,12 +181,22 @@ class IslandController(
         otpExpiryJobs[activityId] = job
     }
 
+    internal fun hasScheduledDwellRemoval(activityId: String): Boolean {
+        val entry = dwellEntries[activityId] ?: return false
+        return entry.job?.isActive == true || (dwellPauseReasons.isNotEmpty() && entry.remainingMs > 0L)
+    }
+
     private fun startDwellTimer(activityId: String, durationMs: Long) {
-        transientCollapseJob?.cancel()
+        dwellEntries.remove(activityId)?.job?.cancel()
+        val nowElapsed = elapsedTimeProvider()
+        val entry = PendingDwell(
+            activityId = activityId,
+            totalMs = durationMs,
+            remainingMs = durationMs,
+            resumedAtElapsedMs = nowElapsed
+        )
+        dwellEntries[activityId] = entry
         activeDwellActivityId = activityId
-        activeDwellTotalMs = durationMs
-        activeDwellRemainingMs = durationMs
-        activeDwellResumedAtElapsedMs = SystemClock.elapsedRealtime()
 
         val paused = dwellPauseReasons.isNotEmpty()
         _state.update {
@@ -192,18 +209,19 @@ class IslandController(
         }
 
         if (!paused) {
-            scheduleDwellCountdown(activityId, durationMs)
+            scheduleDwellCountdown(entry)
         }
     }
 
-    private fun scheduleDwellCountdown(activityId: String, delayMs: Long) {
-        transientCollapseJob?.cancel()
-        transientCollapseJob = scope.launch {
-            delay(delayMs.coerceAtLeast(80L))
-            if (activeDwellActivityId == activityId && dwellPauseReasons.isEmpty()) {
-                activeDwellActivityId = null
-                activeDwellRemainingMs = 0L
-                removeActivity(activityId)
+    private fun scheduleDwellCountdown(entry: PendingDwell) {
+        entry.job?.cancel()
+        val delayMs = entry.remainingMs.coerceAtLeast(80L)
+        entry.resumedAtElapsedMs = elapsedTimeProvider()
+        entry.job = scope.launch {
+            delay(delayMs)
+            if (dwellEntries[entry.activityId] === entry && dwellPauseReasons.isEmpty()) {
+                dwellEntries.remove(entry.activityId)
+                removeActivity(entry.activityId)
             }
         }
     }
@@ -218,36 +236,42 @@ class IslandController(
         val nowPaused = dwellPauseReasons.isNotEmpty()
         if (wasPaused == nowPaused) return
 
-        val targetId = activeDwellActivityId ?: return
+        if (dwellEntries.isEmpty()) return
+        val nowElapsed = elapsedTimeProvider()
         if (nowPaused) {
-            val elapsed = (SystemClock.elapsedRealtime() - activeDwellResumedAtElapsedMs).coerceAtLeast(0L)
-            activeDwellRemainingMs = (activeDwellRemainingMs - elapsed).coerceAtLeast(300L)
-            transientCollapseJob?.cancel()
+            dwellEntries.values.forEach { entry ->
+                val elapsed = (nowElapsed - entry.resumedAtElapsedMs).coerceAtLeast(0L)
+                entry.remainingMs = (entry.remainingMs - elapsed).coerceAtLeast(300L)
+                entry.job?.cancel()
+                entry.job = null
+            }
+            val displayRemaining = activeDwellActivityId?.let { dwellEntries[it]?.remainingMs } ?: 0L
             _state.update {
                 it.copy(
-                    dwellRemainingMs = activeDwellRemainingMs,
+                    dwellRemainingMs = displayRemaining,
                     isDwellPaused = true
                 )
             }
         } else {
-            activeDwellResumedAtElapsedMs = SystemClock.elapsedRealtime()
+            dwellEntries.values.toList().forEach { entry ->
+                scheduleDwellCountdown(entry)
+            }
+            val displayRemaining = activeDwellActivityId?.let { dwellEntries[it]?.remainingMs } ?: 0L
             _state.update {
                 it.copy(
-                    dwellRemainingMs = activeDwellRemainingMs,
+                    dwellRemainingMs = displayRemaining,
                     isDwellPaused = false
                 )
             }
-            scheduleDwellCountdown(targetId, activeDwellRemainingMs)
         }
     }
 
     fun removeActivity(id: String) {
+        dwellEntries.remove(id)?.job?.cancel()
         if (activeDwellActivityId == id) {
-            transientCollapseJob?.cancel()
-            activeDwellActivityId = null
-            activeDwellRemainingMs = 0L
-            activeDwellTotalMs = 0L
+            activeDwellActivityId = dwellEntries.keys.firstOrNull()
         }
+        val nextActiveEntry = activeDwellActivityId?.let { dwellEntries[it] }
         _state.update { current ->
             val remaining = current.activityQueue.filterNot { it.id == id }
             val nextPromoted = if (current.promotedPrimaryId == id) null else current.promotedPrimaryId
@@ -263,7 +287,9 @@ class IslandController(
                 mode = nextMode,
                 activityQueue = remaining,
                 promotedPrimaryId = nextPromoted,
-                dwellTargetActivityId = if (current.dwellTargetActivityId == id) null else current.dwellTargetActivityId
+                dwellTargetActivityId = if (current.dwellTargetActivityId == id) nextActiveEntry?.activityId else current.dwellTargetActivityId,
+                dwellTotalMs = if (current.dwellTargetActivityId == id) (nextActiveEntry?.totalMs ?: 0L) else current.dwellTotalMs,
+                dwellRemainingMs = if (current.dwellTargetActivityId == id) (nextActiveEntry?.remainingMs ?: 0L) else current.dwellRemainingMs
             )
         }
     }
@@ -274,17 +300,26 @@ class IslandController(
             onBeforeOpenFromIdle()
         }
         if (twoStageOpen) {
+            val primary = _state.value.primaryActivity
             when (currentMode) {
                 IslandMode.IDLE -> expandToMedium(tab)
                 IslandMode.COMPACT -> {
-                    val primary = _state.value.primaryActivity
-                    if (primary is IslandActivity.Alert || primary is IslandActivity.NotificationPreview) {
+                    if (primary is IslandActivity.Alert ||
+                        primary is IslandActivity.NotificationPreview ||
+                        primary is IslandActivity.Timer
+                    ) {
                         expandToMedium(tab)
                     } else {
                         expandToLine(tab)
                     }
                 }
-                IslandMode.SPLIT -> expandToLine(tab)
+                IslandMode.SPLIT -> {
+                    if (primary is IslandActivity.Timer) {
+                        expandToMedium(tab)
+                    } else {
+                        expandToLine(tab)
+                    }
+                }
                 else -> expand(tab)
             }
         } else {

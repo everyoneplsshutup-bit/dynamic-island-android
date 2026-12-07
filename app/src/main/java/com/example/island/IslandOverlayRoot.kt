@@ -519,24 +519,15 @@ fun IslandOverlayRoot(
     }
     val screenWidthDp = (exclusionZone.screenWidthPx / exclusionZone.density.coerceAtLeast(1f)).coerceAtLeast(320f)
     val compactMetrics = remember(holeW, holeH, exclusionZone.isLandscape, settings.pillSizePreset, settings.pillLengthDp, screenWidthDp, primaryActivity) {
-        val base = when (primaryActivity) {
-            is IslandActivity.Music -> DeadZoneGeometry.musicCompactPillMetrics(
-                holeWidthDp = holeW,
-                holeHeightDp = holeH,
-                isLandscape = exclusionZone.isLandscape
-            )
-            else -> DeadZoneGeometry.compactLineMetrics(
-                holeWidthDp = holeW,
-                holeHeightDp = holeH,
-                isLandscape = exclusionZone.isLandscape,
-                slotWidthDp = settings.pillSizePreset.slotWidthDp
-            )
-        }
-        DeadZoneGeometry.applyCustomPillLength(
-            base = base,
+        DeadZoneGeometry.resolveCompactPillMetrics(
+            primaryActivity = primaryActivity,
+            holeWidthDp = holeW,
+            holeHeightDp = holeH,
+            isLandscape = exclusionZone.isLandscape,
+            slotWidthDp = settings.pillSizePreset.slotWidthDp,
             customPillLengthDp = settings.pillLengthDp,
             screenWidthDp = screenWidthDp,
-            holeWidthDp = holeW
+            exemptMusicFromCustomLength = true
         )
     }
     val idleMetrics = remember(holeW, holeH, settings.appleWidthIdlePill, settings.idleRingDiameterDp) {
@@ -559,11 +550,12 @@ fun IslandOverlayRoot(
             WhenIdleMode.CAMERA_ONLY, WhenIdleMode.HIDDEN -> idleMetrics.heightDp
         }
     }
-    val lineTargetWidthDp = remember(exclusionZone.screenWidthPx, exclusionZone.density, holeW) {
-        DeadZoneGeometry.boundedCardWidthDp(
+    val lineTargetWidthDp = remember(exclusionZone.screenWidthPx, exclusionZone.density, holeW, settings.pillLengthDp) {
+        DeadZoneGeometry.resolveLineTargetWidthDp(
             screenWidthPx = exclusionZone.screenWidthPx,
             density = exclusionZone.density,
-            desiredMaxDp = maxOf(DeadZoneGeometry.LINE_WIDTH_DP, holeW + 148f)
+            holeWidthDp = holeW,
+            customPillLengthDp = settings.pillLengthDp
         )
     }
     val mediumTargetWidthDp = remember(exclusionZone.screenWidthPx, exclusionZone.density) {
@@ -1639,11 +1631,18 @@ fun IdlePillView(
     val strokeWidth = if (isDragOverIsland || isCalibrationPreview || isLowBatteryWarning) 2.dp else 1.dp
 
     if (settings.whenIdleMode == WhenIdleMode.INFO_PILL && !isCalibrationPreview) {
-        val metrics = DeadZoneGeometry.compactSlotMetrics(
+        val screenWidthDp = (exclusionZone.screenWidthPx / exclusionZone.density.coerceAtLeast(1f)).coerceAtLeast(320f)
+        val baseInfoMetrics = DeadZoneGeometry.compactSlotMetrics(
             holeWidthDp = holeW,
             holeHeightDp = holeH,
             isLandscape = exclusionZone.isLandscape,
             slotWidthDp = settings.pillSizePreset.slotWidthDp
+        )
+        val metrics = DeadZoneGeometry.applyCustomPillLength(
+            base = baseInfoMetrics,
+            customPillLengthDp = settings.pillLengthDp,
+            screenWidthDp = screenWidthDp,
+            holeWidthDp = holeW
         )
         var minuteTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
         LaunchedEffect(Unit) {
@@ -1949,19 +1948,17 @@ fun CompactPillView(
     val hideTextOnLock = state.isDeviceLocked && settings.lockScreenPreset == LockScreenPreset.PRIVACY_HIDE_TEXT
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
-    val metrics = when (activity) {
-        is IslandActivity.Music -> DeadZoneGeometry.musicCompactPillMetrics(
-            holeWidthDp = holeW,
-            holeHeightDp = holeH,
-            isLandscape = exclusionZone.isLandscape
-        )
-        else -> DeadZoneGeometry.compactLineMetrics(
-            holeWidthDp = holeW,
-            holeHeightDp = holeH,
-            isLandscape = exclusionZone.isLandscape,
-            slotWidthDp = settings.pillSizePreset.slotWidthDp
-        )
-    }
+    val screenWidthDp = (exclusionZone.screenWidthPx / exclusionZone.density.coerceAtLeast(1f)).coerceAtLeast(320f)
+    val metrics = DeadZoneGeometry.resolveCompactPillMetrics(
+        primaryActivity = activity,
+        holeWidthDp = holeW,
+        holeHeightDp = holeH,
+        isLandscape = exclusionZone.isLandscape,
+        slotWidthDp = settings.pillSizePreset.slotWidthDp,
+        customPillLengthDp = settings.pillLengthDp,
+        screenWidthDp = screenWidthDp,
+        exemptMusicFromCustomLength = true
+    )
     val context = LocalContext.current
 
     val notifAppIcon: Bitmap? = remember(activity) {
@@ -2221,11 +2218,13 @@ fun CompactPillView(
                     }
                     is IslandActivity.Timer -> {
                         val secText = TimerEngine.formatDuration(activity.remainingMs)
+                        val availSlotDp = (metrics.rightSlotDp - metrics.innerSafetyInsetDp).coerceAtLeast(36f)
+                        val timerFontSp = if (availSlotDp < 44f || secText.length > 5) 11.sp else 12.sp
                         AnimatedContent(
                             targetState = secText,
                             transitionSpec = {
-                                (fadeIn(tween(140)) + slideInVertically(tween(150)) { it / 2 })
-                                    .togetherWith(fadeOut(tween(100)) + slideOutVertically(tween(120)) { -it / 2 })
+                                fadeIn(tween(COMPACT_TIMER_DIGIT_FADE_IN_MS))
+                                    .togetherWith(fadeOut(tween(COMPACT_TIMER_DIGIT_FADE_OUT_MS)))
                             },
                             label = "timer_compact_digits"
                         ) { digit ->
@@ -2233,14 +2232,16 @@ fun CompactPillView(
                                 text = digit,
                                 style = TextStyle(
                                     color = accentColor,
-                                    fontSize = 13.sp,
+                                    fontSize = timerFontSp,
                                     fontWeight = FontWeight.SemiBold,
                                     fontFeatureSettings = "tnum"
                                 ),
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                softWrap = false,
+                                overflow = TextOverflow.Visible,
                                 modifier = Modifier
-                                    .widthIn(max = (metrics.rightSlotDp - metrics.innerSafetyInsetDp).dp)
+                                    .widthIn(min = 36.dp)
+                                    .testTag("compact_timer_countdown")
                                     .debugCameraDeadZoneGuard(exclusionZone, "timer_text")
                             )
                         }
@@ -3027,12 +3028,25 @@ fun LineExpandedPillView(
     val activity = state.primaryActivity
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val spacerDp = (holeW + DeadZoneGeometry.REQUIRED_MARGIN_DP * 2f).coerceAtLeast(36f)
-    val sideWidthDp = ((targetWidthDp - spacerDp - 20f) / 2f).coerceAtLeast(56f)
+    val screenWidthDp = (exclusionZone.screenWidthPx / exclusionZone.density.coerceAtLeast(1f)).coerceAtLeast(320f)
+    val maxLineClearanceDp = (screenWidthDp - DeadZoneGeometry.STATUS_BAR_SIDE_CLEARANCE_DP * 2f)
+        .coerceAtLeast(targetWidthDp)
+    val effectiveTargetWidthDp = if (activity is IslandActivity.Timer) {
+        // Reserve >= 40 dp for "MM:SS" alongside the 22 dp icon + 6 dp gap inside the left slot
+        val minTimerSlotDp = 68f
+        val desiredTimerLineDp = spacerDp + 20f + minTimerSlotDp * 2f
+        maxOf(targetWidthDp, desiredTimerLineDp).coerceAtMost(maxLineClearanceDp)
+    } else {
+        targetWidthDp
+    }
+    val sideWidthDp = ((effectiveTargetWidthDp - spacerDp - 20f) / 2f).coerceAtLeast(
+        if (activity is IslandActivity.Timer) 66f else 56f
+    )
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
-            .width(targetWidthDp.dp)
+            .width(effectiveTargetWidthDp.dp)
             .height(DeadZoneGeometry.LINE_HEIGHT_DP.dp)
             .padding(horizontal = 10.dp)
             .graphicsLayer { alpha = contentAlphaProvider() }
@@ -3082,6 +3096,9 @@ fun LineExpandedPillView(
                     )
                 }
                 is IslandActivity.Timer -> {
+                    val lineTimerText = TimerEngine.formatDuration(timerState.remainingMs)
+                    val availTextDp = sideWidthDp - 28f
+                    val lineTimerFontSp = if (availTextDp < 44f || lineTimerText.length > 5) 11.sp else 12.sp
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -3092,10 +3109,15 @@ fun LineExpandedPillView(
                         Icon(Icons.Filled.Timer, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
                     }
                     Text(
-                        text = TimerEngine.formatDuration(timerState.remainingMs),
-                        style = TextStyle(color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
+                        text = lineTimerText,
+                        style = TextStyle(color = Color.White, fontSize = lineTimerFontSp, fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        softWrap = false,
+                        overflow = TextOverflow.Visible,
+                        modifier = Modifier
+                            .weight(1f)
+                            .widthIn(min = 40.dp)
+                            .testTag("line_timer_countdown")
                     )
                 }
                 is IslandActivity.NotificationPreview -> {
@@ -3448,11 +3470,23 @@ fun MediumPillView(
     drawOwnChrome: Boolean = true,
     headerAlphaProvider: () -> Float = { 1f },
     bodyAlphaProvider: () -> Float = { 1f },
+    clockNowProvider: () -> Long = { System.currentTimeMillis() },
     onRequestHaptic: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val primary = state.primaryActivity
     val solidDark = effectivePillStyle == PillStyle.BLACK
+    // Single 20 s minute-tick state shared by BOTH the header badge pill and the Live Home status-row clock
+    var mediumClockTickMs by remember { mutableLongStateOf(clockNowProvider()) }
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            mediumClockTickMs = clockNowProvider()
+            delay(MEDIUM_CLOCK_TICK_MS)
+        }
+    }
+    val mediumNowClockLabel = remember(mediumClockTickMs) {
+        formatMediumLiveClock(mediumClockTickMs)
+    }
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
     val mediumCornerDp = (settings.expandedCornerRadiusDp.coerceIn(
@@ -3539,7 +3573,7 @@ fun MediumPillView(
                 primary = primary,
                 mediaAppLabel = mediaState.appLabel,
                 state = state,
-                nowClockLabel = remember { SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()) }
+                nowClockLabel = mediumNowClockLabel
             )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -3550,6 +3584,7 @@ fun MediumPillView(
                     .background(if (solidDark) Color(0xFF1D2028) else Color(0x20FFFFFF))
                     .border(0.75.dp, heroGlowColor.copy(alpha = 0.45f), CircleShape)
                     .padding(horizontal = 9.dp, vertical = 4.dp)
+                    .testTag("medium_header_badge")
                     .debugCameraDeadZoneGuard(exclusionZone, "medium_header_left")
             ) {
                 Box(
@@ -3563,6 +3598,7 @@ fun MediumPillView(
                     color = Color.White.copy(alpha = 0.92f),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.testTag("medium_header_badge_label"),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -4681,26 +4717,17 @@ fun MediumPillView(
                 }
 
                 else -> {
-                    // §2 Live Home for MEDIUM no-activity state with live 20s minute-tick refresh
-                    var liveHomeNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-                    LaunchedEffect(Unit) {
-                        while (isActive) {
-                            liveHomeNowMs = System.currentTimeMillis()
-                            delay(MEDIUM_CLOCK_TICK_MS)
-                        }
-                    }
-                    val clockText = remember(liveHomeNowMs) {
-                        formatMediumLiveClock(liveHomeNowMs)
-                    }
-                    val dateText = remember(liveHomeNowMs) {
-                        SimpleDateFormat("EEE, d MMM", Locale.getDefault()).format(Date(liveHomeNowMs))
+                    // §2 Live Home for MEDIUM no-activity state sharing the hoisted 20s mediumClockTickMs ticker
+                    val clockText = mediumNowClockLabel
+                    val dateText = remember(mediumClockTickMs) {
+                        SimpleDateFormat("EEE, d MMM", Locale.getDefault()).format(Date(mediumClockTickMs))
                     }
                     val batPct = state.batteryLevelPercent.coerceIn(0, 100)
                     val liveMoment = resolveIdleLiveMomentLabel(state)
                     val batColor = liveMoment?.second
                         ?: if (batPct in 1..19) IslandColors.AccentRed else IslandColors.AccentGreen
                     val batLabel = liveMoment?.first ?: if (batPct > 0) "$batPct%" else "--%"
-                    val nextAlarmLabel = remember(liveHomeNowMs) {
+                    val nextAlarmLabel = remember(mediumClockTickMs) {
                         val am = context.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager
                         val trig = runCatching { am?.nextAlarmClock?.triggerTime }.getOrNull()
                         if (trig != null && trig > 0L) {
@@ -5799,6 +5826,8 @@ internal fun shouldHideCompactPillForOcr(state: IslandState): Boolean =
 
 internal const val STAGE_RETURN_TO_PILL_DELAY_MS = 480
 internal const val MEDIUM_CLOCK_TICK_MS = 20_000L
+internal const val COMPACT_TIMER_DIGIT_FADE_IN_MS = 40
+internal const val COMPACT_TIMER_DIGIT_FADE_OUT_MS = 35
 
 internal data class ConstrainedSplitLayout(
     val maxAllowedRowWidthDp: Float,

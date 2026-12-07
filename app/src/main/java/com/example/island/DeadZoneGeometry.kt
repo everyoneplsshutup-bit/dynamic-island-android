@@ -186,6 +186,69 @@ object DeadZoneGeometry {
     }
 
     /**
+     * Single source of truth for collapsed bar metrics across window host, shell, and content.
+     * Music compact pills remain exempt from [customPillLengthDp] to preserve their 180–200 dp cap.
+     */
+    fun resolveCompactPillMetrics(
+        primaryActivity: IslandActivity?,
+        holeWidthDp: Float,
+        holeHeightDp: Float,
+        isLandscape: Boolean,
+        slotWidthDp: Float,
+        customPillLengthDp: Float,
+        screenWidthDp: Float,
+        exemptMusicFromCustomLength: Boolean = true
+    ): CompactSlotMetrics {
+        if (primaryActivity is IslandActivity.Music && exemptMusicFromCustomLength) {
+            return musicCompactPillMetrics(
+                holeWidthDp = holeWidthDp,
+                holeHeightDp = holeHeightDp,
+                isLandscape = isLandscape
+            )
+        }
+        val base = compactLineMetrics(
+            holeWidthDp = holeWidthDp,
+            holeHeightDp = holeHeightDp,
+            isLandscape = isLandscape,
+            slotWidthDp = slotWidthDp
+        )
+        return applyCustomPillLength(
+            base = base,
+            customPillLengthDp = customPillLengthDp,
+            screenWidthDp = screenWidthDp,
+            holeWidthDp = holeWidthDp
+        )
+    }
+
+    /**
+     * Computes LINE stage-1 target width respecting user [customPillLengthDp] (when > 0)
+     * and cutout clearance, clamped inside status-bar side clearance.
+     */
+    fun resolveLineTargetWidthDp(
+        screenWidthPx: Int,
+        density: Float,
+        holeWidthDp: Float,
+        customPillLengthDp: Float
+    ): Float {
+        val safeDensity = density.coerceAtLeast(1f)
+        val screenWidthDp = (screenWidthPx / safeDensity).coerceAtLeast(320f)
+        val safeHoleW = holeWidthDp.coerceAtLeast(14f)
+        if (customPillLengthDp > 0f) {
+            val spacer = safeHoleW + REQUIRED_MARGIN_DP * 2f
+            val minTotal = spacer + OUTER_PAD_DP * 2f + 36f * 2f
+            val maxClear = (screenWidthDp - STATUS_BAR_SIDE_CLEARANCE_DP * 2f)
+                .coerceAtLeast(minTotal)
+                .coerceAtMost(240f)
+            return customPillLengthDp.coerceIn(minTotal, maxClear)
+        }
+        return boundedCardWidthDp(
+            screenWidthPx = screenWidthPx,
+            density = safeDensity,
+            desiredMaxDp = maxOf(LINE_WIDTH_DP, safeHoleW + 148f)
+        )
+    }
+
+    /**
      * §0 Music compact pill: 180–200 dp wide (hard cap 210 dp) x 37 dp tall,
      * showing album art + animated visualizer bars ONLY (no song title text in pill).
      */

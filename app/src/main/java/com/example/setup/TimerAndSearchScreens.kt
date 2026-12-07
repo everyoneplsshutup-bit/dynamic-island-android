@@ -74,6 +74,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -96,6 +98,11 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
+internal fun resolveSelectedTimerPresetMinutes(timerState: com.example.system.TimerUiState): Int? {
+    if (timerState.selectedHours != 0 || timerState.selectedSeconds != 0) return null
+    return timerState.selectedMinutes.takeIf { it in listOf(1, 5, 10, 30) }
+}
+
 @Composable
 fun TimerTabScreen(
     app: DynamicIslandApp,
@@ -104,7 +111,7 @@ fun TimerTabScreen(
 ) {
     val timerState by app.timerEngine.state.collectAsState()
     var mode by remember(initialMode) { mutableIntStateOf(initialMode) }
-    var selectedPresetMinutes by remember { mutableIntStateOf(5) }
+    val selectedPresetMinutes = resolveSelectedTimerPresetMinutes(timerState)
     var showCustomDialog by remember { mutableStateOf(false) }
 
     val timerProgress = if (timerState.totalMs > 0L) {
@@ -315,30 +322,31 @@ fun TimerTabScreen(
                                 }
                             } else {
                                 listOf(1, 5, 10, 30).forEach { mins ->
-                                    val selected = selectedPresetMinutes == mins
+                                    val isSelected = selectedPresetMinutes == mins
                                     Box(
                                         contentAlignment = Alignment.Center,
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(44.dp)
                                             .clip(CircleShape)
-                                            .background(if (selected) accent.copy(alpha = 0.24f) else IslandColors.ObsidianCard)
+                                            .background(if (isSelected) accent.copy(alpha = 0.24f) else IslandColors.ObsidianCard)
                                             .border(
                                                 1.dp,
-                                                if (selected) accent.copy(alpha = 0.70f) else Color.White.copy(alpha = 0.14f),
+                                                if (isSelected) accent.copy(alpha = 0.70f) else Color.White.copy(alpha = 0.14f),
                                                 CircleShape
                                             )
                                             .clickable {
                                                 app.soundManager.playTimerSet()
-                                                selectedPresetMinutes = mins
                                                 app.timerEngine.setPickerDuration(0, mins, 0)
                                             }
+                                            .semantics { selected = isSelected }
+                                            .testTag("timer_preset_${mins}m")
                                     ) {
                                         Text(
                                             "$mins min",
                                             color = Color.White,
                                             fontSize = 12.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
                                         )
                                     }
                                 }
