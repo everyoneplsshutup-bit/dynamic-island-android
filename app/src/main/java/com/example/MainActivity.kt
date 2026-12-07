@@ -27,7 +27,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -78,11 +77,6 @@ import kotlinx.serialization.Serializable
 
 class MainActivity : ComponentActivity() {
 
-    /**
-     * Tier B in-app fallback orientation control:
-     * Activity.setRequestedOrientation() only affects this app's own Activity window;
-     * an overlay service cannot force third-party foreground apps to rotate.
-     */
     fun setRequestedLandscape(landscape: Boolean) {
         requestedOrientation = if (landscape) {
             android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -102,35 +96,34 @@ class MainActivity : ComponentActivity() {
         val initialOpenRoute = intent?.getStringExtra("open_route")
 
         setContent {
-            val settings by app.settingsRepository.settingsState.collectAsState()
+            val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
             val isServiceRunning by IslandService.isRunning.collectAsState()
             val lifecycleOwner = LocalLifecycleOwner.current
 
             DisposableEffect(lifecycleOwner, settings.islandEnabled, isServiceRunning) {
                 val observer = LifecycleEventObserver { _, event ->
-                    when (event) {
-                        Lifecycle.Event.ON_RESUME -> {
-                            app.tiltRotateMonitor.attachActivityFallback(::setRequestedLandscape)
-                            app.mediaHub.start()
-                            lifecycleOwner.lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                                app.quickTogglesManager.refreshSystemStates()
-                                app.calendarMonitor.refreshNow()
-                            }
-                            val canDraw = Settings.canDrawOverlays(this@MainActivity)
-                            if (settings.islandEnabled && (isServiceRunning || canDraw)) {
-                                IslandKeepAliveService.start(this@MainActivity)
-                            }
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        app.mediaHub.start()
+                        app.quickTogglesManager.refreshSystemStates()
+                        kotlinx.coroutines.MainScope().launch {
+                            app.calendarMonitor.refreshNow()
                         }
-                        Lifecycle.Event.ON_PAUSE -> {
-                            app.tiltRotateMonitor.detachActivityFallback()
+                        val canDraw = Settings.canDrawOverlays(this@MainActivity)
+                        if (settings.islandEnabled && (isServiceRunning || canDraw)) {
+                            IslandKeepAliveService.start(this@MainActivity)
                         }
-                        else -> Unit
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
                 onDispose {
-                    app.tiltRotateMonitor.detachActivityFallback()
                     lifecycleOwner.lifecycle.removeObserver(observer)
+                }
+            }
+
+            LaunchedEffect(isServiceRunning, settings.islandEnabled) {
+                val canDraw = Settings.canDrawOverlays(this@MainActivity)
+                if (settings.islandEnabled && (isServiceRunning || canDraw)) {
+                    IslandKeepAliveService.start(this@MainActivity)
                 }
             }
 

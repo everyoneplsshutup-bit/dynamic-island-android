@@ -160,11 +160,11 @@ interface TaskDao {
     @Query("UPDATE local_tasks SET isDone = :done WHERE id = :id")
     suspend fun setDone(id: String, done: Boolean)
 
-    @Query("DELETE FROM local_tasks WHERE isDone = 1 AND createdAt < :cutoffMs")
-    suspend fun deleteCompletedOlderThan(cutoffMs: Long): Int
-
     @Query("DELETE FROM local_tasks WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM local_tasks WHERE isDone = 1 AND createdAt < :cutoffMs")
+    suspend fun deleteCompletedOlderThan(cutoffMs: Long): Int
 
     @Query("DELETE FROM local_tasks")
     suspend fun clearAll()

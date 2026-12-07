@@ -59,6 +59,16 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
+        private fun hasColumn(db: SupportSQLiteDatabase, table: String, column: String): Boolean {
+            db.query("PRAGMA table_info(`$table`)").use { cursor ->
+                val nameIdx = cursor.getColumnIndex("name")
+                while (cursor.moveToNext()) {
+                    if (nameIdx >= 0 && cursor.getString(nameIdx) == column) return true
+                }
+            }
+            return false
+        }
+
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
@@ -73,16 +83,6 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        private fun hasColumn(db: SupportSQLiteDatabase, table: String, column: String): Boolean {
-            db.query("PRAGMA table_info(`$table`)").use { cursor ->
-                val nameIdx = cursor.getColumnIndex("name")
-                while (cursor.moveToNext()) {
-                    if (nameIdx >= 0 && cursor.getString(nameIdx) == column) return true
-                }
-            }
-            return false
-        }
-
         val MIGRATION_2_3: Migration = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 if (!hasColumn(db, "notifications_inbox", "statusBadge")) {
@@ -94,17 +94,12 @@ abstract class AppDatabase : RoomDatabase() {
                 if (!hasColumn(db, "channel_rules", "mutedAt")) {
                     db.execSQL("ALTER TABLE channel_rules ADD COLUMN mutedAt INTEGER NOT NULL DEFAULT 0")
                 }
-                val hasIsDone = hasColumn(db, "local_tasks", "isDone")
-                val hasSortOrder = hasColumn(db, "local_tasks", "sortOrder")
-                val hasLegacyIsCompleted = hasColumn(db, "local_tasks", "isCompleted")
-                if (!hasIsDone || !hasSortOrder || hasLegacyIsCompleted) {
+                if (hasColumn(db, "local_tasks", "isCompleted") || !hasColumn(db, "local_tasks", "isDone")) {
                     db.execSQL(
                         "CREATE TABLE IF NOT EXISTS `local_tasks_new` (`id` TEXT NOT NULL, `title` TEXT NOT NULL, `isDone` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `sortOrder` INTEGER NOT NULL, PRIMARY KEY(`id`))"
                     )
-                    val doneExpr = if (hasIsDone) "`isDone`" else if (hasLegacyIsCompleted) "`isCompleted`" else "0"
-                    val sortExpr = if (hasSortOrder) "`sortOrder`" else "0"
                     db.execSQL(
-                        "INSERT OR IGNORE INTO `local_tasks_new` (`id`, `title`, `isDone`, `createdAt`, `sortOrder`) SELECT CAST(`id` AS TEXT), `title`, $doneExpr, `createdAt`, $sortExpr FROM `local_tasks`"
+                        "INSERT OR IGNORE INTO `local_tasks_new` (`id`, `title`, `isDone`, `createdAt`, `sortOrder`) SELECT CAST(`id` AS TEXT), `title`, `isCompleted`, `createdAt`, 0 FROM `local_tasks`"
                     )
                     db.execSQL("DROP TABLE IF EXISTS `local_tasks`")
                     db.execSQL("ALTER TABLE `local_tasks_new` RENAME TO `local_tasks`")

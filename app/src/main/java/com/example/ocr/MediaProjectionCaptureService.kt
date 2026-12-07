@@ -720,6 +720,27 @@ class MediaProjectionCaptureService : Service() {
         }
 
         app.liveBackdropManager.onProjectionSessionStarted()
+        app.liveBackdropManager.registerPreMorphCaptureHandler {
+            val activeReader = imageReader ?: return@registerPreMorphCaptureHandler
+            val latest = runCatching { activeReader.acquireLatestImage() }.getOrNull() ?: return@registerPreMorphCaptureHandler
+            scope.launch(Dispatchers.Default) {
+                try {
+                    val t0 = android.os.SystemClock.elapsedRealtime()
+                    val bmp = copyImageToBitmap(latest, downW, downH)
+                    app.liveBackdropManager.recordFrameCopyDurationMs(android.os.SystemClock.elapsedRealtime() - t0)
+                    if (bmp != null) {
+                        app.liveBackdropManager.publishCapturedFrame(
+                            bitmap = bmp,
+                            screenWidthPx = screenW,
+                            screenHeightPx = screenH,
+                            capturedWhileIdle = true
+                        )
+                    }
+                } finally {
+                    runCatching { latest.close() }
+                }
+            }
+        }
         liveBackdropJob?.cancel()
         liveBackdropJob = scope.launch {
             var latestSettings = app.settingsRepository.settingsState.value
@@ -795,7 +816,13 @@ class MediaProjectionCaptureService : Service() {
                         }
                         if (image != null) {
                             try {
-                                copyImageToBitmap(image, downW, downH)
+                                val t0 = android.os.SystemClock.elapsedRealtime()
+                                val copied = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                                    copyImageToBitmap(image, downW, downH)
+                                }
+                                val elapsed = android.os.SystemClock.elapsedRealtime() - t0
+                                app.liveBackdropManager.recordFrameCopyDurationMs(elapsed)
+                                copied
                             } finally {
                                 runCatching { image.close() }
                             }

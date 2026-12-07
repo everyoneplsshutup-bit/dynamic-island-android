@@ -7,6 +7,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -288,32 +289,58 @@ fun TimerTabScreen(
                         // Presets row (1 min, 5 min, 10 min, 30 min)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             val accent = MaterialTheme.colorScheme.primary
-                            listOf(1, 5, 10, 30).forEach { mins ->
-                                val selected = selectedPresetMinutes == mins && !timerState.isActive
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(44.dp)
-                                        .clip(CircleShape)
-                                        .background(if (selected) accent.copy(alpha = 0.24f) else IslandColors.ObsidianCard)
-                                        .border(
-                                            1.dp,
-                                            if (selected) accent.copy(alpha = 0.70f) else Color.White.copy(alpha = 0.14f),
-                                            CircleShape
+                            if (timerState.isActive) {
+                                listOf(30_000L to "+30s", 60_000L to "+1m", 300_000L to "+5m", 600_000L to "+10m").forEach { (deltaMs, label) ->
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(44.dp)
+                                            .clip(CircleShape)
+                                            .background(accent.copy(alpha = 0.16f))
+                                            .border(1.dp, accent.copy(alpha = 0.45f), CircleShape)
+                                            .clickable {
+                                                app.soundManager.playTimerSet()
+                                                app.timerEngine.addTime(deltaMs)
+                                            }
+                                            .testTag("timer_boost_${label.removePrefix("+")}")
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
                                         )
-                                        .clickable {
-                                            app.soundManager.playTimerSet()
-                                            selectedPresetMinutes = mins
-                                            app.timerEngine.setPickerDuration(0, mins, 0)
-                                        }
-                                ) {
-                                    Text(
-                                        "$mins min",
-                                        color = Color.White,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                    )
+                                    }
+                                }
+                            } else {
+                                listOf(1, 5, 10, 30).forEach { mins ->
+                                    val selected = selectedPresetMinutes == mins
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(44.dp)
+                                            .clip(CircleShape)
+                                            .background(if (selected) accent.copy(alpha = 0.24f) else IslandColors.ObsidianCard)
+                                            .border(
+                                                1.dp,
+                                                if (selected) accent.copy(alpha = 0.70f) else Color.White.copy(alpha = 0.14f),
+                                                CircleShape
+                                            )
+                                            .clickable {
+                                                app.soundManager.playTimerSet()
+                                                selectedPresetMinutes = mins
+                                                app.timerEngine.setPickerDuration(0, mins, 0)
+                                            }
+                                    ) {
+                                        Text(
+                                            "$mins min",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -494,7 +521,7 @@ fun SearchTabScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val settings by app.settingsRepository.settingsState.collectAsState()
+    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
     val appsVersion by app.searchEngine.appsVersion.collectAsState()
 
     var query by remember { mutableStateOf("") }
@@ -588,6 +615,55 @@ fun SearchTabScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f)
             ) {
+                val conv = results.conversionResult
+                if (conv != null) {
+                    item(key = "app_search_conversion") {
+                        ObsidianGlassCard(
+                            highlighted = true,
+                            accentColor = searchAccent,
+                            onClick = {
+                                app.soundManager.playTap()
+                                app.clipboardMonitor.copyToClipboard(conv.copyValue)
+                                Toast.makeText(context, "Copied ${conv.copyValue}", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.testTag("search_conversion_card")
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${conv.category.uppercase()} • ${conv.expressionLabel}",
+                                        color = searchAccent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Row(
+                                        verticalAlignment = Alignment.Bottom,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = conv.formattedValue,
+                                            color = Color.White,
+                                            fontSize = 22.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        if (conv.detailHint != null) {
+                                            Text(
+                                                text = conv.detailHint,
+                                                color = Color.White.copy(alpha = 0.72f),
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                modifier = Modifier.padding(bottom = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Icon(Icons.Filled.ContentCopy, contentDescription = "Copy converted value", tint = searchAccent)
+                            }
+                        }
+                    }
+                }
+
                 if (results.inlineMathResult != null) {
                     item {
                         ObsidianGlassCard(

@@ -75,7 +75,6 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
-import androidx.compose.material.icons.filled.DataUsage
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DoNotDisturbOn
@@ -273,12 +272,35 @@ private fun DrawScope.drawMorphCapsuleChrome(
             size = Size(w, h),
             cornerRadius = corner
         )
+        // §3-6: Subtle top sheen + vertical specular rim so Dark style has Apple dark-island depth
         drawRoundRect(
-            color = if (isHighlighted) accentColor.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.16f),
+            brush = Brush.verticalGradient(
+                colorStops = arrayOf(
+                    0.0f to Color.White.copy(alpha = 0.09f),
+                    0.26f to Color.White.copy(alpha = 0.025f),
+                    1.0f to Color.Transparent
+                ),
+                startY = 0f,
+                endY = h
+            ),
+            topLeft = Offset(left, 0f),
+            size = Size(w, h),
+            cornerRadius = corner
+        )
+        drawRoundRect(
+            brush = Brush.verticalGradient(
+                colors = if (isHighlighted) {
+                    listOf(Color.White.copy(alpha = 0.42f), accentColor.copy(alpha = 0.72f), Color.White.copy(alpha = 0.14f))
+                } else {
+                    listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.09f), Color.White.copy(alpha = 0.04f))
+                },
+                startY = 0f,
+                endY = h
+            ),
             topLeft = Offset(left, 0f),
             size = Size(w, h),
             cornerRadius = corner,
-            style = Stroke(width = (if (isHighlighted) 1.4f else 1.0f).dp.toPx())
+            style = Stroke(width = (if (isHighlighted) 1.4f else 0.9f).dp.toPx())
         )
         return
     }
@@ -494,8 +516,9 @@ fun IslandOverlayRoot(
     } else {
         accentColor
     }
-    val compactMetrics = remember(holeW, holeH, exclusionZone.isLandscape, settings.pillSizePreset, primaryActivity) {
-        when (primaryActivity) {
+    val screenWidthDp = (exclusionZone.screenWidthPx / exclusionZone.density.coerceAtLeast(1f)).coerceAtLeast(320f)
+    val compactMetrics = remember(holeW, holeH, exclusionZone.isLandscape, settings.pillSizePreset, settings.pillLengthDp, screenWidthDp, primaryActivity) {
+        val base = when (primaryActivity) {
             is IslandActivity.Music -> DeadZoneGeometry.musicCompactPillMetrics(
                 holeWidthDp = holeW,
                 holeHeightDp = holeH,
@@ -508,6 +531,12 @@ fun IslandOverlayRoot(
                 slotWidthDp = settings.pillSizePreset.slotWidthDp
             )
         }
+        DeadZoneGeometry.applyCustomPillLength(
+            base = base,
+            customPillLengthDp = settings.pillLengthDp,
+            screenWidthDp = screenWidthDp,
+            holeWidthDp = holeW
+        )
     }
     val idleMetrics = remember(holeW, holeH, settings.appleWidthIdlePill, settings.idleRingDiameterDp) {
         DeadZoneGeometry.idleCameraPillMetrics(
@@ -630,12 +659,16 @@ fun IslandOverlayRoot(
         transitionSpec = morphSpringSpec,
         label = "morph_radius"
     ) { mode ->
+        val expandedRadius = settings.expandedCornerRadiusDp.coerceIn(
+            com.example.system.SettingsRepository.MIN_EXPANDED_CORNER_RADIUS_DP,
+            com.example.system.SettingsRepository.MAX_EXPANDED_CORNER_RADIUS_DP
+        )
         when (mode) {
             IslandMode.IDLE -> idleHeightDp * 0.5f
             IslandMode.COMPACT, IslandMode.SPLIT -> compactMetrics.pillHeightDp * 0.5f
             IslandMode.LINE -> DeadZoneGeometry.LINE_HEIGHT_DP * 0.5f
-            IslandMode.MEDIUM -> IslandColors.MediumOuterRadius.value
-            IslandMode.EXPANDED -> IslandColors.ExpandedOuterRadius.value
+            IslandMode.MEDIUM -> (expandedRadius * 0.88f).coerceIn(16f, 36f)
+            IslandMode.EXPANDED -> expandedRadius
         }
     }
     val morphPosYDpState = morphTransition.animateFloat(
@@ -649,8 +682,13 @@ fun IslandOverlayRoot(
     }
     val glassAlphaState = morphTransition.animateFloat(
         transitionSpec = {
-            if (effectiveStyle == AnimationStyle.NONE) snap()
-            else MotionTokens.effectsDefault(durationScale)
+            when {
+                effectiveStyle == AnimationStyle.NONE -> snap()
+                targetState == IslandMode.IDLE || targetState == IslandMode.COMPACT || targetState == IslandMode.SPLIT ->
+                    // Match close morph spring so glass surface never vanishes before capsule shrinks (eliminates close flash)
+                    MotionTokens.round7CloseSpec(effectiveStyle, durationScale)
+                else -> tween(durationMillis = (150f / durationScale.coerceIn(0.5f, 1.8f)).roundToInt().coerceIn(80, 260))
+            }
         },
         label = "glass_alpha"
     ) { mode ->
@@ -711,12 +749,8 @@ fun IslandOverlayRoot(
         animationSpec = if (effectiveStyle == AnimationStyle.NONE) snap() else MotionTokens.appleTouchCushionSpec(durationScale),
         label = "press_squish"
     )
-    val gestureScope = rememberCoroutineScope()
-    val localDragX = remember { Animatable(0f) }
-    val localDragY = remember { Animatable(0f) }
-    val localHoldProgress = remember { Animatable(0f) }
-    val localPullProgress = remember { Animatable(0f) }
-    val viewConfig = LocalViewConfiguration.current
+    // S2: Single host drag pipeline — no duplicate Compose local drag/hold/pull Animatables.
+    val rootScope = rememberCoroutineScope()
 
     val morphCapsuleShape = remember(morphWidthDpState, morphHeightDpState, morphRadiusDpState) {
         MorphCapsuleShape(
@@ -803,127 +837,7 @@ fun IslandOverlayRoot(
         } else {
             0.dp
         }
-        val appleInteractiveGestureModifier = Modifier.pointerInput(state.mode, settings.swipeUpDismissEnabled, settings.twoStageOpen) {
-            val snapSpec = MotionTokens.appleRubberSnapBackSpec<Float>(durationScale)
-            val touchSlopPx = viewConfig.touchSlop
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                var totalDx = 0f
-                var totalDy = 0f
-                var dragging = false
-                var holdTriggered = false
-                var crossedUpDetent = false
-                var crossedDownDetent = false
-                val isLargeExpanded = state.mode == IslandMode.EXPANDED
-
-                val holdJob = gestureScope.launch {
-                    delay(MotionTokens.HOLD_BLOOM_DELAY_MS)
-                    val steps = 22
-                    for (i in 1..steps) {
-                        if (!isActive || dragging) break
-                        val lin = i.toFloat() / steps.toFloat()
-                        val eased = 1f - (1f - lin) * (1f - lin) * (1f - lin)
-                        localHoldProgress.snapTo(eased)
-                        delay(8L)
-                    }
-                    if (isActive && !dragging && (state.mode == IslandMode.IDLE || state.mode == IslandMode.LINE || state.mode == IslandMode.MEDIUM)) {
-                        holdTriggered = true
-                        onRequestHaptic()
-                        if (state.mode == IslandMode.IDLE) {
-                            app.islandController.openFromPill(settings.twoStageOpen)
-                        } else {
-                            app.islandController.expand()
-                        }
-                        localHoldProgress.animateTo(0f, MotionTokens.appleDetentPopSpec(durationScale))
-                    }
-                }
-
-                while (true) {
-                    val event = awaitPointerEvent()
-                    val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
-                    if (change == null || !change.pressed) break
-                    if (change.isConsumed) {
-                        holdJob.cancel()
-                        continue
-                    }
-                    val delta = change.positionChange()
-                    totalDx += delta.x
-                    totalDy += delta.y
-                    val dist = kotlin.math.hypot(totalDx, totalDy)
-                    if (!dragging && dist > touchSlopPx) {
-                        val verticalDominates = abs(totalDy) >= abs(totalDx)
-                        if (!isLargeExpanded || verticalDominates) {
-                            dragging = true
-                            holdJob.cancel()
-                            if (localHoldProgress.value > 0f) {
-                                gestureScope.launch { localHoldProgress.animateTo(0f, snapSpec) }
-                            }
-                        } else {
-                            holdJob.cancel()
-                        }
-                    }
-                    if (dragging) {
-                        val dxDp = totalDx / densityPx
-                        val dyDp = totalDy / densityPx
-                        val maxX = if (isLargeExpanded) 16f else 26f
-                        val maxDown = if (isLargeExpanded) 28f else 38f
-                        val maxUp = if (isLargeExpanded) 22f else 24f
-                        gestureScope.launch {
-                            localDragX.snapTo(MotionTokens.rubberBandDrag(dxDp, maxX))
-                            localDragY.snapTo(MotionTokens.rubberBandDrag(dyDp, if (dyDp >= 0f) maxDown else maxUp))
-                            if (!isLargeExpanded && dyDp > 6f) {
-                                localPullProgress.snapTo((dyDp / 76f).coerceIn(0f, 1f))
-                            } else if (dyDp <= 0f) {
-                                localPullProgress.snapTo(0f)
-                            }
-                        }
-                        if (dyDp <= -24f && !crossedUpDetent && settings.swipeUpDismissEnabled) {
-                            crossedUpDetent = true
-                            onRequestHaptic()
-                        }
-                        if (!isLargeExpanded && dyDp >= 34f && !crossedDownDetent) {
-                            crossedDownDetent = true
-                            onRequestHaptic()
-                        }
-                        if (abs(totalDy) > touchSlopPx) {
-                            change.consume()
-                        }
-                    }
-                }
-
-                holdJob.cancel()
-                val finalDyDp = totalDy / densityPx
-                if (dragging && !holdTriggered) {
-                    if (settings.swipeUpDismissEnabled && finalDyDp <= -24f) {
-                        onRequestHaptic()
-                        when (state.mode) {
-                            IslandMode.EXPANDED, IslandMode.MEDIUM, IslandMode.LINE -> app.islandController.collapse()
-                            IslandMode.COMPACT, IslandMode.SPLIT -> {
-                                val p = state.primaryActivity
-                                if (p is IslandActivity.NotificationPreview || p is IslandActivity.Alert) {
-                                    app.islandController.dismissActiveNotification()
-                                } else {
-                                    app.islandController.collapseToIdle()
-                                }
-                            }
-                            IslandMode.IDLE -> Unit
-                        }
-                    } else if (!isLargeExpanded && finalDyDp >= 34f) {
-                        onRequestHaptic()
-                        app.islandController.expand()
-                    }
-                }
-
-                gestureScope.launch {
-                    if (localDragX.value != 0f) launch { localDragX.animateTo(0f, snapSpec) }
-                    if (localDragY.value != 0f) launch { localDragY.animateTo(0f, snapSpec) }
-                    if (localPullProgress.value != 0f) launch { localPullProgress.animateTo(0f, snapSpec) }
-                    if (localHoldProgress.value != 0f) launch {
-                        localHoldProgress.animateTo(0f, MotionTokens.appleHoldBloomSpec(durationScale))
-                    }
-                }
-            }
-        }
+        // S2: Host OverlayWindowHost owns touch, hold, drag, and rubber-band springs exclusively.
 
         val liveBackdrop = LocalLiveBackdropSnapshot.current
         val liquidPainter = remember {
@@ -953,7 +867,7 @@ fun IslandOverlayRoot(
             }
         }
 
-        // §9-a: Single drag pipeline — host touch handler only (removed duplicate Compose appleInteractiveGestureModifier)
+        // §9-a / S2: Single drag pipeline — host touch handler only
         @OptIn(ExperimentalSharedTransitionApi::class)
         SharedTransitionLayout(
             modifier = Modifier
@@ -1010,7 +924,7 @@ fun IslandOverlayRoot(
                         }
                     }
                     .drawBehind {
-                        val holdGlow = (holdProgressProvider() + localHoldProgress.value).coerceIn(0f, 1f) > 0.12f
+                        val holdGlow = holdProgressProvider().coerceIn(0f, 1f) > 0.12f
                         drawMorphCapsuleChrome(
                             widthDp = morphWidthDpState.value,
                             heightDp = morphHeightDpState.value,
@@ -1035,12 +949,13 @@ fun IslandOverlayRoot(
                 AnimatedContent(
                     targetState = stageKey,
                     transitionSpec = {
-                        // §1-5: Avoid competing nested stage swap fade while closing morph settles
+                        // S6 + Item #1: Delay stage swap back to pill until close morph settles so the
+                        // closing capsule never flashes or crossfades mid-shrink on 120Hz displays.
                         val isReturningToPill = (initialState in 1..3) && (targetState == 0 || targetState == 4 || targetState == 5)
                         when {
                             effectiveStyle == AnimationStyle.NONE -> fadeIn(tween(0)) togetherWith fadeOut(tween(0))
-                            isReturningToPill -> fadeIn(tween(90, delayMillis = 80)) togetherWith fadeOut(tween(90))
-                            else -> fadeIn(tween(110)) togetherWith fadeOut(tween(73))
+                            isReturningToPill -> fadeIn(tween(110, delayMillis = STAGE_RETURN_TO_PILL_DELAY_MS)) togetherWith fadeOut(tween(STAGE_RETURN_TO_PILL_DELAY_MS))
+                            else -> fadeIn(tween(140)) togetherWith fadeOut(tween(100))
                         }
                     },
                     contentAlignment = anchorAlign,
@@ -1218,7 +1133,7 @@ fun IslandOverlayRoot(
                                         dragOffsetXProvider = dragOffsetXProvider,
                                         dragOffsetYProvider = dragOffsetYProvider,
                                         onDisableEye = {
-                                            gestureScope.launch {
+                                            rootScope.launch {
                                                 app.settingsRepository.update { it.copy(islandEyeEnabled = false) }
                                             }
                                         }
@@ -1291,10 +1206,10 @@ fun IslandOverlayRoot(
                                         }
                                         .metaballParentLayer(settings.metaballRenderEffect && showCompanion && !reduceMotion)
                                         .graphicsLayer {
-                                            val pull = pullDownProgressProvider() + localPullProgress.value
-                                            val hold = holdProgressProvider() + localHoldProgress.value
-                                            val dx = dragOffsetXProvider() + localDragX.value
-                                            val dy = dragOffsetYProvider() + localDragY.value
+                                            val pull = pullDownProgressProvider()
+                                            val hold = holdProgressProvider()
+                                            val dx = dragOffsetXProvider()
+                                            val dy = dragOffsetYProvider()
                                             val downFrac = (dy.coerceAtLeast(0f) / 42f).coerceIn(0f, 1f)
                                             val boost = pressScaleState.value * (1f + pull * 0.14f + hold * 0.13f)
                                             transformOrigin = TransformOrigin(0.5f, 0f)
@@ -1424,7 +1339,7 @@ fun IslandOverlayRoot(
                     Text(
                         text = when {
                             state.tiltRotateUi.isLockedLandscape -> "Unlock rotation"
-                            state.tiltRotateUi.isVerifyingRotation -> "Lock rotation"
+                            state.tiltRotateUi.isRotatingAwaitingLock -> "Lock rotation"
                             else -> "Rotate"
                         },
                         color = Color.White,
@@ -1606,7 +1521,7 @@ private fun activityAccent(
     is IslandActivity.Alert -> when (activity.kind) {
         AlertKind.LOW_BATTERY -> IslandColors.AccentRed
         AlertKind.EARBUDS_BATTERY, AlertKind.BLUETOOTH_CONNECTED -> IslandColors.AccentCyan
-        AlertKind.RINGER_MODE, AlertKind.DATA_USAGE_WARNING -> IslandColors.AccentAmber
+        AlertKind.RINGER_MODE -> IslandColors.AccentAmber
         AlertKind.FOCUS_CYCLE_DONE -> IslandColors.AccentGreen
         else -> defaultAccent
     }
@@ -1930,19 +1845,6 @@ private fun IdleWidgetSlot(
         IdleWidgetType.QUICK_NOTE -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
             Icon(Icons.Filled.Edit, contentDescription = "Quick note", tint = IslandColors.AccentLime, modifier = Modifier.size(12.dp))
             Text("Note", color = IslandColors.TextSecondary, fontSize = 11.sp, maxLines = 1)
-        }
-        IdleWidgetType.DATA_USAGE -> {
-            val totalBytes = remember(nowMs) {
-                (TrafficStats.getTotalRxBytes().coerceAtLeast(0L) + TrafficStats.getTotalTxBytes().coerceAtLeast(0L))
-            }
-            val app = context.applicationContext as? DynamicIslandApp
-            val dayKey = remember(nowMs) { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs)) }
-            val label = remember(totalBytes, dayKey) {
-                val cfg = app?.settingsRepository?.settingsState?.value ?: IslandSettings()
-                val snap = com.example.system.SettingsRepository.computeDailyDataUsage(totalBytes, dayKey, cfg)
-                com.example.system.SettingsRepository.formatDataUsage(snap.usedMb)
-            }
-            Text(label, color = IslandColors.AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
     }
 }
@@ -2659,7 +2561,6 @@ private fun CompactLeftGlyph(
                 AlertKind.LOW_BATTERY -> Icons.Filled.BatteryAlert
                 AlertKind.EARBUDS_BATTERY -> Icons.Filled.Headphones
                 AlertKind.BLUETOOTH_CONNECTED -> Icons.Filled.Bluetooth
-                AlertKind.DATA_USAGE_WARNING -> Icons.Filled.DataUsage
                 AlertKind.FOCUS_CYCLE_DONE -> Icons.Filled.Timer
                 AlertKind.RINGER_MODE -> when (activity.title) {
                     "Silent" -> Icons.Filled.NotificationsOff
@@ -2671,7 +2572,6 @@ private fun CompactLeftGlyph(
             val alertTint = when (activity.kind) {
                 AlertKind.LOW_BATTERY -> IslandColors.AccentRed
                 AlertKind.EARBUDS_BATTERY, AlertKind.BLUETOOTH_CONNECTED -> IslandColors.AccentCyan
-                AlertKind.DATA_USAGE_WARNING -> IslandColors.AccentAmber
                 AlertKind.FOCUS_CYCLE_DONE -> IslandColors.AccentGreen
                 AlertKind.RINGER_MODE -> IslandColors.AccentAmber
                 else -> accentColor
@@ -3241,6 +3141,59 @@ fun LineExpandedPillView(
                             },
                             modifier = Modifier.height(26.dp)
                         )
+                    } else if (!hideTextOnLock) {
+                        val approveAct = activity.actions.firstOrNull { NotificationActionBridge.isApproveAction(it.title) }
+                        val denyAct = activity.actions.firstOrNull { NotificationActionBridge.isDenyAction(it.title) }
+                        if (approveAct != null || denyAct != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.testTag("line_notif_inline_actions")
+                            ) {
+                                if (approveAct != null) {
+                                    LiquidGlassOrbButton(
+                                        onClick = {
+                                            onRequestHaptic()
+                                            val res = NotificationActionBridge.executeAction(approveAct)
+                                            app.islandController.showTransientBanner(
+                                                if (res.success) "✓ Approved" else "Open app to act"
+                                            )
+                                            if (res.success) {
+                                                app.islandController.dismissNotificationById(activity.id)
+                                                app.islandController.collapse()
+                                            }
+                                        },
+                                        sizeDp = 26f,
+                                        accentColor = IslandColors.AccentGreen,
+                                        highlighted = true,
+                                        modifier = Modifier.testTag("line_notif_approve_btn")
+                                    ) {
+                                        Icon(Icons.Filled.Check, contentDescription = approveAct.title, tint = Color.White, modifier = Modifier.size(14.dp))
+                                    }
+                                }
+                                if (denyAct != null) {
+                                    LiquidGlassOrbButton(
+                                        onClick = {
+                                            onRequestHaptic()
+                                            val res = NotificationActionBridge.executeAction(denyAct)
+                                            app.islandController.showTransientBanner(
+                                                if (res.success) "✕ Denied" else "Open app to act"
+                                            )
+                                            if (res.success) {
+                                                app.islandController.dismissNotificationById(activity.id)
+                                                app.islandController.collapse()
+                                            }
+                                        },
+                                        sizeDp = 26f,
+                                        accentColor = IslandColors.AccentRed,
+                                        highlighted = true,
+                                        modifier = Modifier.testTag("line_notif_deny_btn")
+                                    ) {
+                                        Icon(Icons.Filled.Close, contentDescription = denyAct.title, tint = Color.White, modifier = Modifier.size(14.dp))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 is IslandActivity.Charging -> {
@@ -3360,7 +3313,11 @@ fun MediumPillView(
     val solidDark = effectivePillStyle == PillStyle.BLACK
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
-    val shape = RoundedCornerShape(IslandColors.MediumOuterRadius)
+    val mediumCornerDp = (settings.expandedCornerRadiusDp.coerceIn(
+        com.example.system.SettingsRepository.MIN_EXPANDED_CORNER_RADIUS_DP,
+        com.example.system.SettingsRepository.MAX_EXPANDED_CORNER_RADIUS_DP
+    ) * 0.88f).coerceIn(16f, 36f)
+    val shape = RoundedCornerShape(mediumCornerDp.dp)
     val boundedMaxW = remember(exclusionZone.screenWidthPx, exclusionZone.density) {
         DeadZoneGeometry.boundedCardWidthDp(
             screenWidthPx = exclusionZone.screenWidthPx,
@@ -3436,18 +3393,12 @@ fun MediumPillView(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            val badgeLabel = when (primary) {
-                is IslandActivity.Music -> mediaState.appLabel.ifBlank { "Now Playing" }
-                is IslandActivity.Timer -> "Timer"
-                is IslandActivity.Charging -> "Charging"
-                is IslandActivity.NotificationPreview -> primary.appName.ifBlank { "Notification" }
-                is IslandActivity.DownloadProgress -> primary.appName.ifBlank { "Download" }
-                is IslandActivity.ScreenRecording -> "Recording"
-                is IslandActivity.CalendarEvent -> "Calendar"
-                is IslandActivity.Volume -> primary.outputLabel
-                is IslandActivity.Alert -> primary.title
-                else -> state.activeTab.title
-            }
+            val badgeLabel = resolveMediumHeaderBadgeLabel(
+                primary = primary,
+                mediaAppLabel = mediaState.appLabel,
+                state = state,
+                nowClockLabel = remember { SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()) }
+            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -4573,67 +4524,262 @@ fun MediumPillView(
                 }
 
                 else -> {
-                    // Quick Modules Grid in batch-3 frosted liquid squircles (matching new-08-tools style)
+                    // §2 Live Home for MEDIUM no-activity state (170..240 dp tall, clean at 393 dp)
+                    val liveHomeNowMs = remember { System.currentTimeMillis() }
+                    val clockText = remember(liveHomeNowMs) {
+                        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(liveHomeNowMs))
+                    }
+                    val dateText = remember(liveHomeNowMs) {
+                        SimpleDateFormat("EEE, d MMM", Locale.getDefault()).format(Date(liveHomeNowMs))
+                    }
+                    val batPct = state.batteryLevelPercent.coerceIn(0, 100)
+                    val liveMoment = resolveIdleLiveMomentLabel(state)
+                    val batColor = liveMoment?.second
+                        ?: if (batPct in 1..19) IslandColors.AccentRed else IslandColors.AccentGreen
+                    val batLabel = liveMoment?.first ?: if (batPct > 0) "$batPct%" else "--%"
+                    val nextAlarmLabel = remember(liveHomeNowMs) {
+                        val am = context.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager
+                        val trig = runCatching { am?.nextAlarmClock?.triggerTime }.getOrNull()
+                        if (trig != null && trig > 0L) {
+                            SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(trig))
+                        } else null
+                    }
+                    val latestNotif = state.notificationsHistory.firstOrNull()
+                    val hero = resolveMediumLiveHero(
+                        alertSubtitle = (primary as? IslandActivity.Alert)?.subtitle,
+                        mediaTitle = mediaState.title,
+                        mediaArtist = mediaState.artist,
+                        hasMediaSession = mediaState.hasActiveSession && mediaState.title.isNotBlank(),
+                        isTimerActive = timerState.isRunning || timerState.remainingMs > 0L,
+                        timerRemainingLabel = TimerEngine.formatDuration(timerState.remainingMs),
+                        isFocusMode = timerState.isFocusMode,
+                        latestNotifApp = latestNotif?.appName,
+                        latestNotifText = latestNotif?.text?.ifBlank { latestNotif.title },
+                        nextAlarmLabel = nextAlarmLabel
+                    )
+
                     Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("medium_live_home"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(
-                            text = (primary as? IslandActivity.Alert)?.subtitle?.ifBlank { "Tap a module or Full for controls" }
-                                ?: "Quick Modules",
-                            color = Color.White.copy(alpha = 0.84f),
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        // 1. Live status row: tabular HH:MM clock + date + battery chip
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceEvenly
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Text(
+                                    text = clockText,
+                                    style = TextStyle(
+                                        color = Color.White,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    maxLines = 1,
+                                    modifier = Modifier.testTag("medium_live_clock")
+                                )
+                                Text(
+                                    text = dateText,
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(batColor.copy(alpha = 0.18f))
+                                    .border(0.75.dp, batColor.copy(alpha = 0.52f), CircleShape)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    .testTag("medium_live_battery_chip")
+                            ) {
+                                if (state.isBatteryCharging) {
+                                    Icon(Icons.Filled.Bolt, contentDescription = "Charging", tint = batColor, modifier = Modifier.size(12.dp))
+                                }
+                                Text(
+                                    text = batLabel,
+                                    style = TextStyle(
+                                        color = batColor,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        // 2. Single priority live hero row (now-playing -> timer -> notif -> alarm -> PixelMusic fallback)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (solidDark) Color(0xFF1D2029) else Color(0x1EFFFFFF))
+                                .border(0.75.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(14.dp))
+                                .clickable {
+                                    onRequestHaptic()
+                                    when (hero.kind) {
+                                        MediumLiveHeroKind.MUSIC, MediumLiveHeroKind.FALLBACK -> {
+                                            val pm = context.packageManager
+                                            val launch = runCatching { pm.getLaunchIntentForPackage("com.unshoo.pixelmusic") }.getOrNull()
+                                            if (hero.kind == MediumLiveHeroKind.FALLBACK && launch != null) {
+                                                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                runCatching { context.startActivity(launch) }
+                                                app.islandController.collapse()
+                                            } else {
+                                                app.islandController.expand(IslandTab.MUSIC)
+                                            }
+                                        }
+                                        MediumLiveHeroKind.TIMER -> app.islandController.expand(IslandTab.TIMER)
+                                        MediumLiveHeroKind.NOTIFICATION -> app.islandController.expand(IslandTab.ALERTS)
+                                        MediumLiveHeroKind.ALARM -> app.islandController.expand(IslandTab.TIMER)
+                                        MediumLiveHeroKind.ALERT -> app.islandController.expand()
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .testTag("medium_live_hero_row")
+                        ) {
+                            val heroIcon = when (hero.kind) {
+                                MediumLiveHeroKind.MUSIC, MediumLiveHeroKind.FALLBACK -> Icons.Filled.MusicNote
+                                MediumLiveHeroKind.TIMER -> Icons.Filled.Timer
+                                MediumLiveHeroKind.NOTIFICATION, MediumLiveHeroKind.ALERT -> Icons.Filled.Notifications
+                                MediumLiveHeroKind.ALARM -> Icons.Filled.Alarm
+                            }
+                            val heroTint = when (hero.kind) {
+                                MediumLiveHeroKind.MUSIC, MediumLiveHeroKind.FALLBACK -> musicAccent
+                                MediumLiveHeroKind.TIMER -> IslandColors.AccentRed
+                                MediumLiveHeroKind.NOTIFICATION, MediumLiveHeroKind.ALERT -> accentColor
+                                MediumLiveHeroKind.ALARM -> IslandColors.AccentAmber
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(heroTint.copy(alpha = 0.22f))
+                            ) {
+                                Icon(heroIcon, contentDescription = null, tint = heroTint, modifier = Modifier.size(16.dp))
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = hero.title,
+                                    style = TextStyle(
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFeatureSettings = if (hero.kind == MediumLiveHeroKind.TIMER || hero.kind == MediumLiveHeroKind.ALARM) "tnum" else null
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (hero.subtitle.isNotBlank()) {
+                                    Text(
+                                        text = hero.subtitle,
+                                        color = Color.White.copy(alpha = 0.72f),
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (hero.kind == MediumLiveHeroKind.MUSIC) {
+                                LiquidGlassOrbButton(
+                                    onClick = {
+                                        onRequestHaptic()
+                                        app.mediaHub.togglePlayPause()
+                                    },
+                                    sizeDp = 32f,
+                                    accentColor = musicAccent,
+                                    highlighted = mediaState.isPlaying,
+                                    solidDark = solidDark
+                                ) {
+                                    Icon(
+                                        imageVector = if (mediaState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                        contentDescription = "Play pause",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            } else if (hero.kind == MediumLiveHeroKind.TIMER) {
+                                LiquidGlassOrbButton(
+                                    onClick = {
+                                        onRequestHaptic()
+                                        if (timerState.isRunning) app.timerEngine.pauseTimer() else app.timerEngine.resumeTimer()
+                                    },
+                                    sizeDp = 32f,
+                                    accentColor = IslandColors.AccentRed,
+                                    highlighted = timerState.isRunning,
+                                    solidDark = solidDark
+                                ) {
+                                    Icon(
+                                        imageVector = if (timerState.isRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                        contentDescription = "Toggle timer",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        // 3. Compact Quick Modules row: 5 tiles (40dp icons, >=11sp labels, >=44dp tap targets)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             settings.enabledTabs.filter { settings.isTabMasterEnabled(it) }.take(5).forEach { tab ->
-                                val selectedTab = tab == state.activeTab
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
                                     modifier = Modifier
-                                        .widthIn(min = 54.dp)
-                                        .clip(RoundedCornerShape(16.dp))
+                                        .weight(1f)
+                                        .heightIn(min = 52.dp)
+                                        .clip(RoundedCornerShape(13.dp))
                                         .clickable {
                                             onRequestHaptic()
                                             app.islandController.expand(tab)
                                         }
-                                        .padding(vertical = 3.dp)
+                                        .padding(vertical = 2.dp)
+                                        .testTag("medium_quick_${tab.name.lowercase()}")
                                 ) {
                                     Box(
                                         contentAlignment = Alignment.Center,
                                         modifier = Modifier
-                                            .size(46.dp)
-                                            .clip(RoundedCornerShape(15.dp))
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(13.dp))
                                             .background(
-                                                when {
-                                                    selectedTab -> Brush.linearGradient(listOf(accentColor.copy(alpha = 0.88f), accentColor.copy(alpha = 0.44f)))
-                                                    solidDark -> Brush.verticalGradient(listOf(Color(0xFF252832), Color(0xFF191B22)))
-                                                    else -> Brush.verticalGradient(listOf(Color(0x2CFFFFFF), Color(0x16121622)))
-                                                }
+                                                if (solidDark) Brush.verticalGradient(listOf(Color(0xFF252832), Color(0xFF191B22)))
+                                                else Brush.verticalGradient(listOf(Color(0x2CFFFFFF), Color(0x16121622)))
                                             )
                                             .border(
-                                                width = 0.9.dp,
+                                                width = 0.85.dp,
                                                 brush = Brush.linearGradient(
-                                                    colors = if (selectedTab) listOf(Color.White.copy(alpha = 0.56f), accentColor.copy(alpha = 0.85f))
-                                                    else listOf(Color.White.copy(alpha = 0.34f), accentColor.copy(alpha = 0.24f))
+                                                    colors = listOf(Color.White.copy(alpha = 0.34f), accentColor.copy(alpha = 0.24f))
                                                 ),
-                                                shape = RoundedCornerShape(15.dp)
+                                                shape = RoundedCornerShape(13.dp)
                                             )
                                     ) {
-                                        Icon(tabIcon(tab), contentDescription = tab.title, tint = Color.White, modifier = Modifier.size(20.dp))
+                                        Icon(tabIcon(tab), contentDescription = tab.title, tint = Color.White, modifier = Modifier.size(18.dp))
                                     }
                                     Text(
                                         text = tab.title,
-                                        color = if (selectedTab) Color.White else Color.White.copy(alpha = 0.80f),
+                                        color = Color.White.copy(alpha = 0.84f),
                                         fontSize = 11.sp,
-                                        fontWeight = if (selectedTab) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -4697,7 +4843,11 @@ fun ExpandedIslandCard(
 
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
-    val cardShape = RoundedCornerShape(IslandColors.ExpandedOuterRadius)
+    val cardCornerDp = settings.expandedCornerRadiusDp.coerceIn(
+        com.example.system.SettingsRepository.MIN_EXPANDED_CORNER_RADIUS_DP,
+        com.example.system.SettingsRepository.MAX_EXPANDED_CORNER_RADIUS_DP
+    )
+    val cardShape = RoundedCornerShape(cardCornerDp.dp)
     val useGlassSurface = effectivePillStyle != PillStyle.BLACK
     val solidSurface = !useGlassSurface
     val tabAccent = stageAccentForTab(state.activeTab, accentColor, musicAccent)
@@ -5483,13 +5633,99 @@ internal fun computeRingArcStretch(dragX: Float, dragY: Float): Pair<Float, Floa
 internal fun shouldHideCompactPillForOcr(state: IslandState): Boolean =
     state.isSelectModeActive || state.ocrSelection != null
 
+internal const val STAGE_RETURN_TO_PILL_DELAY_MS = 220
+
+internal enum class MediumLiveHeroKind {
+    MUSIC,
+    TIMER,
+    NOTIFICATION,
+    ALARM,
+    ALERT,
+    FALLBACK
+}
+
+internal data class MediumLiveHero(
+    val kind: MediumLiveHeroKind,
+    val title: String,
+    val subtitle: String
+)
+
+internal fun resolveMediumLiveHero(
+    alertSubtitle: String?,
+    mediaTitle: String,
+    mediaArtist: String,
+    hasMediaSession: Boolean,
+    isTimerActive: Boolean,
+    timerRemainingLabel: String,
+    isFocusMode: Boolean,
+    latestNotifApp: String?,
+    latestNotifText: String?,
+    nextAlarmLabel: String?
+): MediumLiveHero = when {
+    hasMediaSession -> MediumLiveHero(
+        kind = MediumLiveHeroKind.MUSIC,
+        title = mediaTitle,
+        subtitle = mediaArtist.ifBlank { "Now playing" }
+    )
+    isTimerActive -> MediumLiveHero(
+        kind = MediumLiveHeroKind.TIMER,
+        title = timerRemainingLabel,
+        subtitle = if (isFocusMode) "Focus timer" else "Timer running"
+    )
+    !latestNotifApp.isNullOrBlank() && !latestNotifText.isNullOrBlank() -> MediumLiveHero(
+        kind = MediumLiveHeroKind.NOTIFICATION,
+        title = latestNotifApp,
+        subtitle = latestNotifText
+    )
+    !nextAlarmLabel.isNullOrBlank() -> MediumLiveHero(
+        kind = MediumLiveHeroKind.ALARM,
+        title = "Alarm · $nextAlarmLabel",
+        subtitle = "Next scheduled"
+    )
+    !alertSubtitle.isNullOrBlank() -> MediumLiveHero(
+        kind = MediumLiveHeroKind.ALERT,
+        title = alertSubtitle,
+        subtitle = "Tap Full for controls"
+    )
+    else -> MediumLiveHero(
+        kind = MediumLiveHeroKind.FALLBACK,
+        title = "Nothing playing — Open PixelMusic",
+        subtitle = "Tap to start music"
+    )
+}
+
+/**
+ * S10: MEDIUM header badge shows live activity state or current live status (clock / battery),
+ * never a stale [IslandState.activeTab] name when no primary activity exists.
+ */
+internal fun resolveMediumHeaderBadgeLabel(
+    primary: IslandActivity?,
+    mediaAppLabel: String,
+    state: IslandState,
+    nowClockLabel: String
+): String = when (primary) {
+    is IslandActivity.Music -> mediaAppLabel.ifBlank { "Now Playing" }
+    is IslandActivity.Timer -> "Timer"
+    is IslandActivity.Charging -> "Charging"
+    is IslandActivity.NotificationPreview -> primary.appName.ifBlank { "Notification" }
+    is IslandActivity.DownloadProgress -> primary.appName.ifBlank { "Download" }
+    is IslandActivity.ScreenRecording -> "Recording"
+    is IslandActivity.CalendarEvent -> "Calendar"
+    is IslandActivity.Volume -> primary.outputLabel
+    is IslandActivity.Alert -> primary.title
+    else -> resolveIdleLiveMomentLabel(state)?.first ?: nowClockLabel.ifBlank { "Live" }
+}
+
 internal fun shouldShowIslandEye(settings: IslandSettings, state: IslandState): Boolean =
     settings.islandEyeEnabled &&
         state.mode == IslandMode.IDLE &&
         state.activityQueue.isEmpty() &&
         !state.isSelectModeActive &&
         state.ocrSelection == null &&
-        !state.isCalibrationPreview
+        !state.isCalibrationPreview &&
+        !state.isScreenRecording &&
+        !state.isCapturingOverlayHidden &&
+        state.approvalPrompt == null
 
 /**
  * Transient live-moment micro-chip shown on CAMERA_ONLY idle pill ONLY during

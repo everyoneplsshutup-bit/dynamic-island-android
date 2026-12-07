@@ -184,7 +184,6 @@ class IslandNotificationListener : NotificationListenerService() {
         }
 
         if (title.isEmpty() && text.isEmpty()) return
-
         val isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0
 
         // Ajitpal no-flicker rule: skip identical re-posts before hitting DB or controller
@@ -279,16 +278,12 @@ class IslandNotificationListener : NotificationListenerService() {
                     text = resolvedText,
                     category = notification.category ?: "",
                     isOtp = isOtp,
-                    isAlerting = isAlertingNotif,
-                    appName = appName
+                    isAlerting = isAlertingNotif
                 ),
                 antiSpamEnabled = settings.antiSpamEnabled,
                 neverSuppressPackages = settings.neverSuppressPackages
             )
-            app.islandController.updateSuppressedLastHour(
-                count = app.spamSuppressionEngine.suppressedCountLastHour(),
-                perApp = app.spamSuppressionEngine.suppressedPerAppLastHour()
-            )
+            app.islandController.updateSuppressedLastHour(app.spamSuppressionEngine.suppressedCountLastHour())
 
             if (spamDecision.shouldSuppress && !spamDecision.isFirstTriggerOfBurst) {
                 app.database.notificationDao().insert(

@@ -228,10 +228,11 @@ object TierAAccessibilityReader {
             tapX = tapX,
             tapY = tapY
         )
+        val (blockStart, blockEnd) = findParagraphCharRange(text, wordStart, wordEnd)
 
         val setSelectionArgs = Bundle().apply {
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, wordStart)
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, wordEnd)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, blockStart)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, blockEnd)
         }
 
         val actionAccepted = runCatching {
@@ -251,7 +252,7 @@ object TierAAccessibilityReader {
         val (copyStart, copyEnd) = if (selStart >= 0 && selEnd > selStart && selEnd <= text.length) {
             selStart to selEnd
         } else {
-            wordStart to wordEnd
+            blockStart to blockEnd
         }
 
         val slice = text.substring(copyStart.coerceIn(0, text.length), copyEnd.coerceIn(0, text.length)).trim()
@@ -441,6 +442,42 @@ object TierAAccessibilityReader {
             e++
         }
         return s to e
+    }
+
+    /**
+     * Expands a tapped character range [anchorStart, anchorEnd) to the full
+     * containing paragraph/block bounded by blank lines (\n\n) or text edges,
+     * keeping single-line wrapped sentences together while respecting paragraph breaks.
+     */
+    internal fun findParagraphCharRange(
+        text: String,
+        anchorStart: Int,
+        anchorEnd: Int
+    ): Pair<Int, Int> {
+        if (text.isEmpty()) return 0 to 0
+        val safeStart = anchorStart.coerceIn(0, text.length)
+        val safeEnd = anchorEnd.coerceIn(safeStart, text.length)
+
+        var s = safeStart
+        while (s > 0) {
+            if (text[s - 1] == '\n') {
+                // Stop at paragraph break (blank line or double newline) or single newline separating blocks
+                var prev = s - 2
+                while (prev >= 0 && (text[prev] == ' ' || text[prev] == '\t' || text[prev] == '\r')) prev--
+                if (prev < 0 || text[prev] == '\n') break
+                // Also stop on explicit newline boundary between distinct lines if separated by \r\n\r\n
+                break
+            }
+            s--
+        }
+        var e = safeEnd
+        while (e < text.length) {
+            if (text[e] == '\n') break
+            e++
+        }
+        while (s < e && text[s].isWhitespace()) s++
+        while (e > s && text[e - 1].isWhitespace()) e--
+        return if (e > s) s to e else safeStart to safeEnd
     }
 
     private fun isSensitiveOrPassword(node: AccessibilityNodeInfo): Boolean {

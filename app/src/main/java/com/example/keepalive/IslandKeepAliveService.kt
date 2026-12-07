@@ -82,7 +82,6 @@ class IslandKeepAliveService : Service() {
     private var latestKeepAwake: Boolean = false
     private var landscapeDebounceJob: Job? = null
     private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
-    private var lastZoneMeasureSig: String = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -101,8 +100,8 @@ class IslandKeepAliveService : Service() {
 
         ensureFallbackHostInitialized()
         registerDisplayListener()
-        startFallbackOverlayLoop()
         startMonitor()
+        startFallbackOverlayLoop()
         return START_STICKY
     }
 
@@ -111,36 +110,9 @@ class IslandKeepAliveService : Service() {
         scheduleLandscapeSync()
     }
 
-    private fun measureDisplayExclusionZone(settings: IslandSettings, force: Boolean = false): ExclusionZone {
-        val cfg = resources.configuration
-        val sig = "${cfg.orientation}:${settings.cutoutXOffsetDp}:${settings.cutoutYOffsetDp}:${settings.cutoutWidthDp}:${settings.cutoutHeightDp}:${settings.cutoutCornerRadiusDp}:${settings.idleRingDiameterDp}"
-        val cached = localExclusionZone.value
-        if (!force && cached != null && lastZoneMeasureSig == sig) {
-            return cached
-        }
-        lastZoneMeasureSig = sig
-        val dm = getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager
-        val display = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
-        val uiCtx = if (display != null) {
-            val dispCtx = createDisplayContext(display)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                runCatching {
-                    dispCtx.createWindowContext(android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
-                }.getOrDefault(dispCtx)
-            } else {
-                dispCtx
-            }
-        } else {
-            this
-        }
-        return DeadZoneGeometry.measureLive(uiCtx, settings)
-    }
-
-    private fun isLandscapeBlocked(settings: IslandSettings, state: IslandState, forceMeasure: Boolean = false): Boolean {
-        val zone = measureDisplayExclusionZone(settings, force = forceMeasure)
-        if (localExclusionZone.value != zone) {
-            localExclusionZone.value = zone
-        }
+    private fun isLandscapeBlocked(settings: IslandSettings, state: IslandState): Boolean {
+        val zone = DeadZoneGeometry.measureLive(this, settings)
+        localExclusionZone.value = zone
         return settings.hideInLandscape && zone.isLandscape && !state.isCalibrationPreview
     }
 
@@ -149,7 +121,7 @@ class IslandKeepAliveService : Service() {
         landscapeDebounceJob?.cancel()
         landscapeDebounceJob = scope.launch {
             delay(300L)
-            val blocked = isLandscapeBlocked(latestSettings, latestState, forceMeasure = true)
+            val blocked = isLandscapeBlocked(latestSettings, latestState)
             val wasHidden = latestState.isLandscapeHidden
             app.islandController.setLandscapeHidden(blocked)
             if (blocked) {
@@ -226,7 +198,7 @@ class IslandKeepAliveService : Service() {
             launch {
                 combine(
                     IslandService.isHostingOverlay,
-                    app.settingsRepository.settingsState
+                    app.settingsRepository.settingsFlow
                 ) { accHosting, settings ->
                     accHosting to settings
                 }.collectLatest { (accHosting, settings) ->
@@ -285,10 +257,8 @@ class IslandKeepAliveService : Service() {
             launch {
                 app.islandController.state.collectLatest { state ->
                     latestState = state
-                    val zone = localExclusionZone.value ?: measureDisplayExclusionZone(latestSettings)
-                    val blocked = latestSettings.hideInLandscape && zone.isLandscape && !state.isCalibrationPreview
-                    if (!blocked) {
-                        fallbackHost?.updateLayout(state, latestSettings, latestKeepAwake, zone)
+                    if (!isLandscapeBlocked(latestSettings, state)) {
+                        fallbackHost?.updateLayout(state, latestSettings, latestKeepAwake, localExclusionZone.value)
                     }
                 }
             }
@@ -305,24 +275,24 @@ class IslandKeepAliveService : Service() {
     }
 
     private fun startMonitor() {
-        if (monitorJob?.isActive == true) return
+        monitorJob?.cancel()
         monitorJob = scope.launch {
             val app = applicationContext as? DynamicIslandApp ?: return@launch
             var alerted = false
             while (isActive) {
                 val active = IslandService.isRunning.value
-                val settings = app.settingsRepository.settingsState.value
+                val settings = app.settingsRepository.settingsFlow.first()
                 latestSettings = settings
                 val wasEnabled = settings.accessibilityWasEnabled
                 val accHosting = IslandService.isHostingOverlay.value
                 val host = fallbackHost
                 val blockedByLandscape = isLandscapeBlocked(settings, latestState)
 
-                if (overlaySyncJob?.isActive != true &&
-                    host != null && !accHosting && settings.islandEnabled && !blockedByLandscape &&
+                if (host != null && !accHosting && settings.islandEnabled && !blockedByLandscape &&
                     Settings.canDrawOverlays(this@IslandKeepAliveService)
                 ) {
                     if (!host.isAttached.value) {
+                        localExclusionZone.value = DeadZoneGeometry.measureLive(this@IslandKeepAliveService, settings)
                         val ok = host.attach(app, settings, latestState, latestKeepAwake)
                         _isFallbackHosting.value = ok
                     }

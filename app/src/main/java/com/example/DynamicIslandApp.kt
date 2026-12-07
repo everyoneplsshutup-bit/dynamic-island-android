@@ -86,7 +86,14 @@ class DynamicIslandApp : Application() {
         settingsRepository = SettingsRepository(this)
         soundManager = IslandSoundManager(this, settingsRepository)
         database = AppDatabase.getInstance(this)
-        islandController = IslandController(onSoundEvent = { event -> soundManager.playWithHaptic(event) })
+        islandController = IslandController(
+            onSoundEvent = { event -> soundManager.playWithHaptic(event) },
+            onBeforeOpenFromIdle = {
+                if (::liveBackdropManager.isInitialized) {
+                    liveBackdropManager.requestPreMorphCaptureIfNeeded()
+                }
+            }
+        )
         timerEngine = TimerEngine(this, islandController, settingsRepository, onTimerCompletedSound = { soundManager.playTimerDone() })
         batteryMonitor = BatteryMonitor(
             context = this,
@@ -124,12 +131,14 @@ class DynamicIslandApp : Application() {
         batteryMonitor.start()
         privacyOpsMonitor.start()
         audioSystemMonitor.start()
+        calendarMonitor.start()
+        publishDirectShareShortcuts()
 
         appScope.launch {
-            calendarMonitor.start()
-            publishDirectShareShortcuts()
             vaultManager.processExpirations()
-            database.taskDao().deleteCompletedOlderThan(System.currentTimeMillis() - 24L * 60L * 60L * 1000L)
+            runCatching {
+                database.taskDao().deleteCompletedOlderThan(System.currentTimeMillis() - 86_400_000L)
+            }
         }
         appScope.launch(Dispatchers.Main.immediate) {
             calendarMonitor.upcomingEvent.collect { event ->
@@ -141,29 +150,20 @@ class DynamicIslandApp : Application() {
                 islandController.updateTiltRotateState(tiltState)
             }
         }
-        appScope.launch(Dispatchers.Main.immediate) {
-            islandController.state.collect { s ->
-                liveBackdropManager.setDeviceLocked(s.isDeviceLocked)
-                val isPureIdle = s.mode == com.example.island.IslandMode.IDLE &&
-                    !s.isFlashlightCardOpen &&
-                    s.approvalPrompt == null &&
-                    s.ocrSelection == null &&
-                    !s.isCalibrationPreview
-                if (isPureIdle) {
-                    liveBackdropManager.onPanelClosed()
-                } else {
-                    liveBackdropManager.onPanelOpened()
-                }
-            }
-        }
         appScope.launch {
             settingsRepository.settingsFlow.collect { s ->
-                if (s.liveBackdropDeclined) {
-                    liveBackdropManager.onConsentDeclined()
-                }
                 calendarMonitor.setEnabled(
                     s.calendarEventsEnabled && s.eventConfig(com.example.system.EventKind.CALENDAR).enabled
                 )
+                val liquidAllowed = s.pillStyle == com.example.system.PillStyle.LIQUID_GLASS &&
+                    !s.reduceGlass &&
+                    !s.solidFallback
+                if (!liquidAllowed) {
+                    liveBackdropManager.onProjectionSessionStopped("Liquid Glass disabled")
+                    runCatching {
+                        stopService(android.content.Intent(this@DynamicIslandApp, com.example.ocr.MediaProjectionCaptureService::class.java))
+                    }
+                }
             }
         }
     }

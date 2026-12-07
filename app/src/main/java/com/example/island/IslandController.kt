@@ -13,7 +13,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
 /**
  * Single source of truth for the Dynamic Island StateFlow<IslandState>.
@@ -21,7 +20,7 @@ import kotlin.math.roundToInt
  */
 class IslandController(
     private val onSoundEvent: (IslandSoundEvent) -> Unit = {},
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val onBeforeOpenFromIdle: () -> Unit = {}
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -32,7 +31,6 @@ class IslandController(
     private var transientCollapseJob: Job? = null
     private var bannerClearJob: Job? = null
     private var undoClearJob: Job? = null
-    private var otpExpiryJob: Job? = null
 
     private var activeDwellActivityId: String? = null
     private var activeDwellTotalMs: Long = 0L
@@ -46,6 +44,9 @@ class IslandController(
         autoDismissMs: Long? = null,
         autoExpandToFull: Boolean = false
     ) {
+        if ((autoShowCompact || autoExpandToFull) && _state.value.mode == IslandMode.IDLE) {
+            onBeforeOpenFromIdle()
+        }
         var expandedNow = false
         var actuallyChanged = false
         _state.update { current ->
@@ -151,62 +152,6 @@ class IslandController(
         if (autoDismissMs != null && autoDismissMs > 0L) {
             startDwellTimer(activity.id, autoDismissMs)
         }
-
-        if (activity is IslandActivity.NotificationPreview && activity.otpExpiresAtMs > 0L && (!activity.otpCode.isNullOrBlank() || activity.isOtpRedacted)) {
-            scheduleOtpExpiry(activity.id, activity.otpExpiresAtMs)
-        } else if (activity is IslandActivity.NotificationPreview && activity.otpExpiresAtMs == 0L) {
-            otpExpiryJob?.cancel()
-            otpExpiryJob = null
-        }
-    }
-
-    private fun scheduleOtpExpiry(notifId: String, expiresAtMs: Long) {
-        otpExpiryJob?.cancel()
-        val delayMs = (expiresAtMs - clockMs()).coerceAtLeast(0L)
-        otpExpiryJob = scope.launch {
-            delay(delayMs)
-            expireOtp(notifId)
-        }
-    }
-
-    fun expireOtp(notifId: String) {
-        otpExpiryJob?.cancel()
-        otpExpiryJob = null
-        var shouldCollapse = false
-        _state.update { current ->
-            val primaryIsTarget = current.primaryActivity?.id == notifId
-            val updatedQueue = current.activityQueue.filterNot { it.id == notifId }
-            val updatedHistory = current.notificationsHistory.map { item ->
-                if (item.id == notifId) {
-                    item.copy(
-                        otpCode = null,
-                        otpExpiresAtMs = 0L,
-                        isOtpRedacted = false
-                    )
-                } else item
-            }
-            if (primaryIsTarget && updatedQueue.isEmpty() && current.mode != IslandMode.IDLE) {
-                shouldCollapse = true
-                dwellPauseReasons.remove(DwellPauseReason.EXPANDED)
-            }
-            val nextMode = when {
-                shouldCollapse -> IslandMode.IDLE
-                updatedQueue.size >= 2 && (current.mode == IslandMode.COMPACT || current.mode == IslandMode.SPLIT) -> IslandMode.SPLIT
-                updatedQueue.size == 1 && current.mode == IslandMode.SPLIT -> IslandMode.COMPACT
-                updatedQueue.isEmpty() && (current.mode == IslandMode.COMPACT || current.mode == IslandMode.SPLIT || current.mode == IslandMode.LINE || current.mode == IslandMode.MEDIUM) -> IslandMode.IDLE
-                else -> current.mode
-            }
-            current.copy(
-                mode = nextMode,
-                activityQueue = updatedQueue,
-                notificationsHistory = updatedHistory,
-                promotedPrimaryId = if (current.promotedPrimaryId == notifId) null else current.promotedPrimaryId,
-                isMoreRowOpen = if (nextMode == IslandMode.IDLE) false else current.isMoreRowOpen
-            )
-        }
-        if (shouldCollapse) {
-            onSoundEvent(IslandSoundEvent.COLLAPSE)
-        }
     }
 
     private fun startDwellTimer(activityId: String, durationMs: Long) {
@@ -305,10 +250,17 @@ class IslandController(
 
     fun openFromPill(twoStageOpen: Boolean, tab: IslandTab? = null) {
         val currentMode = _state.value.mode
-        when {
-            twoStageOpen && currentMode == IslandMode.IDLE -> expandToMedium(tab)
-            twoStageOpen && (currentMode == IslandMode.COMPACT || currentMode == IslandMode.SPLIT) -> expandToLine(tab)
-            else -> expand(tab)
+        if (currentMode == IslandMode.IDLE) {
+            onBeforeOpenFromIdle()
+        }
+        if (twoStageOpen) {
+            when (currentMode) {
+                IslandMode.IDLE -> expandToMedium(tab)
+                IslandMode.COMPACT, IslandMode.SPLIT -> expandToLine(tab)
+                else -> expand(tab)
+            }
+        } else {
+            expand(tab)
         }
     }
 
@@ -377,7 +329,15 @@ class IslandController(
         }
     }
 
+    var lastCloseTimestampMs: Long = 0L
+        private set
+
+    fun setCapturingOverlayHidden(hidden: Boolean) {
+        _state.update { it.copy(isCapturingOverlayHidden = hidden) }
+    }
+
     fun collapse() {
+        lastCloseTimestampMs = System.currentTimeMillis()
         val wasOpen = _state.value.mode == IslandMode.EXPANDED ||
             _state.value.mode == IslandMode.MEDIUM ||
             _state.value.mode == IslandMode.LINE
@@ -402,6 +362,7 @@ class IslandController(
     }
 
     fun collapseToIdle() {
+        lastCloseTimestampMs = System.currentTimeMillis()
         setDwellPaused(DwellPauseReason.EXPANDED, false)
         _state.update { current ->
             current.copy(
@@ -808,13 +769,42 @@ class IslandController(
         }
     }
 
-    fun updateSuppressedLastHour(
-        count: Int,
-        perApp: List<com.example.notifications.AppSuppressionSummary> = _state.value.suppressedPerAppLastHour
-    ) {
+    fun updateSuppressedStats(count: Int, byApp: List<com.example.notifications.AppSuppressionSummary> = emptyList()) {
         _state.update { current ->
-            if (current.suppressedLastHourCount == count && current.suppressedPerAppLastHour == perApp) current
-            else current.copy(suppressedLastHourCount = count, suppressedPerAppLastHour = perApp)
+            current.copy(
+                suppressedLastHourCount = count,
+                suppressedByAppLastHour = byApp
+            )
+        }
+    }
+
+    fun updateSuppressedLastHour(count: Int, perApp: List<com.example.notifications.AppSuppressionSummary> = emptyList()) {
+        updateSuppressedStats(count, perApp)
+    }
+
+    fun expireOtp(activityId: String) {
+        _state.update { current ->
+            val newQueue = current.activityQueue.map { act ->
+                if (act.id == activityId && act is IslandActivity.NotificationPreview) {
+                    act.copy(otpCode = null, otpExpiresAtMs = 0L, isOtpRedacted = false)
+                } else act
+            }
+            val newHist = current.notificationsHistory.map { act ->
+                if (act.id == activityId && act is IslandActivity.NotificationPreview) {
+                    act.copy(otpCode = null, otpExpiresAtMs = 0L, isOtpRedacted = false)
+                } else act
+            }
+            val filteredQueue = newQueue.filterNot { it.id == activityId && it is IslandActivity.NotificationPreview && it.otpCode == null }
+            val nextMode = when {
+                filteredQueue.size >= 2 -> IslandMode.SPLIT
+                filteredQueue.size == 1 -> IslandMode.COMPACT
+                else -> IslandMode.IDLE
+            }
+            current.copy(
+                activityQueue = filteredQueue,
+                notificationsHistory = newHist,
+                mode = if (current.primaryActivity?.id == activityId) nextMode else current.mode
+            )
         }
     }
 
@@ -1019,7 +1009,7 @@ class IslandController(
             a.levelPercent == b.levelPercent && a.isCharging == b.isCharging && a.isFull == b.isFull &&
                 a.pluggedLabel == b.pluggedLabel && a.estimatedMinutesToFull == b.estimatedMinutesToFull &&
                 a.isTrickleCharging == b.isTrickleCharging && a.isEstimatingChargeTime == b.isEstimatingChargeTime &&
-                ((a.wattageWatts?.times(10f))?.roundToInt() == (b.wattageWatts?.times(10f))?.roundToInt())
+                (a.wattageWatts?.toInt() == b.wattageWatts?.toInt())
         a is IslandActivity.NotificationPreview && b is IslandActivity.NotificationPreview ->
             a.packageName == b.packageName && a.appName == b.appName && a.title == b.title && a.text == b.text &&
                 a.channelId == b.channelId && a.otpCode == b.otpCode && a.isOtpRedacted == b.isOtpRedacted &&

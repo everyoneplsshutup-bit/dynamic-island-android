@@ -999,7 +999,7 @@ fun ShelfTabScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val settings by app.settingsRepository.settingsState.collectAsState()
+    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
     val activeItems by app.vaultManager.activeItems.collectAsState(initial = emptyList())
     val trashedItems by app.vaultManager.trashedItems.collectAsState(initial = emptyList())
 

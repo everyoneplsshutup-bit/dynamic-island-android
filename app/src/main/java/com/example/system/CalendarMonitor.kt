@@ -21,7 +21,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.ConcurrentHashMap
 
 data class CalendarEventSnapshot(
     val eventId: Long,
@@ -47,7 +46,7 @@ data class CalendarEventSnapshot(
  * F12 CalendarMonitor:
  * - Queries CalendarContract.Instances for [now, now + 60m] and active ongoing events (DTSTART <= now < DTEND)
  * - Excludes all-day events (ALL_DAY = 0), hidden calendars (VISIBLE = 1), unsynced calendars (SYNC_EVENTS = 1)
- * - Polls every 60s + ContentObserver on CalendarContract.Instances.CONTENT_URI
+ * - Polls every 60s + ContentObserver on CalendarContract.Events.CONTENT_URI
  */
 class CalendarMonitor(
     private val context: Context,
@@ -58,7 +57,7 @@ class CalendarMonitor(
         private const val POLL_INTERVAL_MS = 60_000L
 
         private val MEETING_URL_REGEX = Regex(
-            """https?://(?:meet\.google\.com/[^\s<>()]+|(?:[\w.-]+\.)?zoom\.us/[^\s<>()]+|teams\.(?:microsoft|live)\.com/[^\s<>()]+|(?:[\w.-]+\.)?webex\.com/[^\s<>()]+|meet\.jit\.si/[^\s<>()]+)""",
+            """https?://(?:meet\.google\.com/[^\s<>()]+|(?:[\w.-]+\.)?zoom\.us/j/[^\s<>()]+|teams\.(?:microsoft|live)\.com/[^\s<>()]+|(?:[\w.-]+\.)?webex\.com/[^\s<>()]+|meet\.jit\.si/[^\s<>()]+)""",
             RegexOption.IGNORE_CASE
         )
 
@@ -78,7 +77,7 @@ class CalendarMonitor(
     private val _hasPermission = MutableStateFlow(checkPermission())
     val hasPermission: StateFlow<Boolean> = _hasPermission.asStateFlow()
 
-    private val dismissedEventExpirations = ConcurrentHashMap<Long, Long>()
+    private val dismissedEventEndMs = mutableMapOf<Long, Long>()
     private var enabled = true
     private var pollJob: Job? = null
     private var observerRegistered = false
@@ -126,10 +125,12 @@ class CalendarMonitor(
     }
 
     fun dismissEvent(eventId: Long, endTimeMs: Long? = null) {
-        val expiryMs = endTimeMs
+        val resolvedEndMs = endTimeMs
             ?: _upcomingEvent.value?.takeIf { it.eventId == eventId }?.endTimeMs
             ?: (System.currentTimeMillis() + WINDOW_AHEAD_MS)
-        dismissedEventExpirations[eventId] = expiryMs
+        synchronized(dismissedEventEndMs) {
+            dismissedEventEndMs[eventId] = resolvedEndMs
+        }
         if (_upcomingEvent.value?.eventId == eventId) {
             _upcomingEvent.value = null
             scope.launch { refreshNow() }
@@ -137,13 +138,19 @@ class CalendarMonitor(
     }
 
     fun isEventDismissed(eventId: Long, nowMs: Long = System.currentTimeMillis()): Boolean {
-        pruneExpiredDismissals(nowMs)
-        val expiry = dismissedEventExpirations[eventId] ?: return false
-        return expiry > nowMs
+        return synchronized(dismissedEventEndMs) {
+            pruneExpiredDismissalsLocked(nowMs)
+            dismissedEventEndMs.containsKey(eventId)
+        }
     }
 
-    private fun pruneExpiredDismissals(nowMs: Long) {
-        dismissedEventExpirations.entries.removeIf { it.value <= nowMs }
+    private fun pruneExpiredDismissalsLocked(nowMs: Long) {
+        val it = dismissedEventEndMs.entries.iterator()
+        while (it.hasNext()) {
+            if (it.next().value <= nowMs) {
+                it.remove()
+            }
+        }
     }
 
     fun openEventOrJoin(event: CalendarEventSnapshot): Boolean {
@@ -218,7 +225,6 @@ class CalendarMonitor(
                 val idxLoc = cursor.getColumnIndex(CalendarContract.Instances.EVENT_LOCATION)
                 val idxDesc = cursor.getColumnIndex(CalendarContract.Instances.DESCRIPTION)
 
-                pruneExpiredDismissals(now)
                 while (cursor.moveToNext()) {
                     val eventId = if (idxId >= 0) cursor.getLong(idxId) else continue
                     if (isEventDismissed(eventId, now)) continue

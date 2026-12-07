@@ -21,9 +21,13 @@ data class TiltRotateUiState(
     val visible: Boolean = false,
     val targetRotation: Int = Surface.ROTATION_90,
     val isLockedLandscape: Boolean = false,
-    val statusMessage: String? = null,
-    val isVerifyingRotation: Boolean = false
-)
+    val isRotatingAwaitingLock: Boolean = false,
+    val isInAppLockedLandscape: Boolean = false,
+    val statusMessage: String? = null
+) {
+    val isVerifyingRotation: Boolean
+        get() = isRotatingAwaitingLock
+}
 
 /**
  * 16th Feature — Tilt-to-Rotate Suggestion Chip:
@@ -32,13 +36,10 @@ data class TiltRotateUiState(
  * - Detects tilt 60..120 deg (ROTATION_270) or 240..300 deg (ROTATION_90) held >= 700ms.
  * - Auto-hides after 4000ms or immediately when returned flat/portrait.
  * - Tier A: toggles system auto-rotate ON (Settings.System.ACCELEROMETER_ROTATION = 1) when
- *   Settings.System.canWrite() is true, switches chip label to "Lock rotation", verifies
- *   after 2000ms, and reverts ACCELEROMETER_ROTATION back to 0 ("This app doesn't rotate")
- *   if the foreground screen remains portrait. Tapping "Lock rotation" freezes orientation
- *   by toggling ACCELEROMETER_ROTATION back to 0.
- * - Tier B (in-app fallback only): invokes MainActivity.setRequestedLandscape().
- *   HONESTY NOTE: Activity.setRequestedOrientation() ONLY rotates this app's own Activity window;
- *   an overlay service cannot force third-party foreground apps (YouTube, Chrome, games) to rotate.
+ *   Settings.System.canWrite() is true, shows "Rotating..." for 800ms, offers "Lock rotation"
+ *   second state, verifies orientation after 2000ms and reverts + shows "This app doesn't rotate" if blocked.
+ * - Tier B: when our own MainActivity is in the foreground, uses setRequestedLandscape(...) which
+ *   rotates ONLY our own app's Activity (an overlay cannot force third-party apps to rotate).
  */
 class TiltRotateMonitor(
     private val context: Context,
@@ -50,7 +51,9 @@ class TiltRotateMonitor(
     companion object {
         const val HOLD_DURATION_MS = 700L
         const val AUTO_HIDE_MS = 4_000L
+        const val ROTATING_BANNER_MS = 800L
         const val ROTATION_VERIFY_DELAY_MS = 2_000L
+        const val LOCKED_BANNER_MS = 3_000L
 
         fun classifyTiltTargetRotation(orientationDeg: Int): Int? {
             if (orientationDeg == OrientationEventListener.ORIENTATION_UNKNOWN) return null
@@ -76,6 +79,8 @@ class TiltRotateMonitor(
     private var isPortraitScreen = true
     private var isLandscapeHidden = false
     private var hasActiveOtp = false
+    private var isOwnAppForeground = false
+    private var inAppLandscapeHandler: ((Boolean) -> Unit)? = null
 
     private var pendingTargetRotation: Int? = null
     private var tiltStartedAtMs: Long = 0L
@@ -84,22 +89,32 @@ class TiltRotateMonitor(
     private var statusClearJob: Job? = null
     private var listenerStarted = false
 
-    // Tier B: strictly in-app Activity orientation callback (only affects MainActivity window when foreground)
-    @Volatile
-    private var activityRotateCallback: ((Boolean) -> Unit)? = null
-
-    fun attachActivityFallback(callback: (Boolean) -> Unit) {
-        activityRotateCallback = callback
-    }
-
-    fun detachActivityFallback() {
-        activityRotateCallback = null
-    }
-
     private val orientationListener = object : OrientationEventListener(context) {
         override fun onOrientationChanged(orientation: Int) {
             handleOrientationSample(orientation)
         }
+    }
+
+    /**
+     * Registers MainActivity's Tier B orientation toggle.
+     * Note: setRequestedOrientation() affects ONLY our own MainActivity window, never other apps.
+     */
+    fun setInAppLandscapeHandler(handler: ((Boolean) -> Unit)?) {
+        inAppLandscapeHandler = handler
+    }
+
+    fun attachActivityFallback(handler: (Boolean) -> Unit) {
+        setInAppLandscapeHandler(handler)
+        isOwnAppForeground = true
+    }
+
+    fun detachActivityFallback() {
+        setInAppLandscapeHandler(null)
+        isOwnAppForeground = false
+    }
+
+    fun updateForegroundPackage(packageName: String?) {
+        isOwnAppForeground = packageName == context.packageName
     }
 
     fun updateGuards(
@@ -126,7 +141,7 @@ class TiltRotateMonitor(
         }
 
         if (!shouldListen) {
-            if (!_state.value.isLockedLandscape && !_state.value.isVerifyingRotation) {
+            if (!_state.value.isLockedLandscape && !_state.value.isRotatingAwaitingLock) {
                 clearSuggestion()
             } else if (isLandscapeHidden || hasActiveOtp || !enabled) {
                 _state.value = _state.value.copy(visible = false)
@@ -171,65 +186,78 @@ class TiltRotateMonitor(
 
     fun onRotateChipTapped(): Boolean {
         val current = _state.value
-        val fallbackCb = activityRotateCallback
 
-        // Unlock from landscape (works for both Tier A and Tier B in-app landscape)
+        // Unlock from Tier B (own MainActivity only) or Tier A locked landscape
         if (current.isLockedLandscape) {
             verifyJob?.cancel()
             autoHideJob?.cancel()
-            fallbackCb?.invoke(false)
-            val restored = if (canWriteSettings()) writeAutoRotate(false) else true
+            if (current.isInAppLockedLandscape) {
+                // Tier B: rotates ONLY our own MainActivity back to portrait
+                inAppLandscapeHandler?.invoke(false)
+                _state.value = TiltRotateUiState(
+                    visible = false,
+                    targetRotation = Surface.ROTATION_0,
+                    isLockedLandscape = false,
+                    isInAppLockedLandscape = false,
+                    statusMessage = null
+                )
+                return true
+            }
+            val lockedOff = setSystemAutoRotate(false) && writeUserRotation(Surface.ROTATION_0)
             _state.value = TiltRotateUiState(
                 visible = false,
                 targetRotation = Surface.ROTATION_0,
                 isLockedLandscape = false,
-                isVerifyingRotation = false,
-                statusMessage = if (restored) null else "Couldn't unlock rotation"
+                isRotatingAwaitingLock = false,
+                statusMessage = if (lockedOff) null else "Couldn't unlock rotation"
             )
-            return restored
+            return lockedOff
         }
 
-        // Second tap while auto-rotate is active ("Lock rotation"): freeze current orientation
-        if (current.isVerifyingRotation) {
+        // Second Tier A state: user taps "Lock rotation" to freeze current orientation (auto-rotate OFF)
+        if (current.isRotatingAwaitingLock) {
             verifyJob?.cancel()
             autoHideJob?.cancel()
-            if (canWriteSettings()) {
-                writeAutoRotate(false)
-            }
-            _state.value = current.copy(
+            val frozen = setSystemAutoRotate(false)
+            _state.value = TiltRotateUiState(
                 visible = true,
+                targetRotation = current.targetRotation,
                 isLockedLandscape = true,
-                isVerifyingRotation = false,
+                isRotatingAwaitingLock = false,
+                statusMessage = if (frozen) "Locked in landscape — tap to unlock" else "Couldn't lock rotation"
+            )
+            scheduleStatusClear(LOCKED_BANNER_MS)
+            return frozen
+        }
+
+        // Tier B: when our own MainActivity is foreground, rotate our own Activity directly
+        val tierBHandler = inAppLandscapeHandler
+        if (isOwnAppForeground && tierBHandler != null) {
+            autoHideJob?.cancel()
+            verifyJob?.cancel()
+            // Tier B rotates ONLY our own MainActivity (never external foreground apps)
+            tierBHandler(true)
+            _state.value = TiltRotateUiState(
+                visible = true,
+                targetRotation = current.targetRotation,
+                isLockedLandscape = true,
+                isInAppLockedLandscape = true,
                 statusMessage = "Locked in landscape — tap to unlock"
             )
-            scheduleStatusClear(3_000L)
+            scheduleStatusClear(LOCKED_BANNER_MS)
             return true
         }
 
-        val target = current.targetRotation
-        // Tier B: if app's own Activity is foreground and WRITE_SETTINGS is not granted, rotate our Activity directly
+        // Tier A: toggle system auto-rotate ON so the foreground app rotates if it supports landscape
         if (!canWriteSettings()) {
-            if (fallbackCb != null) {
-                autoHideJob?.cancel()
-                fallbackCb.invoke(true)
-                _state.value = TiltRotateUiState(
-                    visible = true,
-                    targetRotation = target,
-                    isLockedLandscape = true,
-                    isVerifyingRotation = false,
-                    statusMessage = "Locked in landscape — tap to unlock"
-                )
-                scheduleStatusClear(3_000L)
-                return true
-            }
             openWriteSettingsScreen()
             showTransientStatus("Allow Modify system settings")
             return false
         }
 
-        // Tier A: toggle system auto-rotate ON so the foreground app can rotate naturally
-        if (!writeAutoRotate(true)) {
-            showTransientStatus("Couldn't toggle auto-rotate")
+        val target = current.targetRotation
+        if (!setSystemAutoRotate(true)) {
+            showTransientStatus("Couldn't enable auto-rotate")
             return false
         }
 
@@ -238,62 +266,56 @@ class TiltRotateMonitor(
             visible = true,
             targetRotation = target,
             isLockedLandscape = false,
-            isVerifyingRotation = true,
+            isRotatingAwaitingLock = true,
             statusMessage = "Rotating…"
         )
 
         verifyJob?.cancel()
         verifyJob = scope.launch {
-            delay(800L)
-            val afterShortDelay = currentScreenOrientation()
-            if (afterShortDelay == Configuration.ORIENTATION_LANDSCAPE) {
-                writeAutoRotate(false)
-                _state.value = _state.value.copy(
-                    visible = true,
-                    isLockedLandscape = true,
-                    isVerifyingRotation = false,
-                    statusMessage = "Locked in landscape — tap to unlock"
-                )
-                scheduleStatusClear(3_000L)
-                return@launch
+            delay(ROTATING_BANNER_MS)
+            if (_state.value.statusMessage == "Rotating…") {
+                _state.value = _state.value.copy(statusMessage = null)
             }
-
-            delay(ROTATION_VERIFY_DELAY_MS - 800L)
+            delay((ROTATION_VERIFY_DELAY_MS - ROTATING_BANNER_MS).coerceAtLeast(200L))
             val orientation = currentScreenOrientation()
             if (orientation == Configuration.ORIENTATION_PORTRAIT) {
-                // App blocked rotation: revert ACCELEROMETER_ROTATION back to 0
-                writeAutoRotate(false)
+                setSystemAutoRotate(false)
                 _state.value = TiltRotateUiState(
                     visible = false,
                     targetRotation = Surface.ROTATION_0,
                     isLockedLandscape = false,
-                    isVerifyingRotation = false,
+                    isRotatingAwaitingLock = false,
                     statusMessage = "This app doesn't rotate"
                 )
-                scheduleStatusClear()
+                scheduleStatusClear(2_200L)
             } else {
-                writeAutoRotate(false)
-                _state.value = _state.value.copy(
+                setSystemAutoRotate(false)
+                _state.value = TiltRotateUiState(
                     visible = true,
+                    targetRotation = target,
                     isLockedLandscape = true,
-                    isVerifyingRotation = false,
+                    isRotatingAwaitingLock = false,
                     statusMessage = "Locked in landscape — tap to unlock"
                 )
-                scheduleStatusClear(3_000L)
+                scheduleStatusClear(LOCKED_BANNER_MS)
             }
         }
         return true
     }
 
     fun handleOrientationSample(orientationDeg: Int) {
-        if (!enabled || !isPortraitScreen || isLandscapeHidden || hasActiveOtp || !isSystemAutoRotateOff()) {
-            if (!_state.value.isLockedLandscape && !_state.value.isVerifyingRotation) clearSuggestion()
+        if (!enabled || !isPortraitScreen || isLandscapeHidden || hasActiveOtp) {
+            if (!_state.value.isLockedLandscape && !_state.value.isRotatingAwaitingLock) clearSuggestion()
             return
         }
-        if (_state.value.isLockedLandscape || _state.value.isVerifyingRotation) {
+        if (_state.value.isLockedLandscape || _state.value.isRotatingAwaitingLock) {
             if (isPortraitOrFlat(orientationDeg)) {
                 _state.value = _state.value.copy(visible = true)
             }
+            return
+        }
+        if (!isSystemAutoRotateOff()) {
+            clearSuggestion()
             return
         }
 
@@ -323,7 +345,7 @@ class TiltRotateMonitor(
                 visible = true,
                 targetRotation = target,
                 isLockedLandscape = false,
-                isVerifyingRotation = false,
+                isRotatingAwaitingLock = false,
                 statusMessage = null
             )
             scheduleAutoHide()
@@ -334,7 +356,7 @@ class TiltRotateMonitor(
         autoHideJob?.cancel()
         autoHideJob = scope.launch {
             delay(AUTO_HIDE_MS)
-            if (!_state.value.isLockedLandscape && !_state.value.isVerifyingRotation) {
+            if (!_state.value.isLockedLandscape && !_state.value.isRotatingAwaitingLock) {
                 _state.value = _state.value.copy(visible = false)
             }
         }
@@ -350,17 +372,17 @@ class TiltRotateMonitor(
 
     private fun showTransientStatus(msg: String) {
         _state.value = _state.value.copy(statusMessage = msg)
-        scheduleStatusClear()
+        scheduleStatusClear(2_200L)
     }
 
     private fun clearSuggestion() {
         autoHideJob?.cancel()
-        if (_state.value.visible && !_state.value.isLockedLandscape && !_state.value.isVerifyingRotation) {
+        if (_state.value.visible && !_state.value.isLockedLandscape && !_state.value.isRotatingAwaitingLock) {
             _state.value = _state.value.copy(visible = false)
         }
     }
 
-    private fun writeAutoRotate(enabled: Boolean): Boolean {
+    private fun setSystemAutoRotate(enabled: Boolean): Boolean {
         return runCatching {
             Settings.System.putInt(
                 context.contentResolver,
@@ -371,8 +393,16 @@ class TiltRotateMonitor(
         }.getOrDefault(false)
     }
 
+    private fun writeUserRotation(rotation: Int): Boolean {
+        return runCatching {
+            Settings.System.putInt(context.contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0)
+            Settings.System.putInt(context.contentResolver, Settings.System.USER_ROTATION, rotation)
+            true
+        }.getOrDefault(false)
+    }
+
     private fun currentScreenOrientation(): Int {
-        orientationProvider?.let { return it() }
+        orientationProvider?.let { return it.invoke() }
         val wm = context.getSystemService(WindowManager::class.java)
         @Suppress("DEPRECATION")
         val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

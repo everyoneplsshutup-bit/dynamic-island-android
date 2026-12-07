@@ -78,7 +78,8 @@ object DeadZoneGeometry {
     const val INNER_SAFETY_INSET_DP = 2f
     const val COMPACT_PILL_MIN_HEIGHT_DP = 37f
     const val LANDSCAPE_SLOT_HEIGHT_DP = 44f
-    const val SCREEN_EDGE_MARGIN_DP = 12f
+    const val SCREEN_EDGE_MARGIN_DP = 14f
+    const val STATUS_BAR_SIDE_CLEARANCE_DP = 74f
 
     // Round 2 Roomy Card Bounds (fit inside screen width with >=12dp margin, top card, never squeezed)
     const val MEDIUM_MIN_WIDTH_DP = 340f
@@ -153,6 +154,34 @@ object DeadZoneGeometry {
             totalWidthDp = totalW,
             pillHeightDp = pillH,
             isVerticalLandscape = false
+        )
+    }
+
+    /**
+     * Resolves user-adjustable compact pill width while guaranteeing:
+     * 1. Symmetric clearance around the camera punch-hole (never overlaps cutout).
+     * 2. Clear distance from left/right status bar icons at the screen edges.
+     */
+    fun applyCustomPillLength(
+        base: CompactSlotMetrics,
+        customPillLengthDp: Float,
+        screenWidthDp: Float,
+        holeWidthDp: Float
+    ): CompactSlotMetrics {
+        if (base.isVerticalLandscape || customPillLengthDp <= 0f) return base
+        val safeHoleW = holeWidthDp.coerceAtLeast(14f)
+        val spacer = safeHoleW + REQUIRED_MARGIN_DP * 2f
+        val minTotal = spacer + OUTER_PAD_DP * 2f + 36f * 2f
+        val maxClearOfStatusIcons = (screenWidthDp - STATUS_BAR_SIDE_CLEARANCE_DP * 2f)
+            .coerceAtLeast(minTotal)
+            .coerceAtMost(240f)
+        val clampedTotal = customPillLengthDp.coerceIn(minTotal, maxClearOfStatusIcons)
+        val slot = ((clampedTotal - spacer - OUTER_PAD_DP * 2f) / 2f).coerceAtLeast(36f)
+        return base.copy(
+            leftSlotDp = slot,
+            centerSpacerDp = spacer,
+            rightSlotDp = slot,
+            totalWidthDp = slot + spacer + slot + OUTER_PAD_DP * 2f
         )
     }
 
@@ -344,27 +373,15 @@ object DeadZoneGeometry {
     /**
      * Queries live DisplayCutout from WindowManager / Display on every launch, rotation, and configuration change.
      */
-    fun measureLive(
-        context: Context,
-        settings: IslandSettings,
-        liveWindowInsets: android.view.WindowInsets? = null
-    ): ExclusionZone {
+    fun measureLive(context: Context, settings: IslandSettings): ExclusionZone {
         val dm = context.resources.displayMetrics
         val density = dm.density.coerceAtLeast(1f)
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
 
         var screenW = dm.widthPixels
         var screenH = dm.heightPixels
-        var cutout: DisplayCutout? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            liveWindowInsets?.displayCutout
-        } else {
-            null
-        }
-        var statusTopPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && liveWindowInsets != null) {
-            liveWindowInsets.getInsets(android.view.WindowInsets.Type.statusBars()).top
-        } else {
-            0
-        }
+        var cutout: DisplayCutout? = null
+        var statusTopPx = 0
         var rotation = Surface.ROTATION_0
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
@@ -372,13 +389,9 @@ object DeadZoneGeometry {
                 val metrics = wm.currentWindowMetrics
                 screenW = metrics.bounds.width().coerceAtLeast(dm.widthPixels)
                 screenH = metrics.bounds.height().coerceAtLeast(dm.heightPixels)
-                if (cutout == null) {
-                    cutout = metrics.windowInsets.displayCutout
-                }
-                if (statusTopPx == 0) {
-                    val statusBarInsets = metrics.windowInsets.getInsets(android.view.WindowInsets.Type.statusBars())
-                    statusTopPx = statusBarInsets.top
-                }
+                cutout = metrics.windowInsets.displayCutout
+                val statusBarInsets = metrics.windowInsets.getInsets(android.view.WindowInsets.Type.statusBars())
+                statusTopPx = statusBarInsets.top
             }
             val dispMgr = context.getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager
             rotation = runCatching { context.display.rotation }.getOrNull()
@@ -390,11 +403,9 @@ object DeadZoneGeometry {
             }
         } else {
             val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
-            if (resId > 0 && statusTopPx == 0) statusTopPx = context.resources.getDimensionPixelSize(resId)
+            if (resId > 0) statusTopPx = context.resources.getDimensionPixelSize(resId)
             @Suppress("DEPRECATION")
-            if (cutout == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                cutout = runCatching { wm?.defaultDisplay?.cutout }.getOrNull()
-            }
+            cutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) runCatching { wm?.defaultDisplay?.cutout }.getOrNull() else null
         }
 
         val isLandscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||

@@ -1221,10 +1221,9 @@ class Round7FollowUp4FeatureTest {
             settings = settingsCam,
             zone = cutoutA
         )
-        // Exact 26dp x 26dp @ 3.0x = 78px x 78px (no 48dp floor or +12dp padding bloat)
-        assertEquals(78, ringRect.width())
-        assertEquals(78, ringRect.height())
-        assertEquals(30, ringRect.top) // (12 - 2) * 3.0
+        // S11 / §4-2: Drawn ring stays 26dp, while IDLE touch window expands to >=48dp (144px @ 3.0x) centered on ring
+        assertTrue("Expected IDLE ring touch width >= 144px, got ${ringRect.width()}", ringRect.width() >= 144)
+        assertTrue("Expected IDLE ring touch height >= 144px, got ${ringRect.height()}", ringRect.height() >= 144)
 
         val settingsApple = settingsCam.copy(appleWidthIdlePill = true)
         val appleRect = OverlayWindowHost.computeFallbackTouchBoundsPx(
@@ -1233,7 +1232,7 @@ class Round7FollowUp4FeatureTest {
             zone = cutoutA
         )
         assertEquals((125f * 3f).toInt(), appleRect.width())
-        assertEquals((36f * 3f).toInt(), appleRect.height())
+        assertTrue("Expected IDLE apple pill touch height >= 144px, got ${appleRect.height()}", appleRect.height() >= 144)
 
         // Expanded & Hidden modes yield empty touch bounds (drawing window handles expanded directly)
         val expandedRect = OverlayWindowHost.computeFallbackTouchBoundsPx(
@@ -1253,7 +1252,7 @@ class Round7FollowUp4FeatureTest {
 
     @Test
     fun `expanded liquid glass shader scales rim width proportionally and keeps bend defaults`() {
-        assertTrue(LIQUID_EDGE_AGSL.contains("float rimWidth = clamp(minHalf * 0.16, 22.0, 58.0);"))
+        assertTrue(LIQUID_EDGE_AGSL.contains("float rimWidth = clamp(minHalf * 0.22, 28.0, 72.0);"))
         assertTrue(LIQUID_EDGE_AGSL.contains("float specBand = max(rimWidth * 0.45, 14.0);"))
         assertTrue(LIQUID_EDGE_AGSL.contains("uniform float iBendScale;"))
         assertTrue(LIQUID_EDGE_AGSL.contains("uniform float iChroma;"))
@@ -1847,42 +1846,11 @@ class Round7FollowUp4FeatureTest {
     }
 
     @Test
-    fun `followUp11_11 daily data meter lock screen fallback and focus timer 25_5 cycling`() {
-        // 1. Daily data usage baseline reset & 90% cap alert trigger
-        val baseSettings = com.example.system.IslandSettings(
-            dailyDataUsageEnabled = true,
-            dailyDataCapMb = 1000,
-            dailyDataBaselineBytes = 100L * 1024L * 1024L,
-            dailyDataBaselineDayKey = "2026-12-04",
-            dailyDataAlertedDayKey = ""
-        )
-        // New day resets baseline to current bytes (0 MB used)
-        val resetSnap = com.example.system.SettingsRepository.computeDailyDataUsage(
-            totalBytesNow = 500L * 1024L * 1024L,
-            dayKey = "2026-12-05",
-            settings = baseSettings
-        )
-        assertEquals(0L, resetSnap.usedBytes)
-        assertEquals(500L * 1024L * 1024L, resetSnap.updatedBaselineBytes)
-        assertFalse(resetSnap.shouldFireCapAlert)
-
-        // Same day at 920 MB / 1000 MB triggers cap alert (>= 90%)
-        val sameDaySettings = baseSettings.copy(
-            dailyDataBaselineBytes = 500L * 1024L * 1024L,
-            dailyDataBaselineDayKey = "2026-12-05"
-        )
-        val alertSnap = com.example.system.SettingsRepository.computeDailyDataUsage(
-            totalBytesNow = 1420L * 1024L * 1024L,
-            dayKey = "2026-12-05",
-            settings = sameDaySettings
-        )
-        assertTrue(alertSnap.shouldFireCapAlert)
-        assertEquals("920MB", com.example.system.SettingsRepository.formatDataUsage(alertSnap.usedMb))
-
-        // 2. Lock screen action degrades gracefully when AccessibilityService is inactive
+    fun `followUp11_11 lock screen fallback and focus timer 25_5 cycling`() {
+        // 1. Lock screen action degrades gracefully when AccessibilityService is inactive
         assertFalse(com.example.island.IslandService.performLockScreenAction())
 
-        // 3. Focus timer cycles work -> break -> work firing AlertKind.FOCUS_CYCLE_DONE
+        // 2. Focus timer cycles work -> break -> work firing AlertKind.FOCUS_CYCLE_DONE
         val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<com.example.DynamicIslandApp>()
         val controller = com.example.island.IslandController()
         val engine = com.example.system.TimerEngine(app, controller)
@@ -1909,5 +1877,314 @@ class Round7FollowUp4FeatureTest {
 
         engine.cancelTimer()
     }
-}
 
+    @Test
+    fun `followUp12_1 daily data meter removed while NET_SPEED kept`() {
+        val widgetNames = com.example.system.IdleWidgetType.entries.map { it.name }
+        assertTrue("NET_SPEED widget must remain", "NET_SPEED" in widgetNames)
+        assertFalse("DATA_USAGE widget must be removed", "DATA_USAGE" in widgetNames)
+
+        val alertNames = com.example.island.AlertKind.entries.map { it.name }
+        assertFalse("DATA_USAGE_WARNING alert must be removed", "DATA_USAGE_WARNING" in alertNames)
+    }
+
+    @Test
+    fun `followUp12_2 lock screen quick tile placed in first row without take6 truncation`() {
+        val defaults = IslandSettings().includedQuickToggles
+        val resolvedOn = com.example.island.resolveToolsGridToggles(defaults, lockScreenActionEnabled = true)
+        val lockIdx = resolvedOn.indexOf(com.example.system.QuickToggleType.LOCK_SCREEN)
+        assertTrue("LOCK_SCREEN must be in first row (0..2), was $lockIdx", lockIdx in 0..2)
+        assertTrue("All 7 enabled primary toggles must remain reachable", resolvedOn.size >= 7)
+
+        val resolvedOff = com.example.island.resolveToolsGridToggles(defaults, lockScreenActionEnabled = false)
+        assertFalse("LOCK_SCREEN must be excluded when disabled", com.example.system.QuickToggleType.LOCK_SCREEN in resolvedOff)
+    }
+
+    @Test
+    fun `followUp12_3 medium live home hero priority and non-stale header badge`() {
+        val fallback = com.example.island.resolveMediumLiveHero(
+            alertSubtitle = null,
+            mediaTitle = "",
+            mediaArtist = "",
+            hasMediaSession = false,
+            isTimerActive = false,
+            timerRemainingLabel = "00:00",
+            isFocusMode = false,
+            latestNotifApp = null,
+            latestNotifText = null,
+            nextAlarmLabel = null
+        )
+        assertEquals(com.example.island.MediumLiveHeroKind.FALLBACK, fallback.kind)
+        assertEquals("Nothing playing — Open PixelMusic", fallback.title)
+
+        val musicWins = com.example.island.resolveMediumLiveHero(
+            alertSubtitle = "Alert",
+            mediaTitle = "Midnight City",
+            mediaArtist = "M83",
+            hasMediaSession = true,
+            isTimerActive = true,
+            timerRemainingLabel = "12:00",
+            isFocusMode = false,
+            latestNotifApp = "Chat",
+            latestNotifText = "Hey",
+            nextAlarmLabel = "07:00"
+        )
+        assertEquals(com.example.island.MediumLiveHeroKind.MUSIC, musicWins.kind)
+
+        val timerWins = com.example.island.resolveMediumLiveHero(
+            alertSubtitle = null,
+            mediaTitle = "",
+            mediaArtist = "",
+            hasMediaSession = false,
+            isTimerActive = true,
+            timerRemainingLabel = "05:30",
+            isFocusMode = true,
+            latestNotifApp = "Chat",
+            latestNotifText = "Hey",
+            nextAlarmLabel = "07:00"
+        )
+        assertEquals(com.example.island.MediumLiveHeroKind.TIMER, timerWins.kind)
+
+        // S10: Header badge never shows stale activeTab.title when no primary activity
+        val idleState = com.example.island.IslandState(
+            mode = IslandMode.MEDIUM,
+            activeTab = com.example.system.IslandTab.NOTES,
+            batteryLevelPercent = 72
+        )
+        val badge = com.example.island.resolveMediumHeaderBadgeLabel(
+            primary = null,
+            mediaAppLabel = "",
+            state = idleState,
+            nowClockLabel = "09:41"
+        )
+        assertNotEquals("Notes", badge)
+        assertEquals("09:41", badge)
+    }
+
+    @Test
+    fun `followUp12_4 stronger AGSL refraction full-res downscale and adaptive fallback`() {
+        assertEquals(1, com.example.ui.theme.LiveBackdropManager.DOWNSCALE_FACTOR)
+        assertEquals(1.0f, com.example.ui.theme.LiveBackdropManager.resolveAdaptiveDownscaleFactor(12L), 0.001f)
+        assertEquals(1.5f, com.example.ui.theme.LiveBackdropManager.resolveAdaptiveDownscaleFactor(40L), 0.001f)
+
+        assertEquals(24f, com.example.ui.theme.LIQUID_REFRACT_PANEL_PX, 0.001f)
+        assertEquals(18f, com.example.ui.theme.LIQUID_REFRACT_PILL_PX, 0.001f)
+        assertEquals(-140f, com.example.ui.theme.LIQUID_BEND_SCALE, 0.001f)
+        assertEquals(8.0f, com.example.ui.theme.LIQUID_CHROMA, 0.001f)
+        assertTrue(com.example.ui.theme.DARK_STYLE_TOP_SHEEN_ALPHA > 0f)
+    }
+
+    @Test
+    fun `followUp12_5 pre-morph capture fires before openFromPill when snapshot older than 100ms`() {
+        var now = 5_000L
+        val mgr = com.example.ui.theme.LiveBackdropManager(clockMs = { now })
+        var captureCalls = 0
+        mgr.registerPreMorphCaptureHandler { captureCalls++ }
+
+        val controller = com.example.island.IslandController(
+            onBeforeOpenFromIdle = { mgr.requestPreMorphCaptureIfNeeded() }
+        )
+        controller.openFromPill(twoStageOpen = true)
+        assertEquals(1, captureCalls)
+        assertEquals(IslandMode.MEDIUM, controller.state.value.mode)
+
+        // Fresh snapshot (<=100ms old) skips redundant capture
+        val bmp = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.rgb(60, 120, 200))
+        mgr.publishCapturedFrame(bmp, screenWidthPx = 1080, screenHeightPx = 2400, capturedWhileIdle = true)
+        now += 40L
+        assertFalse(mgr.requestPreMorphCaptureIfNeeded())
+        now += 120L
+        assertTrue(mgr.requestPreMorphCaptureIfNeeded())
+        assertEquals(2, captureCalls)
+        if (!bmp.isRecycled) bmp.recycle()
+    }
+
+    @Test
+    fun `followUp12_6 zero unwanted cross-window blur and delayed stage swap on close`() {
+        val settings = IslandSettings(pillStyle = com.example.system.PillStyle.LIQUID_GLASS)
+        for (mode in IslandMode.entries) {
+            assertFalse(
+                "Cross-window blur must stay OFF in $mode",
+                OverlayWindowHost.shouldEnableCrossWindowBlur(
+                    com.example.island.IslandState(mode = mode),
+                    settings,
+                    isHoldingBlurForClose = false
+                )
+            )
+        }
+        assertTrue(
+            "S6: Return-to-pill stage swap delay must be >= 200ms",
+            com.example.island.STAGE_RETURN_TO_PILL_DELAY_MS >= 200
+        )
+    }
+
+    @Test
+    fun `followUp12_7 island eye hidden during recording vault capture and approvalPrompt`() {
+        val enabled = IslandSettings(islandEyeEnabled = true)
+        val pureIdle = com.example.island.IslandState(mode = IslandMode.IDLE)
+        assertTrue(com.example.island.shouldShowIslandEye(enabled, pureIdle))
+        assertFalse(com.example.island.shouldShowIslandEye(enabled, pureIdle.copy(isScreenRecording = true)))
+        assertFalse(com.example.island.shouldShowIslandEye(enabled, pureIdle.copy(isCapturingOverlayHidden = true)))
+        assertFalse(
+            com.example.island.shouldShowIslandEye(
+                enabled,
+                pureIdle.copy(
+                    approvalPrompt = com.example.island.ApprovalPromptState(
+                        permissionKey = "ap_1",
+                        title = "Allow action",
+                        reason = "Confirm"
+                    )
+                )
+            )
+        )
+    }
+
+    @Test
+    fun `followUp12_8 ocr path A paragraph expansion and tap-cycle tier rebase`() {
+        val multiPara = "First line paragraph with multiple words here.\nSecond paragraph starts here."
+        val (s, e) = com.example.ocr.TierAAccessibilityReader.findParagraphCharRange(multiPara, 6, 10)
+        assertEquals("First line paragraph with multiple words here.", multiPara.substring(s, e))
+
+        // S9: Initial block selection starts at tier 2, so first tap inside advances to tier 3 (All), not tier 1 (sentence)
+        val blockTier = com.example.ocr.initialOcrCycleTier(startIdx = 2, endIdx = 7, totalTokens = 15)
+        assertEquals(2, blockTier)
+        assertEquals(3, (blockTier + 1) % 4)
+        assertEquals(0, com.example.ocr.initialOcrCycleTier(startIdx = 3, endIdx = 3, totalTokens = 15))
+    }
+
+    @Test
+    fun `followUp12_9 pill length clearance expanded corner margin and visualizer reactivity`() {
+        // Expanded card leaves >=14dp on both left and right edges at 393dp (no corner clipping)
+        val cardW = DeadZoneGeometry.boundedCardWidthDp(
+            screenWidthPx = 1080,
+            density = 2.75f,
+            desiredMaxDp = DeadZoneGeometry.FULL_MAX_WIDTH_DP
+        )
+        val screenW = 1080f / 2.75f
+        assertTrue("Expected >=14dp edge margin per side, cardW=$cardW screenW=$screenW", (screenW - cardW) / 2f >= 13.9f)
+
+        // Custom pill length clamps away from left/right status bar icons and preserves cutout symmetry
+        val base = DeadZoneGeometry.compactLineMetrics(holeWidthDp = 27f, holeHeightDp = 34f)
+        val stretched = DeadZoneGeometry.applyCustomPillLength(
+            base = base,
+            customPillLengthDp = 350f,
+            screenWidthDp = 393f,
+            holeWidthDp = 27f
+        )
+        assertTrue("Custom pill must stay <= 240dp", stretched.totalWidthDp <= 240.1f)
+        assertTrue(DeadZoneGeometry.isSafe(stretched.leftSlotDp, stretched.rightSlotDp, 27f))
+
+        // Compact music visualizer advances step with liveTick even when positionMs is static
+        val stepA = com.example.media.computeCompactWaveformStep(isPlaying = true, positionMs = 12_000L, liveTick = 0)
+        val stepB = com.example.media.computeCompactWaveformStep(isPlaying = true, positionMs = 12_000L, liveTick = 1)
+        assertNotEquals(stepA, stepB)
+        assertFalse(
+            com.example.media.computeCompactWaveformTargets(true, stepA)
+                .contentEquals(com.example.media.computeCompactWaveformTargets(true, stepB))
+        )
+        // Paused state stays frozen
+        assertEquals(0, com.example.media.computeCompactWaveformStep(isPlaying = false, positionMs = 12_000L, liveTick = 5))
+    }
+
+    @Test
+    fun `followUp12_10 spotlight unit percentage tip and bill split converter`() {
+        val len = com.example.search.UnitConverter.evaluate("5 km to mi")
+        assertNotNull(len)
+        assertEquals("Length", len!!.category)
+        assertTrue(len.formattedValue.startsWith("3.1069") && len.formattedValue.endsWith("mi"))
+
+        val temp = com.example.search.UnitConverter.evaluate("98.6 f to c")
+        assertNotNull(temp)
+        assertEquals("Temperature", temp!!.category)
+        assertEquals("37 °C", temp.formattedValue)
+
+        val storage = com.example.search.UnitConverter.evaluate("2.5 gb in mb")
+        assertNotNull(storage)
+        assertEquals("2560 MB", storage!!.formattedValue)
+
+        val pct = com.example.search.UnitConverter.evaluate("15% of 1200")
+        assertNotNull(pct)
+        assertEquals("180", pct!!.copyValue)
+
+        val tip = com.example.search.UnitConverter.evaluate("tip 15% on 800")
+        assertNotNull(tip)
+        assertEquals("120 tip", tip!!.formattedValue)
+        assertEquals("920", tip.copyValue)
+        assertEquals("Total 920", tip.detailHint)
+
+        val split = com.example.search.UnitConverter.evaluate("split 1200 by 4")
+        assertNotNull(split)
+        assertEquals("300 each", split!!.formattedValue)
+        assertEquals("300", split.copyValue)
+
+        // Reject mismatched categories, divide-by-zero, and over-length queries
+        assertNull(com.example.search.UnitConverter.evaluate("5 km to kg"))
+        assertNull(com.example.search.UnitConverter.evaluate("split 100 by 0"))
+        assertNull(com.example.search.UnitConverter.evaluate("a".repeat(80)))
+    }
+
+    @Test
+    fun `followUp12_11 quick ringer mode switcher cycles safely and gates silent on dnd policy`() {
+        assertEquals(
+            android.media.AudioManager.RINGER_MODE_VIBRATE,
+            com.example.system.QuickTogglesManager.nextRingerMode(
+                android.media.AudioManager.RINGER_MODE_NORMAL,
+                hasDndPermission = false
+            )
+        )
+        assertEquals(
+            android.media.AudioManager.RINGER_MODE_NORMAL,
+            com.example.system.QuickTogglesManager.nextRingerMode(
+                android.media.AudioManager.RINGER_MODE_VIBRATE,
+                hasDndPermission = false
+            )
+        )
+        assertEquals(
+            android.media.AudioManager.RINGER_MODE_SILENT,
+            com.example.system.QuickTogglesManager.nextRingerMode(
+                android.media.AudioManager.RINGER_MODE_VIBRATE,
+                hasDndPermission = true
+            )
+        )
+        assertEquals("Ring", com.example.system.QuickTogglesManager.ringerModeLabel(android.media.AudioManager.RINGER_MODE_NORMAL))
+        assertEquals("Vibrate", com.example.system.QuickTogglesManager.ringerModeLabel(android.media.AudioManager.RINGER_MODE_VIBRATE))
+        assertEquals("Silent", com.example.system.QuickTogglesManager.ringerModeLabel(android.media.AudioManager.RINGER_MODE_SILENT))
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val mgr = com.example.system.QuickTogglesManager(context)
+        assertTrue(mgr.setRingerMode(android.media.AudioManager.RINGER_MODE_VIBRATE))
+        assertEquals(android.media.AudioManager.RINGER_MODE_VIBRATE, mgr.state.value.ringerMode)
+        // Silent rejected cleanly when DND policy access is not granted
+        assertFalse(mgr.setRingerMode(android.media.AudioManager.RINGER_MODE_SILENT))
+    }
+
+    @Test
+    fun `followUp12_12 timer addTime extends active and paused countdowns and caps at 24h`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = IslandController()
+        val engine = com.example.system.TimerEngine(context, controller)
+        try {
+            // No-op when idle or non-positive delta
+            assertFalse(engine.addTime(60_000L))
+            engine.setPickerDuration(0, 2, 0)
+            engine.startTimer()
+            assertFalse(engine.addTime(0L))
+            assertFalse(engine.addTime(-1_000L))
+
+            // Pause so remainingMs is deterministic, then boost +1m and +5m
+            engine.pauseTimer()
+            val before = engine.state.value.remainingMs
+            assertTrue(engine.addTime(60_000L))
+            assertEquals(before + 60_000L, engine.state.value.remainingMs)
+            assertTrue(engine.addTime(300_000L))
+            assertEquals(before + 360_000L, engine.state.value.remainingMs)
+
+            // Cap at 24 hours max
+            assertTrue(engine.addTime(48L * 3_600_000L))
+            assertEquals(24L * 3_600_000L, engine.state.value.remainingMs)
+        } finally {
+            engine.cancelTimer()
+        }
+    }
+}

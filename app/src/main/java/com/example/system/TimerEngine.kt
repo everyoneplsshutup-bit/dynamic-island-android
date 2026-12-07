@@ -143,6 +143,33 @@ class TimerEngine(
         startTicker(_state.value.label)
     }
 
+    /**
+     * Extends an active (running or paused) countdown by [deltaMs] (bounded to 24h max).
+     * Returns true if time was added, false if no timer is active or [deltaMs] <= 0.
+     */
+    fun addTime(deltaMs: Long): Boolean {
+        val s = _state.value
+        if (!s.isActive || deltaMs <= 0L) return false
+        val maxDurationMs = 24L * 3_600_000L
+        val now = System.currentTimeMillis()
+        val currentRemaining = if (s.isRunning) (timerEndWallMs - now).coerceAtLeast(0L) else s.remainingMs
+        val newRemaining = (currentRemaining + deltaMs).coerceAtMost(maxDurationMs)
+        val newTotal = maxOf(s.totalMs + deltaMs, newRemaining).coerceAtMost(maxDurationMs)
+        if (s.isRunning) {
+            timerEndWallMs = now + newRemaining
+            scheduleExactAlarm(timerEndWallMs)
+        }
+        _state.update {
+            it.copy(
+                totalMs = newTotal,
+                remainingMs = newRemaining,
+                isDone = false
+            )
+        }
+        pushTimerToIsland(s.label)
+        return true
+    }
+
     fun startFocusTimer(
         workMs: Long = FOCUS_WORK_MS,
         breakMs: Long = FOCUS_BREAK_MS

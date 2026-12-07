@@ -72,7 +72,7 @@ fun FeaturePickerScreen(
     app: DynamicIslandApp,
     onBack: () -> Unit
 ) {
-    val settings by app.settingsRepository.settingsState.collectAsState()
+    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
     val scope = rememberCoroutineScope()
     var capBanner by remember { mutableStateOf<String?>(null) }
     var activeDragTab by remember { mutableStateOf<IslandTab?>(null) }

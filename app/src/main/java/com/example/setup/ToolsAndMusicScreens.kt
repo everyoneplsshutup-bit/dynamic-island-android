@@ -13,6 +13,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,7 +46,11 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.FlashlightOn
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -96,6 +101,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.DynamicIslandApp
+import androidx.compose.ui.platform.testTag
 import com.example.ocr.MediaProjectionPromptActivity
 import com.example.ocr.OcrPrivacyGate
 import com.example.system.IslandSettings
@@ -126,6 +132,7 @@ fun ToolsTabScreen(
     val scope = rememberCoroutineScope()
     val toggleState by app.quickTogglesManager.state.collectAsState()
     val islandState by app.islandController.state.collectAsState()
+    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = app.settingsRepository.settingsState.value)
     val isScreenRecording = islandState.activityQueue.any { it is com.example.island.IslandActivity.ScreenRecording }
     val audioMgr = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
     val maxMusicVol = remember(audioMgr) { (audioMgr?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15).coerceAtLeast(1) }
@@ -218,6 +225,86 @@ fun ToolsTabScreen(
                         },
                         modifier = Modifier.weight(1f)
                     )
+                }
+
+                // Quick Alert-Slider Card: Ring | Vibrate | Silent
+                ObsidianGlassCard(
+                    highlighted = toggleState.ringerMode != android.media.AudioManager.RINGER_MODE_NORMAL,
+                    modifier = Modifier.testTag("tools_tab_ringer_card")
+                ) {
+                    val accent = MaterialTheme.colorScheme.primary
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Sound Profile", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text(
+                            text = com.example.system.QuickTogglesManager.ringerModeLabel(toggleState.ringerMode),
+                            color = accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        val options = remember {
+                            listOf(
+                                Triple(android.media.AudioManager.RINGER_MODE_NORMAL, "Ring", Icons.Filled.NotificationsActive),
+                                Triple(android.media.AudioManager.RINGER_MODE_VIBRATE, "Vibrate", Icons.Filled.Vibration),
+                                Triple(android.media.AudioManager.RINGER_MODE_SILENT, "Silent", Icons.Filled.NotificationsOff)
+                            )
+                        }
+                        options.forEach { (mode, label, icon) ->
+                            val selected = toggleState.ringerMode == mode
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clip(CircleShape)
+                                    .background(if (selected) accent.copy(alpha = 0.28f) else Color.Transparent)
+                                    .border(
+                                        width = if (selected) 1.dp else 0.dp,
+                                        color = if (selected) accent.copy(alpha = 0.7f) else Color.Transparent,
+                                        shape = CircleShape
+                                    )
+                                    .clickable {
+                                        val ok = app.quickTogglesManager.setRingerMode(mode)
+                                        if (ok) {
+                                            app.soundManager.playToggle(mode == android.media.AudioManager.RINGER_MODE_NORMAL)
+                                        } else {
+                                            Toast.makeText(context, "Grant Do Not Disturb access for Silent mode", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                    .testTag("tools_tab_ringer_${label.lowercase()}")
+                            ) {
+                                Icon(
+                                    imageVector = icon,
+                                    contentDescription = "$label sound mode",
+                                    tint = if (selected) Color.White else Color.White.copy(alpha = 0.65f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = label,
+                                    color = if (selected) Color.White else Color.White.copy(alpha = 0.72f),
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (toggleState.isTorchOn && toggleState.maxTorchStrength > 1) {
@@ -316,6 +403,7 @@ fun ToolsTabScreen(
                         isActive = false,
                         onClick = {
                             app.soundManager.playTap()
+                            app.islandController.collapseToIdle()
                             MediaProjectionPromptActivity.launchForVaultScreenshot(context)
                         },
                         modifier = Modifier.weight(1f)
@@ -333,12 +421,32 @@ fun ToolsTabScreen(
                             if (isScreenRecording) {
                                 ScreenRecorderManager.stopRecording(context)
                             } else {
+                                app.islandController.collapseToIdle()
                                 ScreenRecorderManager.startRecording(context)
                             }
                         },
                         modifier = Modifier.weight(1f)
                     )
-                    Spacer(Modifier.weight(1f))
+                    if (settings.lockScreenActionEnabled) {
+                        ToolBentoTile(
+                            title = "Lock Screen",
+                            subtitle = "One-tap display lock",
+                            icon = Icons.Filled.Lock,
+                            isActive = false,
+                            onClick = {
+                                app.soundManager.playTap()
+                                val ok = com.example.island.IslandService.performLockScreenAction()
+                                if (!ok) {
+                                    Toast.makeText(context, "Enable Accessibility service to lock screen", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("tools_tab_lock_screen_tile")
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
                 }
 
                 // Real Display Brightness, Media Volume & System Connectivity Panels
@@ -618,7 +726,7 @@ fun MusicTabScreen(
 ) {
     val context = LocalContext.current
     val mediaState by app.mediaHub.state.collectAsState()
-    val settings by app.settingsRepository.settingsState.collectAsState()
+    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
 
     val spinDeg = if (mediaState.isPlaying && settings.rotateAlbumArt) {
         (mediaState.positionMs / 38f) % 360f

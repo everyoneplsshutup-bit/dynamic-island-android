@@ -118,18 +118,20 @@ fun musicHeroSharedElementModifier(key: String = "music_hero_album_art"): Modifi
  */
 @Composable
 fun MusicCompactWaveform(isPlaying: Boolean, accentColor: Color, positionMs: Long = 0L) {
-    val step = ((positionMs / 150L).toInt() and 0x7FFFFFFF)
-    val targets = remember(isPlaying, step) {
-        if (isPlaying) {
-            floatArrayOf(
-                0.34f + 0.66f * (((step * 3 + 1) % 7) / 6f),
-                0.30f + 0.70f * (((step * 5 + 3) % 7) / 6f),
-                0.36f + 0.64f * (((step * 2 + 5) % 7) / 6f),
-                0.28f + 0.72f * (((step * 4 + 2) % 7) / 6f)
-            )
-        } else {
-            floatArrayOf(0.28f, 0.36f, 0.30f, 0.24f)
+    // Item #6: Actively animate compact pill visualizer bars while playing (zero ticks when paused)
+    var liveTick by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    LaunchedEffect(isPlaying) {
+        if (!isPlaying) return@LaunchedEffect
+        while (true) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                delay(140L)
+            }
+            liveTick = (liveTick + 1) and 0x7FFFFFFF
         }
+    }
+    val step = computeCompactWaveformStep(isPlaying = isPlaying, positionMs = positionMs, liveTick = liveTick)
+    val targets = remember(isPlaying, step) {
+        computeCompactWaveformTargets(isPlaying = isPlaying, step = step)
     }
 
     val b0 by animateFloatAsState(targets[0], MotionTokens.spatialFast(), label = "mw0")
@@ -163,6 +165,23 @@ internal fun advanceDiscAngleDeg(currentDeg: Float, deltaSec: Float, speedDegPer
     val modded = raw % 360f
     return if (modded < 0f) modded + 360f else modded
 }
+
+internal fun computeCompactWaveformStep(isPlaying: Boolean, positionMs: Long, liveTick: Int): Int {
+    if (!isPlaying) return 0
+    return (((positionMs / 150L).toInt() + liveTick) and 0x7FFFFFFF)
+}
+
+internal fun computeCompactWaveformTargets(isPlaying: Boolean, step: Int): FloatArray =
+    if (isPlaying) {
+        floatArrayOf(
+            0.32f + 0.68f * (((step * 3 + 1) % 7) / 6f),
+            0.28f + 0.72f * (((step * 5 + 3) % 7) / 6f),
+            0.34f + 0.66f * (((step * 2 + 5) % 7) / 6f),
+            0.26f + 0.74f * (((step * 4 + 2) % 7) / 6f)
+        )
+    } else {
+        floatArrayOf(0.28f, 0.36f, 0.30f, 0.24f)
+    }
 
 internal fun computeDiscMorphValues(progress: Float, rotateAlbumArt: Boolean): Pair<Float, Float> {
     val p = progress.coerceIn(0f, 1f)
@@ -205,10 +224,22 @@ fun MusicExpandedView(
     var lyricsNoticeExpanded by remember { mutableStateOf(false) }
     var titleHoldPaused by remember { mutableStateOf(false) }
 
+    // Item #7: Debounce brief MediaSession isPlaying=false dips during track skips so the
+    // album-art disc stays round and spinning without shrinking/jumping mid-change.
+    var stableDiscPlaying by remember { mutableStateOf(state.isPlaying) }
+    LaunchedEffect(state.isPlaying, state.title) {
+        if (state.isPlaying) {
+            stableDiscPlaying = true
+        } else {
+            kotlinx.coroutines.delay(350L)
+            stableDiscPlaying = false
+        }
+    }
+
     // §2 Smooth constant-rate frame-clock spin (bounded mod 360 at source; zero positionMs stepping, zero -14° wobble)
     var discAngleDeg by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(state.isPlaying, rotateAlbumArt) {
-        if (!state.isPlaying || !rotateAlbumArt) return@LaunchedEffect
+    LaunchedEffect(stableDiscPlaying, rotateAlbumArt) {
+        if (!stableDiscPlaying || !rotateAlbumArt) return@LaunchedEffect
         var lastFrameNanos = 0L
         while (true) {
             androidx.compose.runtime.withFrameNanos { frameNanos ->
@@ -222,12 +253,11 @@ fun MusicExpandedView(
     }
     // Single unified spring driving both scale and corner radius together with identical timing (§2-3)
     val discMorphProgress by animateFloatAsState(
-        targetValue = if (state.isPlaying) 1f else 0f,
+        targetValue = if (stableDiscPlaying) 1f else 0f,
         animationSpec = MotionTokens.discMorphSpec(),
         label = "deck_disc_morph"
     )
-    val discScale = 0.92f + (0.08f * discMorphProgress)
-    val discCornerDp = if (rotateAlbumArt) 13f + (14f * discMorphProgress) else 13f
+    val (discScale, discCornerDp) = computeDiscMorphValues(discMorphProgress, rotateAlbumArt)
     val smoothDiscAngle = discAngleDeg
 
     val pillToPanelArtMod = musicHeroSharedElementModifier("music_hero_album_art")
@@ -504,41 +534,44 @@ private fun HeroArtworkDisc(
                 )
             }
     ) {
-        AnimatedContent(
-            targetState = state.title to (state.albumArt != null),
-            transitionSpec = {
-                (fadeIn(tween(150)) + scaleIn(initialScale = 0.80f))
-                    .togetherWith(fadeOut(tween(90)) + scaleOut(targetScale = 0.86f))
-            },
-            label = "music_art_swap"
-        ) { _ ->
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = sharedModifier
-                    .size(52.dp)
-                    .graphicsLayer {
-                        scaleX = discScale
-                        scaleY = discScale
-                        rotationZ = discAngle % 360f
-                    }
-                    .clip(cornerShape)
-                    .background(Color.White.copy(alpha = 0.10f))
-                    .border(1.1.dp, accentColor.copy(alpha = 0.80f), cornerShape)
-            ) {
-                if (state.albumArt != null) {
+        // Item #7: Keep sharedModifier + spinning disc container STABLE outside AnimatedContent
+        // so track changes never duplicate sharedElement keys or shrink/glitch the disc.
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = sharedModifier
+                .size(52.dp)
+                .graphicsLayer {
+                    scaleX = discScale
+                    scaleY = discScale
+                    rotationZ = discAngle % 360f
+                }
+                .clip(cornerShape)
+                .background(Color.White.copy(alpha = 0.10f))
+                .border(1.1.dp, accentColor.copy(alpha = 0.80f), cornerShape)
+        ) {
+            AnimatedContent(
+                targetState = state.albumArt,
+                transitionSpec = {
+                    fadeIn(tween(180)).togetherWith(fadeOut(tween(140)))
+                },
+                label = "music_art_swap"
+            ) { art ->
+                if (art != null && !art.isRecycled) {
                     Image(
-                        bitmap = state.albumArt.asImageBitmap(),
+                        bitmap = art.asImageBitmap(),
                         contentDescription = "Album art",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
-                    Icon(
-                        imageVector = Icons.Filled.MusicNote,
-                        contentDescription = "Music",
-                        tint = accentColor,
-                        modifier = Modifier.size(24.dp)
-                    )
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                        Icon(
+                            imageVector = Icons.Filled.MusicNote,
+                            contentDescription = "Music",
+                            tint = accentColor,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
             }
         }

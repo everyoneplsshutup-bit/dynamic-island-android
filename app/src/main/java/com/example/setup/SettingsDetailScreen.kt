@@ -63,11 +63,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,6 +78,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -130,33 +132,20 @@ fun SettingsGroupDetailScreen(
     onOpenNotificationHistory: () -> Unit,
     onOpenWizard: () -> Unit
 ) {
-    val settings by app.settingsRepository.settingsState.collectAsState()
+    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
     val islandState by app.islandController.state.collectAsState()
-    val liveBackdropState by app.liveBackdropManager.snapshot.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
     var showOcrDisclosure by remember { mutableStateOf(false) }
-    var showLiveGlassConsentDialog by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
     var showDeleteAllConfirm by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
     var showMotionDemoDialog by remember { mutableStateOf(false) }
-    var showIdleRingColorPicker by remember { mutableStateOf(false) }
     var motionSubSection by remember { mutableIntStateOf(0) }
     var backupText by remember { mutableStateOf("") }
     var showAppMultiPickerFor by remember { mutableStateOf<String?>(null) }
     var testLandscapeLocked by remember { mutableStateOf(false) }
-
-    fun selectPillStyle(style: PillStyle) {
-        app.soundManager.playTap()
-        scope.launch {
-            app.settingsRepository.update { it.copy(pillStyle = style) }
-        }
-        if (style == PillStyle.LIQUID_GLASS && !settings.liveBackdropConsentAsked && !liveBackdropState.isProjectionSessionActive) {
-            showLiveGlassConsentDialog = true
-        }
-    }
 
     val calendarPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         scope.launch {
@@ -208,6 +197,10 @@ fun SettingsGroupDetailScreen(
                 when (group) {
                     SettingsGroup.LOOK -> {
                         val lookAccent = IslandColors.resolveAccentColor(context, settings.accentTheme)
+                        val selectPillStyle: (PillStyle) -> Unit = { style ->
+                            app.soundManager.playTap()
+                            scope.launch { app.settingsRepository.update { it.copy(pillStyle = style) } }
+                        }
                         item {
                             ObsidianGlassCard(accentColor = lookAccent) {
                                 SettingsSectionHeader("Pill Style & Live Preview")
@@ -225,13 +218,13 @@ fun SettingsGroupDetailScreen(
                                     }
                                 }
                                 Spacer(Modifier.height(10.dp))
-                                // Live mini-island preview over a luminous wallpaper strip so glass translucency is clearly visible
+                                // S12: Preview strip uses the exact same LIQUID_EDGE_AGSL shader path as the overlay
+                                val previewAgslSnapshot = com.example.ui.theme.rememberAgslPreviewBackdropSnapshot(lookAccent)
                                 val previewStripBackdrop = rememberLayerBackdrop()
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(18.dp))
-                                        .padding(0.dp)
                                 ) {
                                     Box(
                                         modifier = Modifier
@@ -268,7 +261,8 @@ fun SettingsGroupDetailScreen(
                                                         solidFallback = false,
                                                         accentColor = lookAccent,
                                                         isHighlighted = selected,
-                                                        backdrop = previewStripBackdrop
+                                                        backdrop = if (style == PillStyle.APPLE_GLASS) previewStripBackdrop else null,
+                                                        liveBackdrop = if (style == PillStyle.LIQUID_GLASS) previewAgslSnapshot else null
                                                     )
                                                     .clickable { selectPillStyle(style) }
                                                     .padding(horizontal = 8.dp)
@@ -297,61 +291,49 @@ fun SettingsGroupDetailScreen(
                                         }
                                     }
                                 }
-                                if (settings.pillStyle == PillStyle.LIQUID_GLASS && !settings.solidFallback) {
-                                    Spacer(Modifier.height(10.dp))
-                                    val nowElapsed = remember(liveBackdropState) { android.os.SystemClock.elapsedRealtime() }
-                                    val liveBendActive = liveBackdropState.isUsableAt(nowElapsed)
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(Color.White.copy(alpha = 0.06f))
-                                            .border(
-                                                0.8.dp,
-                                                (if (liveBendActive) IslandColors.AccentGreen else IslandColors.AccentAmber).copy(alpha = 0.48f),
-                                                RoundedCornerShape(14.dp)
-                                            )
-                                            .padding(horizontal = 12.dp, vertical = 9.dp)
-                                            .testTag("look_live_bend_status")
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = if (liveBendActive) "Live background bend active" else "Blur-only fallback active",
-                                                color = Color.White,
-                                                fontSize = 12.5.sp,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            Text(
-                                                text = if (liveBendActive) {
-                                                    "Refracting captured live background at the rim (iBendScale -112)."
-                                                } else {
-                                                    liveBackdropState.fallbackReason
-                                                        ?: "Liquid Glass falls back to blur-only without screen capture permission, while locked, or over secure/video windows."
-                                                },
-                                                color = IslandColors.TextSecondary,
-                                                fontSize = 11.sp
-                                            )
-                                        }
-                                        if (!liveBendActive) {
-                                            OutlinedButton(
-                                                onClick = {
-                                                    app.soundManager.playTap()
-                                                    scope.launch {
-                                                        app.settingsRepository.update {
-                                                            it.copy(liveBackdropConsentAsked = true, liveBackdropDeclined = false)
-                                                        }
-                                                    }
-                                                    app.liveBackdropManager.onConsentGranted()
-                                                    com.example.ocr.MediaProjectionPromptActivity.launchForLiveBackdrop(context)
-                                                },
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                                modifier = Modifier.testTag("look_live_bend_allow_btn")
-                                            ) {
-                                                Text("Allow", fontSize = 11.sp)
+                                Spacer(Modifier.height(8.dp))
+                                // §3-7 / S12: Honest live-bend status rendered for ALL THREE styles
+                                val liveSnap by app.liveBackdropManager.snapshot.collectAsState()
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color(0x16FFFFFF))
+                                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                                        .testTag("look_live_bend_status")
+                                ) {
+                                    Text(
+                                        text = when {
+                                            settings.solidFallback -> "Solid fallback ON — real bend paused."
+                                            settings.pillStyle == PillStyle.LIQUID_GLASS -> when {
+                                                liveSnap.isProjectionSessionActive && liveSnap.bitmap != null -> "Live AGSL rim bend active."
+                                                !liveSnap.fallbackReason.isNullOrBlank() -> liveSnap.fallbackReason!!
+                                                else -> "Ready — grant screen capture for live bend."
                                             }
-                                        }
+                                            else -> "Real optical bend needs Liquid Glass."
+                                        },
+                                        color = Color.White.copy(alpha = 0.84f),
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (settings.pillStyle != PillStyle.LIQUID_GLASS && !settings.solidFallback) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = "Switch",
+                                            color = lookAccent,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(lookAccent.copy(alpha = 0.18f))
+                                                .clickable { selectPillStyle(PillStyle.LIQUID_GLASS) }
+                                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                                .testTag("look_switch_to_liquid_glass")
+                                        )
                                     }
                                 }
                             }
@@ -375,6 +357,86 @@ fun SettingsGroupDetailScreen(
                                         }
                                     }
                                 }
+                                Spacer(Modifier.height(12.dp))
+                                // Item #4: Adjustable Pill / Bar Length (clamped to keep status bar icons clear)
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Pill Length", color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = if (settings.pillLengthDp <= 0f) "Auto" else "${settings.pillLengthDp.toInt()} dp",
+                                            color = lookAccent,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
+                                        )
+                                        if (settings.pillLengthDp > 0f) {
+                                            Text(
+                                                text = "Auto",
+                                                color = Color.White.copy(alpha = 0.85f),
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(Color(0x22FFFFFF))
+                                                    .clickable {
+                                                        app.soundManager.playTap()
+                                                        scope.launch { app.settingsRepository.update { it.copy(pillLengthDp = 0f) } }
+                                                    }
+                                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                                                    .testTag("look_pill_length_auto")
+                                            )
+                                        }
+                                    }
+                                }
+                                Slider(
+                                    value = if (settings.pillLengthDp <= 0f) 196f else settings.pillLengthDp.coerceIn(
+                                        com.example.system.SettingsRepository.MIN_PILL_LENGTH_DP,
+                                        com.example.system.SettingsRepository.MAX_PILL_LENGTH_DP
+                                    ),
+                                    onValueChange = { v ->
+                                        scope.launch { app.settingsRepository.update { it.copy(pillLengthDp = v) } }
+                                    },
+                                    valueRange = com.example.system.SettingsRepository.MIN_PILL_LENGTH_DP..com.example.system.SettingsRepository.MAX_PILL_LENGTH_DP,
+                                    colors = SliderDefaults.colors(thumbColor = lookAccent, activeTrackColor = lookAccent),
+                                    modifier = Modifier.testTag("look_pill_length_slider")
+                                )
+                                Text(
+                                    text = "Automatically stays clear of the camera cutout and left/right status bar icons.",
+                                    color = Color.White.copy(alpha = 0.62f),
+                                    fontSize = 11.sp
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                // Item #9: Adjustable Expanded Panel Corner Radius
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Expanded Corner Radius", color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                                    Text(
+                                        text = "${settings.expandedCornerRadiusDp.toInt()} dp",
+                                        color = lookAccent,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
+                                    )
+                                }
+                                Slider(
+                                    value = settings.expandedCornerRadiusDp.coerceIn(
+                                        com.example.system.SettingsRepository.MIN_EXPANDED_CORNER_RADIUS_DP,
+                                        com.example.system.SettingsRepository.MAX_EXPANDED_CORNER_RADIUS_DP
+                                    ),
+                                    onValueChange = { v ->
+                                        scope.launch { app.settingsRepository.update { it.copy(expandedCornerRadiusDp = v) } }
+                                    },
+                                    valueRange = com.example.system.SettingsRepository.MIN_EXPANDED_CORNER_RADIUS_DP..com.example.system.SettingsRepository.MAX_EXPANDED_CORNER_RADIUS_DP,
+                                    colors = SliderDefaults.colors(thumbColor = lookAccent, activeTrackColor = lookAccent),
+                                    modifier = Modifier.testTag("look_corner_radius_slider")
+                                )
                             }
                         }
                         item {
@@ -487,8 +549,8 @@ fun SettingsGroupDetailScreen(
                         }
                         item {
                             SwitchRow(
-                                title = "Idle Ring around camera",
-                                helper = "Ring hugging the punch-hole camera cutout when idle (takes effect immediately).",
+                                title = "Energy Ring around camera",
+                                helper = "Battery arc hugging the punch-hole camera cutout.",
                                 checked = settings.energyRingEnabled,
                                 testTag = "look_idle_ring_switch",
                                 onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(energyRingEnabled = c) } } }
@@ -504,6 +566,110 @@ fun SettingsGroupDetailScreen(
                             )
                         }
                         item {
+                            var showCustomRingDialog by remember { mutableStateOf(false) }
+                            val ringPresets = remember {
+                                listOf(
+                                    Triple("green", "Green", 0xFF34C759L),
+                                    Triple("blue", "Blue", 0xFF0A84FFL),
+                                    Triple("purple", "Purple", 0xFFAB7DF8L),
+                                    Triple("amber", "Amber", 0xFFFF9F0AL),
+                                    Triple("rose", "Rose", 0xFFFF375FL)
+                                )
+                            }
+                            ObsidianGlassCard(accentColor = lookAccent) {
+                                Text("Idle Ring Colour", color = Color.White, fontWeight = FontWeight.Medium)
+                                Spacer(Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    ringPresets.forEach { (key, label, argb) ->
+                                        val selected = settings.idleRingColorArgb == argb
+                                        Box(
+                                            modifier = Modifier
+                                                .size(32.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(argb.toInt()))
+                                                .border(
+                                                    width = if (selected) 2.5.dp else 1.dp,
+                                                    color = if (selected) Color.White else Color.White.copy(alpha = 0.25f),
+                                                    shape = CircleShape
+                                                )
+                                                .clickable {
+                                                    scope.launch {
+                                                        app.settingsRepository.update { it.copy(idleRingColorArgb = argb, idleRingOn = true) }
+                                                    }
+                                                }
+                                                .semantics { contentDescription = "Idle ring colour $label" }
+                                                .testTag("idle_ring_color_$key")
+                                        )
+                                    }
+                                    Spacer(Modifier.weight(1f))
+                                    TextButton(
+                                        onClick = { showCustomRingDialog = true },
+                                        modifier = Modifier.testTag("idle_ring_color_custom_btn")
+                                    ) {
+                                        Text("Custom", color = lookAccent, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                            if (showCustomRingDialog) {
+                                val initColor = Color(settings.idleRingColorArgb.toInt())
+                                var rVal by remember(showCustomRingDialog) { mutableFloatStateOf(initColor.red * 255f) }
+                                var gVal by remember(showCustomRingDialog) { mutableFloatStateOf(initColor.green * 255f) }
+                                var bVal by remember(showCustomRingDialog) { mutableFloatStateOf(initColor.blue * 255f) }
+                                val previewArgb = remember(rVal, gVal, bVal) {
+                                    (0xFF000000L) or
+                                        ((rVal.toInt().coerceIn(0, 255).toLong()) shl 16) or
+                                        ((gVal.toInt().coerceIn(0, 255).toLong()) shl 8) or
+                                        (bVal.toInt().coerceIn(0, 255).toLong())
+                                }
+                                AlertDialog(
+                                    onDismissRequest = { showCustomRingDialog = false },
+                                    modifier = Modifier.testTag("idle_ring_custom_dialog"),
+                                    title = { Text("Custom Ring Colour") },
+                                    text = {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(28.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(Color(previewArgb.toInt()))
+                                            )
+                                            Text("Red: ${rVal.toInt()}")
+                                            Slider(value = rVal, onValueChange = { rVal = it }, valueRange = 0f..255f)
+                                            Text("Green: ${gVal.toInt()}")
+                                            Slider(value = gVal, onValueChange = { gVal = it }, valueRange = 0f..255f)
+                                            Text("Blue: ${bVal.toInt()}")
+                                            Slider(value = bVal, onValueChange = { bVal = it }, valueRange = 0f..255f)
+                                        }
+                                    },
+                                    confirmButton = {
+                                        TextButton(
+                                            onClick = {
+                                                showCustomRingDialog = false
+                                                scope.launch {
+                                                    app.settingsRepository.update {
+                                                        it.copy(idleRingColorArgb = previewArgb, idleRingOn = true)
+                                                    }
+                                                }
+                                            },
+                                            modifier = Modifier.testTag("idle_ring_custom_apply")
+                                        ) {
+                                            Text("Apply")
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = { showCustomRingDialog = false }) {
+                                            Text("Cancel")
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                        item {
                             SwitchRow(
                                 title = "Island eye",
                                 helper = "An occasional animated blue eye peeking from the idle island (blinks & looks around; long-press to hide).",
@@ -511,145 +677,6 @@ fun SettingsGroupDetailScreen(
                                 testTag = "look_island_eye_switch",
                                 onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(islandEyeEnabled = c) } } }
                             )
-                        }
-                        item {
-                            ObsidianGlassCard(accentColor = lookAccent) {
-                                val currentRingColor = Color(settings.idleRingColorArgb.toInt())
-                                val presetColors = listOf(
-                                    Triple("green", "Green", 0xFF34C759L),
-                                    Triple("blue", "Blue", 0xFF4A9EFFL),
-                                    Triple("cyan", "Cyan", 0xFF64D2FFL),
-                                    Triple("purple", "Purple", 0xFFAB7DF8L),
-                                    Triple("amber", "Amber", 0xFFFFB340L),
-                                    Triple("red", "Red", 0xFFEF5350L),
-                                    Triple("pink", "Pink", 0xFFFF4F8BL),
-                                    Triple("white", "White", 0xFFFFFFFFL)
-                                )
-                                val selectedPreset = presetColors.firstOrNull { it.third == settings.idleRingColorArgb }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    SettingsSectionHeader("Idle Ring Colour")
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(14.dp)
-                                                .clip(CircleShape)
-                                                .border(2.dp, currentRingColor, CircleShape)
-                                        )
-                                        Text(
-                                            text = selectedPreset?.second ?: "Custom",
-                                            color = currentRingColor,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 13.sp
-                                        )
-                                    }
-                                }
-                                Spacer(Modifier.height(10.dp))
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    presetColors.forEach { (key, label, argb) ->
-                                        val active = settings.idleRingColorArgb == argb
-                                        Column(
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .clickable {
-                                                    app.soundManager.playTap()
-                                                    scope.launch { app.settingsRepository.update { it.copy(idleRingColorArgb = argb) } }
-                                                }
-                                                .padding(horizontal = 4.dp, vertical = 2.dp)
-                                                .testTag("idle_ring_color_$key")
-                                        ) {
-                                            Box(
-                                                contentAlignment = Alignment.Center,
-                                                modifier = Modifier
-                                                    .size(36.dp)
-                                                    .clip(CircleShape)
-                                                    .background(Color(argb.toInt()))
-                                                    .border(
-                                                        width = if (active) 2.5.dp else 1.dp,
-                                                        color = if (active) Color.White else Color.White.copy(alpha = 0.28f),
-                                                        shape = CircleShape
-                                                    )
-                                            ) {
-                                                if (active) {
-                                                    Icon(
-                                                        Icons.Filled.Check,
-                                                        contentDescription = label,
-                                                        tint = if (key == "white") Color.Black else Color.White,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
-                                                }
-                                            }
-                                            Text(
-                                                text = label,
-                                                color = if (active) Color.White else IslandColors.TextSecondary,
-                                                fontSize = 11.sp,
-                                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                                maxLines = 1
-                                            )
-                                        }
-                                    }
-                                    val customActive = selectedPreset == null
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable {
-                                                app.soundManager.playTap()
-                                                showIdleRingColorPicker = true
-                                            }
-                                            .padding(horizontal = 4.dp, vertical = 2.dp)
-                                            .testTag("idle_ring_color_custom_btn")
-                                    ) {
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    Brush.sweepGradient(
-                                                        listOf(
-                                                            Color(0xFFEF5350),
-                                                            Color(0xFFFFB340),
-                                                            Color(0xFF34C759),
-                                                            Color(0xFF4A9EFF),
-                                                            Color(0xFFAB7DF8),
-                                                            Color(0xFFEF5350)
-                                                        )
-                                                    )
-                                                )
-                                                .border(
-                                                    width = if (customActive) 2.5.dp else 1.dp,
-                                                    color = if (customActive) Color.White else Color.White.copy(alpha = 0.36f),
-                                                    shape = CircleShape
-                                                )
-                                        ) {
-                                            if (customActive) {
-                                                Icon(Icons.Filled.Check, contentDescription = "Custom", tint = Color.White, modifier = Modifier.size(18.dp))
-                                            }
-                                        }
-                                        Text(
-                                            text = "Custom",
-                                            color = if (customActive) Color.White else IslandColors.TextSecondary,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (customActive) FontWeight.Bold else FontWeight.Normal,
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-                            }
                         }
                         item {
                             ObsidianGlassCard(accentColor = lookAccent) {
@@ -1309,41 +1336,6 @@ fun SettingsGroupDetailScreen(
                                 testTag = "pill_antispam_switch"
                             )
                         }
-                        if (islandState.suppressedPerAppLastHour.isNotEmpty()) {
-                            item {
-                                ObsidianGlassCard(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("pill_antispam_per_app_list")
-                                ) {
-                                    SettingsSectionHeader("Suppressed in Last Hour")
-                                    Spacer(Modifier.height(6.dp))
-                                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                        islandState.suppressedPerAppLastHour.forEach { summary ->
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = summary.appName,
-                                                    color = Color.White,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                Text(
-                                                    text = "Suppressed ${summary.countLastHour} in last hour",
-                                                    color = IslandColors.AccentAmber,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
                         item {
                             ActionRow(
                                 title = "Never Suppress Apps (${settings.neverSuppressPackages.size})",
@@ -1460,15 +1452,6 @@ fun SettingsGroupDetailScreen(
                             SwitchRow("OCR Text Copy Feature", "Allows Select Mode (still gated by Privacy toggle)", settings.ocrFeatureEnabled) { c ->
                                 scope.launch { app.settingsRepository.update { it.copy(ocrFeatureEnabled = c) } }
                             }
-                        }
-                        item {
-                            SwitchRow(
-                                title = "Daily data usage",
-                                helper = "Tracks today's MB/GB via TrafficStats baseline & alerts at 90% of daily cap (${settings.dailyDataCapMb} MB).",
-                                checked = settings.dailyDataUsageEnabled,
-                                testTag = "features_daily_data_switch",
-                                onCheckedChange = { c -> scope.launch { app.settingsRepository.update { it.copy(dailyDataUsageEnabled = c) } } }
-                            )
                         }
                         item {
                             SwitchRow(
@@ -1920,80 +1903,6 @@ fun SettingsGroupDetailScreen(
             onDismiss = { showMotionDemoDialog = false }
         )
     }
-
-    if (showIdleRingColorPicker) {
-        IdleRingCustomColorDialog(
-            initialColorArgb = settings.idleRingColorArgb,
-            onApply = { chosenArgb ->
-                showIdleRingColorPicker = false
-                app.soundManager.playTap()
-                scope.launch {
-                    app.settingsRepository.update { it.copy(idleRingColorArgb = chosenArgb) }
-                }
-            },
-            onDismiss = { showIdleRingColorPicker = false }
-        )
-    }
-
-    if (showLiveGlassConsentDialog) {
-        AlertDialog(
-            onDismissRequest = {
-                showLiveGlassConsentDialog = false
-                scope.launch {
-                    app.settingsRepository.update {
-                        it.copy(liveBackdropConsentAsked = true, liveBackdropDeclined = true)
-                    }
-                }
-                app.liveBackdropManager.onConsentDeclined()
-            },
-            containerColor = IslandColors.ObsidianCardElevated,
-            titleContentColor = Color.White,
-            textContentColor = Color.White,
-            title = { Text("Liquid Glass Live Backdrop") },
-            text = {
-                Text(
-                    "Liquid Glass bends the live background — allow screen capture so the glass can see it.",
-                    fontSize = 14.sp
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showLiveGlassConsentDialog = false
-                        scope.launch {
-                            app.settingsRepository.update {
-                                it.copy(
-                                    pillStyle = PillStyle.LIQUID_GLASS,
-                                    liveBackdropConsentAsked = true,
-                                    liveBackdropDeclined = false
-                                )
-                            }
-                        }
-                        app.liveBackdropManager.onConsentGranted()
-                        com.example.ocr.MediaProjectionPromptActivity.launchForLiveBackdrop(context)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = IslandColors.CrimsonPrimary)
-                ) { Text("Allow") }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showLiveGlassConsentDialog = false
-                        scope.launch {
-                            app.settingsRepository.update {
-                                it.copy(
-                                    pillStyle = PillStyle.LIQUID_GLASS,
-                                    liveBackdropConsentAsked = true,
-                                    liveBackdropDeclined = true
-                                )
-                            }
-                        }
-                        app.liveBackdropManager.onConsentDeclined()
-                    }
-                ) { Text("Blur-only") }
-            }
-        )
-    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -2103,110 +2012,6 @@ private fun InteractiveMotionDemoDialog(
                 onClick = onDismiss,
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
             ) { Text("Close") }
-        }
-    )
-}
-
-@Composable
-private fun IdleRingCustomColorDialog(
-    initialColorArgb: Long,
-    onApply: (Long) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val initInt = initialColorArgb.toInt()
-    var r by remember(initialColorArgb) { mutableFloatStateOf(((initInt ushr 16) and 0xFF).toFloat()) }
-    var g by remember(initialColorArgb) { mutableFloatStateOf(((initInt ushr 8) and 0xFF).toFloat()) }
-    var b by remember(initialColorArgb) { mutableFloatStateOf((initInt and 0xFF).toFloat()) }
-    val ri = r.toInt().coerceIn(0, 255)
-    val gi = g.toInt().coerceIn(0, 255)
-    val bi = b.toInt().coerceIn(0, 255)
-    val previewColor = Color(ri, gi, bi)
-    val packedArgb = (0xFFL shl 24) or (ri.toLong() shl 16) or (gi.toLong() shl 8) or bi.toLong()
-    val hexText = String.format("#%02X%02X%02X", ri, gi, bi)
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = IslandColors.ObsidianGlassDark,
-        titleContentColor = Color.White,
-        textContentColor = IslandColors.TextSecondary,
-        title = { Text("Custom Idle Ring Colour") },
-        text = {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.testTag("idle_ring_custom_dialog")
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black)
-                            .border(3.dp, previewColor, CircleShape)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFF0A0A0D))
-                        )
-                    }
-                    Column {
-                        Text("Live Ring Preview", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        Text(hexText, color = previewColor, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    }
-                }
-                Column {
-                    Text("Red: $ri", color = Color.White, fontSize = 12.sp)
-                    Slider(
-                        value = r,
-                        onValueChange = { r = it },
-                        valueRange = 0f..255f,
-                        colors = SliderDefaults.colors(thumbColor = Color(0xFFEF5350), activeTrackColor = Color(0xFFEF5350)),
-                        modifier = Modifier.testTag("idle_ring_custom_r")
-                    )
-                }
-                Column {
-                    Text("Green: $gi", color = Color.White, fontSize = 12.sp)
-                    Slider(
-                        value = g,
-                        onValueChange = { g = it },
-                        valueRange = 0f..255f,
-                        colors = SliderDefaults.colors(thumbColor = Color(0xFF34C759), activeTrackColor = Color(0xFF34C759)),
-                        modifier = Modifier.testTag("idle_ring_custom_g")
-                    )
-                }
-                Column {
-                    Text("Blue: $bi", color = Color.White, fontSize = 12.sp)
-                    Slider(
-                        value = b,
-                        onValueChange = { b = it },
-                        valueRange = 0f..255f,
-                        colors = SliderDefaults.colors(thumbColor = Color(0xFF4A9EFF), activeTrackColor = Color(0xFF4A9EFF)),
-                        modifier = Modifier.testTag("idle_ring_custom_b")
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onApply(packedArgb) },
-                colors = ButtonDefaults.buttonColors(containerColor = previewColor),
-                modifier = Modifier.testTag("idle_ring_custom_apply")
-            ) {
-                val darkText = (ri * 299 + gi * 587 + bi * 114) / 1000 > 165
-                Text("Apply", color = if (darkText) Color.Black else Color.White)
-            }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.testTag("idle_ring_custom_cancel")
-            ) { Text("Cancel") }
         }
     )
 }

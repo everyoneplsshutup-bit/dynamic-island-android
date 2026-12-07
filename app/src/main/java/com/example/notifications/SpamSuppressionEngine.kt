@@ -10,7 +10,7 @@ data class SpamEvaluationInput(
     val isOtp: Boolean,
     val isAlerting: Boolean,
     val nowMs: Long = System.currentTimeMillis(),
-    val appName: String = packageName
+    val appName: String = ""
 )
 
 data class SpamDecision(
@@ -24,8 +24,12 @@ data class SpamDecision(
 data class AppSuppressionSummary(
     val packageName: String,
     val appName: String,
-    val countLastHour: Int
-)
+    val suppressedCount: Int
+) {
+    val countLastHour: Int get() = suppressedCount
+}
+
+typealias AppSpamSummary = AppSuppressionSummary
 
 /**
  * F6 Spam Suppression Engine:
@@ -33,10 +37,10 @@ data class AppSuppressionSummary(
  * - >= 6 notifications from same app in 5m
  * - Duplicate normalized (packageName, title, text) within 30s
  * - Exact cooldown ladder:
- *   1) First burst -> show first, suppress rest for 60s
- *   2) If app posts again during cooldown -> extend ONCE to 5m
- *   3) 3rd burst in 10m -> 15m for that package
- *   4) After cooldown expires -> next notification shows normally and counter resets
+ *   1) First burst -> show first summary, suppress rest for 60s
+ *   2) If app posts again during 60s cooldown -> extend ONCE to 5 min
+ *   3) A third burst within 10 min -> 15 min cooldown
+ *   After cooldown expires, next notification shows normally and burst counter resets.
  * - Exemptions: OTP, calls, alarms/timers, interacted apps, own app, neverSuppressPackages
  */
 class SpamSuppressionEngine(
@@ -46,14 +50,14 @@ class SpamSuppressionEngine(
     companion object {
         private const val WINDOW_60S_MS = 60_000L
         private const val WINDOW_5M_MS = 300_000L
-        private const val WINDOW_DUP_30S_MS = 30_000L
         private const val WINDOW_10M_MS = 600_000L
+        private const val WINDOW_DUP_30S_MS = 30_000L
         private const val WINDOW_1H_MS = 3_600_000L
         private const val INTERACTION_GRACE_MS = 5 * 60_000L
 
-        private const val COOLDOWN_STAGE1_MS = 60_000L
-        private const val COOLDOWN_STAGE2_MS = 300_000L
-        private const val COOLDOWN_STAGE3_MS = 900_000L
+        const val COOLDOWN_60S_MS = 60_000L
+        const val COOLDOWN_5M_MS = 300_000L
+        const val COOLDOWN_15M_MS = 900_000L
 
         private val EXEMPT_CATEGORIES = setOf(
             Notification.CATEGORY_CALL,
@@ -68,29 +72,34 @@ class SpamSuppressionEngine(
         val normalizedSig: String
     )
 
+    private data class SuppressedRecord(
+        val timestampMs: Long,
+        val packageName: String,
+        val appName: String
+    )
+
     private data class AppSpamState(
-        var appName: String = "",
         val events: MutableList<EventRecord> = mutableListOf(),
-        val burstTimestamps10m: MutableList<Long> = mutableListOf(),
-        val suppressedTimestamps1h: MutableList<Long> = mutableListOf(),
+        val burstTimestamps: MutableList<Long> = mutableListOf(),
         var cooldownUntilMs: Long = 0L,
-        var extendedOnceInCooldown: Boolean = false,
+        var extendedTo5mThisCooldown: Boolean = false,
         var suppressedInWindow: Int = 0,
         var interactedUntilMs: Long = 0L
     )
 
     private val perApp = mutableMapOf<String, AppSpamState>()
-    private val suppressedHistoryTimestamps = mutableListOf<Long>()
+    private val suppressedHistory = mutableListOf<SuppressedRecord>()
 
     @Synchronized
     fun markAppInteracted(packageName: String, nowMs: Long = clockMs()) {
         if (packageName.isBlank()) return
-        val state = perApp.getOrPut(packageName) { AppSpamState(appName = packageName) }
+        val state = perApp.getOrPut(packageName) { AppSpamState() }
         state.interactedUntilMs = nowMs + INTERACTION_GRACE_MS
         state.cooldownUntilMs = 0L
-        state.extendedOnceInCooldown = false
+        state.extendedTo5mThisCooldown = false
         state.suppressedInWindow = 0
-        state.burstTimestamps10m.clear()
+        state.events.clear()
+        state.burstTimestamps.clear()
     }
 
     @Synchronized
@@ -115,28 +124,33 @@ class SpamSuppressionEngine(
             return SpamDecision(shouldSuppress = false, reason = "silent_notification")
         }
 
-        val state = perApp.getOrPut(input.packageName) { AppSpamState(appName = input.appName) }
-        if (input.appName.isNotBlank()) {
-            state.appName = input.appName
-        }
+        val state = perApp.getOrPut(input.packageName) { AppSpamState() }
         if (now < state.interactedUntilMs) {
             return SpamDecision(shouldSuppress = false, reason = "exempt_interacted")
         }
 
-        state.events.removeAll { now - it.timestampMs > WINDOW_5M_MS }
-        state.burstTimestamps10m.removeAll { now - it > WINDOW_10M_MS }
-        state.suppressedTimestamps1h.removeAll { now - it > WINDOW_1H_MS }
-        val normalizedSig = normalizeSignature(input.title, input.text)
+        state.burstTimestamps.removeAll { now - it > WINDOW_10M_MS }
 
-        // Currently inside cooldown: suppress every post; extend ONCE from 60s -> 5m on re-post
+        // Once cooldown ends, reset counter & active burst window so next notification shows normally
+        if (state.cooldownUntilMs > 0L && now >= state.cooldownUntilMs) {
+            state.cooldownUntilMs = 0L
+            state.extendedTo5mThisCooldown = false
+            state.suppressedInWindow = 0
+            state.events.clear()
+        }
+
+        state.events.removeAll { now - it.timestampMs > WINDOW_5M_MS }
+        val normalizedSig = normalizeSignature(input.title, input.text)
+        val displayApp = input.appName.ifBlank { input.packageName }
+
+        // Currently inside cooldown: extend ONCE from 60s to 5m on re-post
         if (now < state.cooldownUntilMs) {
-            state.suppressedInWindow++
-            suppressedHistoryTimestamps.add(now)
-            state.suppressedTimestamps1h.add(now)
-            if (!state.extendedOnceInCooldown && state.burstTimestamps10m.size < 3) {
-                state.cooldownUntilMs = now + COOLDOWN_STAGE2_MS
-                state.extendedOnceInCooldown = true
+            if (!state.extendedTo5mThisCooldown) {
+                state.extendedTo5mThisCooldown = true
+                state.cooldownUntilMs = now + COOLDOWN_5M_MS
             }
+            state.suppressedInWindow++
+            suppressedHistory.add(SuppressedRecord(now, input.packageName, displayApp))
             state.events.add(EventRecord(now, normalizedSig))
             return SpamDecision(
                 shouldSuppress = true,
@@ -145,14 +159,6 @@ class SpamSuppressionEngine(
                 cooldownUntilMs = state.cooldownUntilMs,
                 reason = "cooldown_active"
             )
-        }
-
-        // Cooldown has expired: clear previous cooldown window counter so next notification shows normally
-        if (state.cooldownUntilMs > 0L && now >= state.cooldownUntilMs) {
-            state.cooldownUntilMs = 0L
-            state.suppressedInWindow = 0
-            state.extendedOnceInCooldown = false
-            state.events.clear()
         }
 
         val isDup30s = state.events.any {
@@ -171,13 +177,13 @@ class SpamSuppressionEngine(
         }
 
         if (triggerReason != null) {
-            state.burstTimestamps10m.add(now)
-            val cooldownMs = if (state.burstTimestamps10m.size >= 3) COOLDOWN_STAGE3_MS else COOLDOWN_STAGE1_MS
+            state.burstTimestamps.add(now)
+            val isThirdBurstIn10m = state.burstTimestamps.size >= 3
+            val cooldownMs = if (isThirdBurstIn10m) COOLDOWN_15M_MS else COOLDOWN_60S_MS
             state.cooldownUntilMs = now + cooldownMs
-            state.extendedOnceInCooldown = false
+            state.extendedTo5mThisCooldown = isThirdBurstIn10m
             state.suppressedInWindow++
-            suppressedHistoryTimestamps.add(now)
-            state.suppressedTimestamps1h.add(now)
+            suppressedHistory.add(SuppressedRecord(now, input.packageName, displayApp))
             val wasFirst = state.suppressedInWindow == 1
             return SpamDecision(
                 shouldSuppress = true,
@@ -194,35 +200,37 @@ class SpamSuppressionEngine(
     @Synchronized
     fun suppressedCountLastHour(nowMs: Long = clockMs()): Int {
         pruneOldGlobalHistory(nowMs)
-        return suppressedHistoryTimestamps.size
+        return suppressedHistory.size
     }
 
     @Synchronized
-    fun suppressedPerAppLastHour(nowMs: Long = clockMs()): List<AppSuppressionSummary> {
+    fun suppressedByAppLastHour(nowMs: Long = clockMs()): List<AppSuppressionSummary> {
         pruneOldGlobalHistory(nowMs)
-        return perApp.entries.mapNotNull { (pkg, state) ->
-            state.suppressedTimestamps1h.removeAll { nowMs - it > WINDOW_1H_MS }
-            val count = state.suppressedTimestamps1h.size
-            if (count > 0) {
+        return suppressedHistory
+            .groupBy { it.packageName }
+            .map { (pkg, entries) ->
+                val resolvedName = entries.lastOrNull { it.appName.isNotBlank() }?.appName ?: pkg
                 AppSuppressionSummary(
                     packageName = pkg,
-                    appName = state.appName.ifBlank { pkg },
-                    countLastHour = count
+                    appName = resolvedName,
+                    suppressedCount = entries.size
                 )
-            } else {
-                null
             }
-        }.sortedByDescending { it.countLastHour }
+            .sortedByDescending { it.suppressedCount }
     }
+
+    @Synchronized
+    fun suppressedPerAppLastHour(nowMs: Long = clockMs()): List<AppSuppressionSummary> =
+        suppressedByAppLastHour(nowMs)
 
     @Synchronized
     fun resetAll() {
         perApp.clear()
-        suppressedHistoryTimestamps.clear()
+        suppressedHistory.clear()
     }
 
     private fun pruneOldGlobalHistory(nowMs: Long) {
-        suppressedHistoryTimestamps.removeAll { nowMs - it > WINDOW_1H_MS }
+        suppressedHistory.removeAll { nowMs - it.timestampMs > WINDOW_1H_MS }
     }
 
     private fun normalizeSignature(title: String, text: String): String {

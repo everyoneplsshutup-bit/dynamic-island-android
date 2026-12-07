@@ -185,15 +185,23 @@ fun ObsidianGlassCard(
             listOf(Color(0xFF1D1D21), Color(0xFF161619))
         }
     )
+    val sheenBrush = Brush.verticalGradient(
+        colorStops = arrayOf(
+            0.0f to Color.White.copy(alpha = if (highlighted) 0.11f else 0.065f),
+            0.22f to Color.White.copy(alpha = 0.015f),
+            1.0f to Color.Transparent
+        )
+    )
     val borderBrush = if (highlighted) {
-        Brush.linearGradient(
-            colors = listOf(accentColor.copy(alpha = 0.85f), accentColor.copy(alpha = 0.45f), accentColor.copy(alpha = 0.85f))
+        Brush.verticalGradient(
+            colors = listOf(Color.White.copy(alpha = 0.48f), accentColor.copy(alpha = 0.78f), accentColor.copy(alpha = 0.35f))
         )
     } else {
-        Brush.linearGradient(
+        Brush.verticalGradient(
             colors = listOf(
-                Color.White.copy(alpha = 0.14f),
-                Color.White.copy(alpha = 0.06f)
+                Color.White.copy(alpha = 0.22f),
+                Color.White.copy(alpha = 0.08f),
+                Color.White.copy(alpha = 0.03f)
             )
         )
     }
@@ -204,7 +212,8 @@ fun ObsidianGlassCard(
         modifier = modifier
             .clip(shape)
             .background(bgBrush)
-            .border(if (highlighted) 1.3.dp else 0.9.dp, borderBrush, shape)
+            .background(sheenBrush)
+            .border(if (highlighted) 1.25.dp else 0.85.dp, borderBrush, shape)
             .then(clickableMod)
             .padding(contentPadding),
         content = content

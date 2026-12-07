@@ -1018,7 +1018,8 @@ class DynamicIslandRobolectricTest {
                 context = composeRule.activity
             )
             assertNotNull(accepted)
-            assertEquals("copy", accepted!!.copiedText)
+            // Follow-up #12 S5: Path A now selects the containing paragraph via findParagraphCharRange
+            assertEquals("Tap copy target", accepted!!.copiedText)
         } finally {
             @Suppress("DEPRECATION")
             node.recycle()
@@ -1264,7 +1265,11 @@ class DynamicIslandRobolectricTest {
         // Toggle OFF takes immediate effect in settingsState
         composeRule.onNodeWithTag("look_idle_ring_switch").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
-            !app.settingsRepository.settingsState.value.energyRingEnabled
+            !app.settingsRepository.settingsState.value.energyRingEnabled &&
+                runCatching {
+                    composeRule.onNodeWithTag("look_idle_ring_switch").assertIsOff()
+                    true
+                }.getOrDefault(false)
         }
         composeRule.onNodeWithTag("look_idle_ring_switch").assertIsOff()
 

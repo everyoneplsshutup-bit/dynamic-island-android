@@ -150,7 +150,7 @@ fun SetupWizardScreen(
     val scope = rememberCoroutineScope()
     var refreshTick by remember { mutableIntStateOf(0) }
     val accessibilityLive by IslandService.isRunning.collectAsState()
-    val settings by app.settingsRepository.settingsState.collectAsState()
+    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = IslandSettings())
     val status = remember(refreshTick, accessibilityLive) { readPermissionStatus(context) }
 
     DisposableEffect(lifecycleOwner, settings.islandEnabled) {

@@ -293,7 +293,7 @@ class OverlayWindowHost(
             setViewTreeSavedStateRegistryOwner(owner)
             setOnDragListener(dragListener)
             setOnApplyWindowInsetsListener { v, insets ->
-                val measured = DeadZoneGeometry.measureLive(uiCtx, latestSettings, insets)
+                val measured = DeadZoneGeometry.measureLive(uiCtx, latestSettings)
                 hostMeasuredZone.value = measured
                 updateTouchWindowBounds(latestState, latestSettings, measured, force = true)
                 v.onApplyWindowInsets(insets)
@@ -316,11 +316,9 @@ class OverlayWindowHost(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                // Never blank the idle camera pill itself during capture (§1-1);
-                                // only hide while an open panel/OCR layer is hidden for capture.
-                                val shouldHideRoot = isContentHiddenForCaptureState.value &&
-                                    latestState.mode != IslandMode.IDLE
-                                alpha = if (shouldHideRoot) 0f else 1f
+                                // Hide overlay layer strictly during the ~55ms capture instant (including IDLE)
+                                // so the pill never bakes itself into its own live backdrop snapshot (§3-5).
+                                alpha = if (isContentHiddenForCaptureState.value) 0f else 1f
                             }
                     ) {
                         CompositionLocalProvider(
@@ -774,56 +772,18 @@ class OverlayWindowHost(
             state.approvalPrompt != null
         val needsIme = isInteractive && state.needsKeyboardFocus
 
-        // Enable hardware cross-window blur only on interactive expanded panels (never full-screen blur behind compact/idle pills)
-        val isAlertOrNotifPrimary = state.primaryActivity is IslandActivity.Alert ||
-            state.primaryActivity is IslandActivity.NotificationPreview
-        val blurAllowedBySettings = !settings.solidFallback &&
-            !settings.reduceGlass &&
-            settings.pillStyle != PillStyle.BLACK
-        val wantsCrossBlurNow = isInteractive &&
-            blurAllowedBySettings &&
-            !isAlertOrNotifPrimary
-
-        // Strictly exclude alert/notification primaries on every path including close & LINE (§4-1)
-        val canHoldBlurDuringClose = !isInteractive &&
-            !isAlertOrNotifPrimary &&
-            blurAllowedBySettings &&
-            settings.animationStyle != AnimationStyle.NONE &&
-            !settings.reducedMotion
-
-        val effectiveBlurRadius: Int
-        val applyCrossBlur: Boolean
-        if (wantsCrossBlurNow) {
-            blurReleaseJob?.cancel()
-            blurReleaseJob = null
-            isHoldingBlurForClose = false
-            effectiveBlurRadius = if (settings.pillStyle == PillStyle.APPLE_GLASS) 26 else 22
-            lastActiveBlurRadius = effectiveBlurRadius
-            applyCrossBlur = true
-        } else if (canHoldBlurDuringClose && (isHoldingBlurForClose || lastActiveBlurRadius > 0)) {
-            applyCrossBlur = true
-            effectiveBlurRadius = lastActiveBlurRadius.coerceAtLeast(22)
-            if (!isHoldingBlurForClose) {
-                isHoldingBlurForClose = true
-                blurReleaseJob?.cancel()
-                val speed = settings.animationSpeed.coerceIn(0.5f, 1.8f)
-                val settleMs = (BLUR_RELEASE_SETTLE_DELAY_MS / speed).toLong().coerceIn(360L, 950L)
-                blurReleaseJob = scope.launch {
-                    delay(settleMs)
-                    isHoldingBlurForClose = false
-                    lastActiveBlurRadius = 0
-                    blurReleaseJob = null
-                    updateDrawingWindowAttributes(latestState, latestSettings, latestKeepAwake)
-                }
-            }
-        } else {
-            blurReleaseJob?.cancel()
-            blurReleaseJob = null
-            isHoldingBlurForClose = false
-            lastActiveBlurRadius = 0
-            applyCrossBlur = false
-            effectiveBlurRadius = 0
-        }
+        // S3 + Item #2: Single source of truth for cross-window blur (disabled for alerts & panels
+        // so backgrounds stay crisp without unwanted MIUI blur wash or updateViewLayout flash).
+        val applyCrossBlur = shouldEnableCrossWindowBlur(
+            state = state,
+            settings = settings,
+            isHoldingBlurForClose = isHoldingBlurForClose
+        )
+        blurReleaseJob?.cancel()
+        blurReleaseJob = null
+        isHoldingBlurForClose = false
+        lastActiveBlurRadius = if (applyCrossBlur) 22 else 0
+        val effectiveBlurRadius = lastActiveBlurRadius
 
         val isOtpVisible = state.hasActiveVisibleOtp
 
@@ -944,7 +904,7 @@ class OverlayWindowHost(
 
         val drawn = latestDrawnPillWindowRect
         val dView = drawingComposeView
-        val resolvedRect = if (drawn != null && !drawn.isEmpty && dView != null && dView.isAttachedToWindow) {
+        val rawRect = if (drawn != null && !drawn.isEmpty && dView != null && dView.isAttachedToWindow) {
             val loc = IntArray(2)
             dView.getLocationOnScreen(loc)
             android.graphics.Rect(
@@ -955,6 +915,11 @@ class OverlayWindowHost(
             )
         } else {
             computeFallbackTouchBoundsPx(state, settings, zone)
+        }
+        val resolvedRect = if (!rawRect.isEmpty && state.mode == IslandMode.IDLE) {
+            expandIdleTouchRectToMinTarget(rawRect, zone.density, zone.screenWidthPx, zone.screenHeightPx)
+        } else {
+            rawRect
         }
 
         if (resolvedRect.isEmpty) {
@@ -1173,29 +1138,37 @@ class OverlayWindowHost(
         const val BLUR_RELEASE_SETTLE_DELAY_MS = 620L
 
         /**
-         * Pure helper for unit tests & updateDrawingWindowAttributes: returns true iff
-         * FLAG_BLUR_BEHIND should be enabled for [state] + [settings]. Strictly false for
-         * Alert and NotificationPreview primaries on every path (arrival, LINE, dismiss).
+         * Single source of truth for FLAG_BLUR_BEHIND (S3 + Item #2).
+         * Returns false for all modes so arriving alerts and open panels never apply unwanted
+         * MIUI background blur wash or trigger surface flash on updateViewLayout.
+         * Intentional glass optics are rendered inside the capsule by LIQUID_EDGE_AGSL.
          */
+        @Suppress("UNUSED_PARAMETER")
         fun shouldEnableCrossWindowBlur(
             state: IslandState,
             settings: IslandSettings,
             isHoldingBlurForClose: Boolean = false
-        ): Boolean {
-            val isAlertOrNotif = state.primaryActivity is IslandActivity.Alert ||
-                state.primaryActivity is IslandActivity.NotificationPreview
-            if (isAlertOrNotif) return false
-            val blurAllowed = !settings.solidFallback &&
-                !settings.reduceGlass &&
-                settings.pillStyle != PillStyle.BLACK
-            if (!blurAllowed) return false
-            val isInteractive = state.mode == IslandMode.EXPANDED ||
-                state.mode == IslandMode.MEDIUM ||
-                state.mode == IslandMode.LINE ||
-                state.ocrSelection != null ||
-                state.isFlashlightCardOpen ||
-                state.approvalPrompt != null
-            return isInteractive || isHoldingBlurForClose
+        ): Boolean = false
+
+        const val MIN_IDLE_TOUCH_HEIGHT_DP = 48f
+
+        fun expandIdleTouchRectToMinTarget(
+            rect: android.graphics.Rect,
+            density: Float,
+            screenWidthPx: Int = Int.MAX_VALUE,
+            screenHeightPx: Int = Int.MAX_VALUE
+        ): android.graphics.Rect {
+            if (rect.isEmpty) return rect
+            val minPx = (MIN_IDLE_TOUCH_HEIGHT_DP * density.coerceAtLeast(1f)).roundToInt()
+            val targetH = rect.height().coerceAtLeast(minPx)
+            val targetW = rect.width().coerceAtLeast(minPx)
+            val cx = rect.exactCenterX()
+            val cy = rect.exactCenterY()
+            val left = (cx - targetW / 2f).roundToInt().coerceAtLeast(0)
+            val top = (cy - targetH / 2f).roundToInt().coerceAtLeast(0)
+            val right = (left + targetW).coerceAtMost(screenWidthPx.coerceAtLeast(left + targetW))
+            val bottom = (top + targetH).coerceAtMost(screenHeightPx.coerceAtLeast(top + targetH))
+            return android.graphics.Rect(left, top, right, bottom)
         }
 
         /**
@@ -1290,7 +1263,7 @@ class OverlayWindowHost(
 
             val wPx = (widthDp * density).roundToInt().coerceAtLeast(1)
             val hPx = (heightDp * density).roundToInt().coerceAtLeast(1)
-            return if (!zone.isLandscape) {
+            val baseRect = if (!zone.isLandscape) {
                 val centerXPx = zone.cutoutRectDp.centerX * density
                 val topYPx = (zone.cutoutRectDp.top - 2f).coerceAtLeast(0f) * density
                 val left = (centerXPx - wPx / 2f).roundToInt().coerceAtLeast(0)
@@ -1305,6 +1278,11 @@ class OverlayWindowHost(
                 }
                 val top = ((zone.screenHeightPx - hPx) / 2f).roundToInt().coerceAtLeast(0)
                 android.graphics.Rect(left, top, left + wPx, top + hPx)
+            }
+            return if (state.mode == IslandMode.IDLE) {
+                expandIdleTouchRectToMinTarget(baseRect, density, zone.screenWidthPx, zone.screenHeightPx)
+            } else {
+                baseRect
             }
         }
     }

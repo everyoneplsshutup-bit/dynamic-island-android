@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -21,13 +22,15 @@ data class QuickTogglesState(
     val hasDndPermission: Boolean = false,
     val isKeepAwakeOn: Boolean = false,
     val brightness: Int = 128,
-    val hasWriteSettingsPermission: Boolean = false
+    val hasWriteSettingsPermission: Boolean = false,
+    val ringerMode: Int = AudioManager.RINGER_MODE_NORMAL
 )
 
 class QuickTogglesManager(private val context: Context) {
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     private val _state = MutableStateFlow(QuickTogglesState())
     val state: StateFlow<QuickTogglesState> = _state.asStateFlow()
@@ -73,12 +76,17 @@ class QuickTogglesManager(private val context: Context) {
             Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
         }.getOrDefault(128)
 
+        val currentRinger = runCatching {
+            audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+        }.getOrDefault(AudioManager.RINGER_MODE_NORMAL)
+
         _state.update {
             it.copy(
                 hasDndPermission = dndGranted,
                 isDndOn = dndActive,
                 hasWriteSettingsPermission = canWrite,
-                brightness = currentBrightness.coerceIn(10, 255)
+                brightness = currentBrightness.coerceIn(10, 255),
+                ringerMode = currentRinger
             )
         }
     }
@@ -145,11 +153,53 @@ class QuickTogglesManager(private val context: Context) {
         }.getOrDefault(false)
     }
 
+    fun setRingerMode(targetMode: Int): Boolean {
+        val am = audioManager ?: return false
+        val clamped = when (targetMode) {
+            AudioManager.RINGER_MODE_SILENT,
+            AudioManager.RINGER_MODE_VIBRATE,
+            AudioManager.RINGER_MODE_NORMAL -> targetMode
+            else -> return false
+        }
+        val dndGranted = notificationManager?.isNotificationPolicyAccessGranted == true
+        if (clamped == AudioManager.RINGER_MODE_SILENT && !dndGranted) {
+            openDndAccessSettings()
+            return false
+        }
+        return runCatching {
+            am.ringerMode = clamped
+            val actual = runCatching { am.ringerMode }.getOrDefault(clamped)
+            _state.update { it.copy(ringerMode = actual, hasDndPermission = dndGranted) }
+            true
+        }.getOrDefault(false)
+    }
+
+    fun cycleRingerMode(): Int {
+        val next = nextRingerMode(_state.value.ringerMode, _state.value.hasDndPermission)
+        setRingerMode(next)
+        return _state.value.ringerMode
+    }
+
     fun openDndAccessSettings() {
         val intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching { context.startActivity(intent) }
+    }
+
+    companion object {
+        fun nextRingerMode(current: Int, hasDndPermission: Boolean): Int = when (current) {
+            AudioManager.RINGER_MODE_NORMAL -> AudioManager.RINGER_MODE_VIBRATE
+            AudioManager.RINGER_MODE_VIBRATE ->
+                if (hasDndPermission) AudioManager.RINGER_MODE_SILENT else AudioManager.RINGER_MODE_NORMAL
+            else -> AudioManager.RINGER_MODE_NORMAL
+        }
+
+        fun ringerModeLabel(mode: Int): String = when (mode) {
+            AudioManager.RINGER_MODE_SILENT -> "Silent"
+            AudioManager.RINGER_MODE_VIBRATE -> "Vibrate"
+            else -> "Ring"
+        }
     }
 
     fun setScreenBrightness(value: Int): Boolean {

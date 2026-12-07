@@ -76,14 +76,17 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.CropFree
-import androidx.compose.material.icons.filled.DataUsage
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.material.icons.filled.FlashlightOn
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Lock
@@ -456,6 +459,50 @@ fun SearchIslandPanel(
             }
         )
 
+        searchResults.conversionResult?.let { conv ->
+            Spacer(Modifier.height(5.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(accentColor.copy(alpha = if (useGlass) 0.22f else 0.16f))
+                    .border(0.75.dp, accentColor.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                    .clickable {
+                        app.soundManager.playTap()
+                        app.clipboardMonitor.copyToClipboard(conv.copyValue)
+                        app.islandController.showTransientBanner("Copied ${conv.copyValue}")
+                    }
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                    .testTag("island_search_conversion_pill")
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "${conv.category} • ${conv.expressionLabel}",
+                        color = accentColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (conv.detailHint != null) "${conv.formattedValue} (${conv.detailHint})" else conv.formattedValue,
+                        color = IslandColors.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Filled.ContentCopy,
+                    contentDescription = "Copy ${conv.formattedValue}",
+                    tint = accentColor,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
         if (pinnedApps.isNotEmpty() || recentApps.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))
             Row(
@@ -735,7 +782,7 @@ private fun SpotlightBodyDeck(
                                 onClick = onLaunchWebSearch
                             )
                         }
-                        if (searchResults.apps.isEmpty() && searchResults.notes.isEmpty() && searchResults.contacts.isEmpty() && searchResults.inlineMathResult == null) {
+                        if (searchResults.apps.isEmpty() && searchResults.notes.isEmpty() && searchResults.contacts.isEmpty() && searchResults.inlineMathResult == null && searchResults.conversionResult == null) {
                             item(key = "spotlight_no_hits") {
                                 Box(
                                     modifier = Modifier
@@ -1241,12 +1288,7 @@ fun ToolsIslandPanel(
     }
 
     val gridToggles = remember(settings.includedQuickToggles, settings.lockScreenActionEnabled) {
-        val primary = settings.includedQuickToggles.filter {
-            it != QuickToggleType.SELECT_OCR &&
-                it != QuickToggleType.VAULT_CAPTURE &&
-                (it != QuickToggleType.LOCK_SCREEN || settings.lockScreenActionEnabled)
-        }
-        (if (primary.isNotEmpty()) primary else settings.includedQuickToggles).take(6)
+        resolveToolsGridToggles(settings.includedQuickToggles, settings.lockScreenActionEnabled)
     }
 
     Column(
@@ -1346,6 +1388,76 @@ fun ToolsIslandPanel(
                     )
                 }
                 repeat(3 - rowItems.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+
+        // Quick Alert-Slider Pill: Ring | Vibrate | Silent (essential on phones without hardware slider)
+        ModuleGlassSurface(
+            accentColor = accentColor,
+            useGlass = useGlass,
+            shape = CircleShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(30.dp)
+                .testTag("island_tools_ringer_strip")
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(3.dp)
+            ) {
+                val ringerOptions = remember {
+                    listOf(
+                        Triple(android.media.AudioManager.RINGER_MODE_NORMAL, "Ring", Icons.Filled.NotificationsActive),
+                        Triple(android.media.AudioManager.RINGER_MODE_VIBRATE, "Vibrate", Icons.Filled.Vibration),
+                        Triple(android.media.AudioManager.RINGER_MODE_SILENT, "Silent", Icons.Filled.NotificationsOff)
+                    )
+                }
+                ringerOptions.forEach { (mode, label, icon) ->
+                    val selected = toggleState.ringerMode == mode
+                    val segBg by animateColorAsState(
+                        targetValue = if (selected) accentColor.copy(alpha = 0.34f) else Color.Transparent,
+                        animationSpec = MotionTokens.spatialFast(),
+                        label = "ringer_seg_bg_$label"
+                    )
+                    val segFg by animateColorAsState(
+                        targetValue = if (selected) Color.White else IslandColors.TextSecondary,
+                        animationSpec = MotionTokens.spatialFast(),
+                        label = "ringer_seg_fg_$label"
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(CircleShape)
+                            .background(segBg)
+                            .clickable {
+                                onHaptic()
+                                val applied = app.quickTogglesManager.setRingerMode(mode)
+                                if (applied) {
+                                    app.soundManager.playToggle(isOn = mode == android.media.AudioManager.RINGER_MODE_NORMAL)
+                                } else {
+                                    app.soundManager.playError()
+                                    app.islandController.showTransientBanner("Allow Do Not Disturb access for Silent")
+                                }
+                            }
+                            .testTag("island_ringer_${label.lowercase()}")
+                    ) {
+                        Icon(icon, contentDescription = "$label mode", tint = segFg, modifier = Modifier.size(12.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = label,
+                            color = segFg,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
 
@@ -1549,61 +1661,6 @@ fun ToolsIslandPanel(
                     app.islandController.collapseToIdle()
                     ScreenRecorderManager.startRecording(context)
                 }
-            }
-        }
-
-        // §12-1 Daily Data-Usage Meter Card (zero new permissions, TrafficStats midnight baseline)
-        if (settings.dailyDataUsageEnabled) {
-            val dayKey = remember {
-                java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
-            }
-            val totalBytesNow = remember {
-                (android.net.TrafficStats.getTotalRxBytes().coerceAtLeast(0L) +
-                    android.net.TrafficStats.getTotalTxBytes().coerceAtLeast(0L))
-            }
-            val dataSnap = remember(totalBytesNow, dayKey, settings.dailyDataBaselineBytes, settings.dailyDataBaselineDayKey, settings.dailyDataCapMb) {
-                com.example.system.SettingsRepository.computeDailyDataUsage(totalBytesNow, dayKey, settings)
-            }
-            LaunchedEffect(dataSnap.updatedBaselineBytes, dataSnap.shouldFireCapAlert) {
-                if (settings.dailyDataBaselineBytes != dataSnap.updatedBaselineBytes || settings.dailyDataBaselineDayKey != dayKey) {
-                    app.settingsRepository.update {
-                        it.copy(dailyDataBaselineBytes = dataSnap.updatedBaselineBytes, dailyDataBaselineDayKey = dayKey)
-                    }
-                }
-                if (dataSnap.shouldFireCapAlert) {
-                    app.settingsRepository.update { it.copy(dailyDataAlertedDayKey = dayKey) }
-                    app.islandController.upsertActivity(
-                        IslandActivity.Alert(
-                            id = "alert_data_cap_$dayKey",
-                            kind = AlertKind.DATA_USAGE_WARNING,
-                            title = "Data ${(dataSnap.fraction * 100f).toInt()}% of cap",
-                            subtitle = "${com.example.system.SettingsRepository.formatDataUsage(dataSnap.usedMb)} / ${dataSnap.capMb}MB today"
-                        ),
-                        autoShowCompact = true,
-                        autoDismissMs = 2500L
-                    )
-                }
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0x18FFFFFF))
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                    .testTag("tools_daily_data_card")
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(Icons.Filled.DataUsage, contentDescription = "Daily data", tint = IslandColors.AccentCyan, modifier = Modifier.size(14.dp))
-                    Text("Today's data", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                }
-                Text(
-                    text = "${com.example.system.SettingsRepository.formatDataUsage(dataSnap.usedMb)} / ${com.example.system.SettingsRepository.formatDataUsage(dataSnap.capMb.toFloat())}",
-                    color = if (dataSnap.fraction >= 0.9f) IslandColors.AccentAmber else IslandColors.AccentCyan,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
-                )
             }
         }
 
@@ -4009,3 +4066,29 @@ fun AlertsIslandPanel(
         }
     }
 }
+
+/**
+ * Resolves the island Tools panel quick-toggle grid without truncating via .take(6).
+ * When [lockScreenActionEnabled] is true, [QuickToggleType.LOCK_SCREEN] is placed in
+ * the first row (index <= 2) while preserving all other enabled toggles in order.
+ */
+internal fun resolveToolsGridToggles(
+    includedQuickToggles: List<QuickToggleType>,
+    lockScreenActionEnabled: Boolean
+): List<QuickToggleType> {
+    val primary = includedQuickToggles.filter {
+        it != QuickToggleType.SELECT_OCR &&
+            it != QuickToggleType.VAULT_CAPTURE &&
+            (it != QuickToggleType.LOCK_SCREEN || lockScreenActionEnabled)
+    }
+    val base = if (primary.isNotEmpty()) primary.toMutableList() else includedQuickToggles.toMutableList()
+    if (lockScreenActionEnabled) {
+        base.remove(QuickToggleType.LOCK_SCREEN)
+        val insertIndex = 2.coerceAtMost(base.size)
+        base.add(insertIndex, QuickToggleType.LOCK_SCREEN)
+    } else {
+        base.remove(QuickToggleType.LOCK_SCREEN)
+    }
+    return base
+}
+

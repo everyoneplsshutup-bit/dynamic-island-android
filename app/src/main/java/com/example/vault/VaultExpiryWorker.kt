@@ -13,9 +13,6 @@ class VaultExpiryWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? DynamicIslandApp ?: return Result.failure()
         app.vaultManager.processExpirations()
-        runCatching {
-            app.database.taskDao().deleteCompletedOlderThan(System.currentTimeMillis() - 24L * 60 * 60 * 1000L)
-        }
         return Result.success()
     }
 
@@ -32,9 +29,6 @@ class VaultPurgeWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? DynamicIslandApp ?: return Result.failure()
         app.vaultManager.processExpirations()
-        runCatching {
-            app.database.taskDao().deleteCompletedOlderThan(System.currentTimeMillis() - 24L * 60 * 60 * 1000L)
-        }
         return Result.success()
     }
 }

@@ -44,6 +44,7 @@ data class ContactMatch(
 
 data class SearchResults(
     val inlineMathResult: String? = null,
+    val conversionResult: ConversionResult? = null,
     val apps: List<LaunchableApp> = emptyList(),
     val notes: List<NoteEntity> = emptyList(),
     val contacts: List<ContactMatch> = emptyList(),
@@ -155,7 +156,8 @@ class SearchEngine(
             )
         }
 
-        val math = CalculatorEngine.evaluateInlineExpression(trimmed)
+        val conversion = UnitConverter.evaluate(trimmed)
+        val math = if (conversion == null) CalculatorEngine.evaluateInlineExpression(trimmed) else null
         val matchingApps = allApps.filter {
             it.label.contains(trimmed, ignoreCase = true) ||
                 it.packageName.contains(trimmed, ignoreCase = true)
@@ -169,6 +171,7 @@ class SearchEngine(
 
         SearchResults(
             inlineMathResult = math,
+            conversionResult = conversion,
             apps = matchingApps,
             notes = notes,
             contacts = contacts,

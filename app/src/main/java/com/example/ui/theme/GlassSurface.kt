@@ -59,6 +59,60 @@ import kotlin.math.sin
 val LocalAppBackdrop = staticCompositionLocalOf<LayerBackdrop?> { null }
 val LocalLiveBackdropSnapshot = staticCompositionLocalOf<LiveBackdropSnapshot?> { null }
 
+internal const val LIQUID_REFRACT_PANEL_PX = 24f
+internal const val LIQUID_REFRACT_PILL_PX = 18f
+internal const val LIQUID_BEND_SCALE = -140f
+internal const val LIQUID_CHROMA = 8.0f
+internal const val DARK_STYLE_TOP_SHEEN_ALPHA = 0.09f
+
+/**
+ * Generates a luminous horizontal wallpaper bitmap wrapped in a [LiveBackdropSnapshot]
+ * so Settings preview cards execute the exact same [LIQUID_EDGE_AGSL] shader path as the overlay (S12).
+ */
+@Composable
+fun rememberAgslPreviewBackdropSnapshot(accentColor: Color): LiveBackdropSnapshot {
+    val accentArgb = accentColor.hashCode()
+    return remember(accentArgb) {
+        val w = 360
+        val h = 96
+        val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        val c = android.graphics.Canvas(bmp)
+        val r = (accentColor.red * 255f).toInt().coerceIn(0, 255)
+        val g = (accentColor.green * 255f).toInt().coerceIn(0, 255)
+        val b = (accentColor.blue * 255f).toInt().coerceIn(0, 255)
+        val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        p.shader = android.graphics.LinearGradient(
+            0f, 0f, w.toFloat(), h.toFloat(),
+            intArrayOf(
+                android.graphics.Color.argb(255, (r * 0.72f).toInt(), (g * 0.72f).toInt(), (b * 0.72f).toInt()),
+                android.graphics.Color.rgb(31, 43, 68),
+                android.graphics.Color.argb(255, (r * 0.85f).toInt(), (g * 0.85f).toInt(), (b * 0.85f).toInt()),
+                android.graphics.Color.rgb(24, 34, 54)
+            ),
+            null,
+            android.graphics.Shader.TileMode.CLAMP
+        )
+        c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
+        // High-contrast vertical luminous bands so rim bending is unmistakable in preview
+        p.shader = null
+        p.color = android.graphics.Color.argb(110, 255, 255, 255)
+        for (x in 24 until w step 48) {
+            c.drawRect(x.toFloat(), 0f, (x + 6).toFloat(), h.toFloat(), p)
+        }
+        LiveBackdropSnapshot(
+            bitmap = bmp,
+            frameTimestampMs = android.os.SystemClock.elapsedRealtime(),
+            downscaleWidthPx = w,
+            downscaleHeightPx = h,
+            screenWidthPx = w,
+            screenHeightPx = h,
+            isProjectionSessionActive = true,
+            capturedWhileIdle = true,
+            isFrozenForOpenPanel = true
+        )
+    }
+}
+
 /**
  * deepika-builds/liquid-glass AGSL shader:
  * - Samples ONLY the captured live background bitmap (never the pill's own foreground/gradient/border).
@@ -90,7 +144,7 @@ internal const val LIQUID_EDGE_AGSL = """
         float r = clamp(iCornerRadius, 1.0, min(halfSize.x, halfSize.y));
 
         float dist = sdRoundedBox(p, halfSize, r);
-        float rimWidth = clamp(minHalf * 0.16, 22.0, 58.0);
+        float rimWidth = clamp(minHalf * 0.22, 28.0, 72.0);
         float t = clamp((dist + rimWidth) / max(rimWidth, 1.0), 0.0, 1.0);
         float lensMask = t * t * (3.0 - 2.0 * t);
 
@@ -184,11 +238,15 @@ class ReusableLiquidRefractionPainter {
             shader.setInputShader("backgroundTex", bmpShader)
             shader.setFloatUniform("iResolution", widthPx, heightPx)
             shader.setFloatUniform("iLightPos", widthPx * 0.24f, heightPx * 0.11f)
-            // Stronger, crisper rim refraction within locked deepika defaults (iBendScale = -112f)
-            val refractStrengthPx = if (minOf(widthPx, heightPx) >= 240f) 16.5f else 12.5f
+            // Stronger optical rim refraction (§3-2): 24/18 px, -140f bend, 8.0f chroma
+            val refractStrengthPx = if (minOf(widthPx, heightPx) >= 240f) {
+                LIQUID_REFRACT_PANEL_PX
+            } else {
+                LIQUID_REFRACT_PILL_PX
+            }
             shader.setFloatUniform("iRefractStrength", refractStrengthPx)
-            shader.setFloatUniform("iBendScale", -112f)
-            shader.setFloatUniform("iChroma", 6.0f)
+            shader.setFloatUniform("iBendScale", LIQUID_BEND_SCALE)
+            shader.setFloatUniform("iChroma", LIQUID_CHROMA)
             shader.setFloatUniform("iCornerRadius", clampedRadius)
             ShaderBrush(shader).also {
                 cachedBrush = it
@@ -259,17 +317,35 @@ fun Modifier.islandGlassChrome(
 ): Modifier = composed {
     val effectiveStyle = if (solidFallback) PillStyle.BLACK else pillStyle
     if (effectiveStyle == PillStyle.BLACK) {
+        // §3-6: Solid dark identity with subtle top sheen & specular rim (Apple dark island depth)
+        val darkSheenBrush = Brush.verticalGradient(
+            colorStops = arrayOf(
+                0.0f to Color.White.copy(alpha = 0.09f),
+                0.28f to Color.White.copy(alpha = 0.025f),
+                1.0f to Color.Transparent
+            )
+        )
         val base = this
             .clip(shape)
             .background(IslandColors.PillBlack)
+            .background(darkSheenBrush)
         if (!allowDarkBorder && !isHighlighted) return@composed base
-        val borderBrush = IslandColors.liquidBorderBrush(
-            useGlass = false,
-            isHighlighted = isHighlighted,
-            accentColor = accentColor,
-            isLiquidStyle = false
+        val darkRimBrush = Brush.verticalGradient(
+            colors = if (isHighlighted) {
+                listOf(
+                    Color.White.copy(alpha = 0.42f),
+                    accentColor.copy(alpha = 0.65f),
+                    Color.White.copy(alpha = 0.14f)
+                )
+            } else {
+                listOf(
+                    Color.White.copy(alpha = 0.24f),
+                    Color.White.copy(alpha = 0.09f),
+                    Color.White.copy(alpha = 0.04f)
+                )
+            }
         )
-        return@composed base.border(if (isHighlighted) 1.5.dp else 1.dp, borderBrush, shape)
+        return@composed base.border(if (isHighlighted) 1.4.dp else 0.9.dp, darkRimBrush, shape)
     }
 
     val density = glassDensity.coerceIn(0f, 1f)
@@ -294,19 +370,12 @@ fun Modifier.islandGlassChrome(
         isLiquidStyle = isLiquid
     )
 
-    val kyantBackdropMod = if (backdrop != null && !reduceGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    val kyantBackdropMod = if (backdrop != null && !isLiquid && !reduceGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         Modifier.drawBackdrop(
             backdrop = backdrop,
             shape = { shape },
             effects = {
-                backdropBlur(radius = if (isLiquid) 6.dp.toPx() else 22.dp.toPx())
-                if (isLiquid) {
-                    lens(
-                        refractionHeight = 18.dp.toPx(),
-                        refractionAmount = 32.dp.toPx(),
-                        depthEffect = true
-                    )
-                }
+                backdropBlur(radius = 20.dp.toPx())
             }
         )
     } else {

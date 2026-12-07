@@ -125,7 +125,9 @@ fun OcrSelectionOverlay(
     var dragFingerY by remember(tokens) { mutableFloatStateOf(selection.anchorY) }
     var lastTapTimeMs by remember { mutableLongStateOf(0L) }
     var tapStreak by remember { mutableIntStateOf(0) }
-    var cycleTier by remember(tokens) { mutableIntStateOf(0) }
+    var cycleTier by remember(tokens) {
+        mutableIntStateOf(initialOcrCycleTier(draftStartIdx, draftEndIdx, tokens.size))
+    }
 
     LaunchedEffect(activeHandle, dragFingerX, dragFingerY, magnifier) {
         if (magnifier != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -677,3 +679,15 @@ private fun buildLoupeSnippet(tokens: List<OcrTextToken>, focusIdx: Int): String
     val to = (focusIdx + 1).coerceAtMost(tokens.lastIndex)
     return tokens.subList(from, to + 1).joinToString(" ") { it.text }
 }
+
+/**
+ * Re-bases tap-cycle tier to match the initial selection span so the first tap inside
+ * a block selection advances to All (tier 3) instead of shrinking to sentence (tier 1).
+ * Tiers: 0 = word, 1 = sentence, 2 = block, 3 = all.
+ */
+internal fun initialOcrCycleTier(startIdx: Int, endIdx: Int, totalTokens: Int): Int = when {
+    totalTokens <= 1 || endIdx <= startIdx -> 0
+    startIdx <= 0 && endIdx >= totalTokens - 1 -> 3
+    else -> 2
+}
+

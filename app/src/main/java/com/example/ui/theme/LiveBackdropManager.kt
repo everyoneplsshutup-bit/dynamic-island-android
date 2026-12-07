@@ -78,9 +78,15 @@ class LiveBackdropManager(
         const val STALE_THRESHOLD_MS = 1200L
         const val COMPACT_STALE_THRESHOLD_MS = 10_000L
         const val POST_CLOSE_CAPTURE_GRACE_MS = 1500L
-        const val DOWNSCALE_FACTOR = 2
+        const val PRE_MORPH_FRESH_MS = 100L
+        const val DOWNSCALE_FACTOR = 1
+        const val ADAPTIVE_FALLBACK_DOWNSCALE = 1.5f
+        const val COPY_BUDGET_MS = 28L
         private const val SPARSE_GRID_SIZE = 8
         private const val BLACK_CHANNEL_THRESHOLD = 4
+
+        fun resolveAdaptiveDownscaleFactor(lastCopyMs: Long): Float =
+            if (lastCopyMs > COPY_BUDGET_MS) ADAPTIVE_FALLBACK_DOWNSCALE else DOWNSCALE_FACTOR.toFloat()
     }
 
     private val _snapshot = MutableStateFlow(LiveBackdropSnapshot())
@@ -98,6 +104,13 @@ class LiveBackdropManager(
     @Volatile
     private var pendingRetireBitmap: Bitmap? = null
 
+    @Volatile
+    private var preMorphCaptureHandler: (() -> Unit)? = null
+
+    @Volatile
+    var lastFrameCopyDurationMs: Long = 0L
+        private set
+
     private val overlayHideHandlers = CopyOnWriteArrayList<(Boolean) -> Unit>()
 
     fun registerOverlayHideHandler(handler: (Boolean) -> Unit) {
@@ -108,6 +121,32 @@ class LiveBackdropManager(
 
     fun unregisterOverlayHideHandler(handler: (Boolean) -> Unit) {
         overlayHideHandlers.remove(handler)
+    }
+
+    fun registerPreMorphCaptureHandler(handler: (() -> Unit)?) {
+        preMorphCaptureHandler = handler
+    }
+
+    fun recordFrameCopyDurationMs(durationMs: Long) {
+        lastFrameCopyDurationMs = durationMs.coerceAtLeast(0L)
+    }
+
+    /**
+     * Triggers a guarded single-frame capture before opening MEDIUM/EXPANDED if the current
+     * snapshot is older than [maxAgeMs] (default 100ms) and outside the post-close grace window.
+     * Returns true if a pre-morph capture request was dispatched.
+     */
+    fun requestPreMorphCaptureIfNeeded(maxAgeMs: Long = PRE_MORPH_FRESH_MS): Boolean {
+        val now = clockMs()
+        if (isWithinPostCloseGrace(now)) return false
+        val snap = _snapshot.value
+        val ageMs = if (snap.frameTimestampMs > 0L) (now - snap.frameTimestampMs).coerceAtLeast(0L) else Long.MAX_VALUE
+        if (snap.bitmap != null && !snap.bitmap.isRecycled && ageMs <= maxAgeMs) {
+            return false
+        }
+        val handler = preMorphCaptureHandler ?: return false
+        handler.invoke()
+        return true
     }
 
     fun isLiveFrameUsableNow(): Boolean = _snapshot.value.isUsableAt(clockMs(), staleThresholdMs)
