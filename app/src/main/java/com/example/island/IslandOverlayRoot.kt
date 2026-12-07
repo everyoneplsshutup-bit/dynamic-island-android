@@ -128,6 +128,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -608,14 +609,14 @@ fun IslandOverlayRoot(
                 if (initialState == IslandMode.EXPANDED || initialState == IslandMode.MEDIUM) {
                     MotionTokens.round7CloseSpec(effectiveStyle, durationScale)
                 } else {
-                    MotionTokens.round7OpenSpec(effectiveStyle, durationScale)
+                    MotionTokens.lineEntranceSpec(effectiveStyle, durationScale)
                 }
             }
             targetState == IslandMode.MEDIUM -> {
                 if (initialState == IslandMode.EXPANDED) {
                     MotionTokens.round7CloseSpec(effectiveStyle, durationScale)
                 } else {
-                    MotionTokens.round7OpenSpec(effectiveStyle, durationScale)
+                    MotionTokens.mediumEntranceSpec(effectiveStyle, durationScale)
                 }
             }
             targetState == IslandMode.EXPANDED -> {
@@ -625,7 +626,7 @@ fun IslandOverlayRoot(
                     MotionTokens.openingEffectSpec(settings.openingEffect, effectiveStyle, elasticity, durationScale)
                 }
             }
-            else -> MotionTokens.round7OpenSpec(effectiveStyle, durationScale)
+            else -> MotionTokens.fallbackMorphSpec(effectiveStyle, durationScale)
         }
     }
 
@@ -1148,6 +1149,14 @@ fun IslandOverlayRoot(
                                     return@CompositionLocalProvider
                                 }
                                 val showCompanion = state.mode == IslandMode.SPLIT && state.secondaryActivity != null
+                                val splitLayout = remember(exclusionZone.screenWidthPx, exclusionZone.density, compactMetrics.totalWidthDp, showCompanion) {
+                                    computeConstrainedSplitLayout(
+                                        screenWidthDp = exclusionZone.screenWidthPx / exclusionZone.density.coerceAtLeast(1f),
+                                        primaryWidthDp = compactMetrics.totalWidthDp,
+                                        showCompanion = showCompanion
+                                    )
+                                }
+                                val metaballActive = settings.metaballRenderEffect && showCompanion && !reduceMotion
                                 val companionView: @Composable () -> Unit = {
                                     AnimatedVisibility(
                                         visible = showCompanion,
@@ -1179,6 +1188,7 @@ fun IslandOverlayRoot(
                                                 reduceGlass = settings.reduceGlass,
                                                 solidFallback = settings.solidFallback,
                                                 crossWindowBlurActive = crossWindowBlurSupported,
+                                                sizeDp = splitLayout.companionSizeDp,
                                                 onClick = {
                                                     onRequestHaptic()
                                                     app.islandController.swapPrimaryAndSecondary()
@@ -1188,10 +1198,12 @@ fun IslandOverlayRoot(
                                     }
                                 }
 
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                // §1 Split metaball layer: RenderEffect applies ONLY to background pill shells,
+                                // NEVER to foreground text, timer digits, or icons.
+                                Box(
+                                    contentAlignment = Alignment.Center,
                                     modifier = Modifier
+                                        .widthIn(max = splitLayout.maxAllowedRowWidthDp.dp)
                                         .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                                         .onGloballyPositioned { coords ->
                                             val b = coords.boundsInWindow()
@@ -1204,7 +1216,6 @@ fun IslandOverlayRoot(
                                                 )
                                             )
                                         }
-                                        .metaballParentLayer(settings.metaballRenderEffect && showCompanion && !reduceMotion)
                                         .graphicsLayer {
                                             val pull = pullDownProgressProvider()
                                             val hold = holdProgressProvider()
@@ -1227,28 +1238,98 @@ fun IslandOverlayRoot(
                                             app.islandController.openFromPill(settings.twoStageOpen)
                                         }
                                 ) {
-                                    if (settings.companionPosition == CompanionPosition.LEFT) {
-                                        companionView()
-                                    }
-                                    CompactPillView(
-                                        state = state,
-                                        settings = settings,
-                                        exclusionZone = exclusionZone,
-                                        accentColor = effectiveAccentColor,
-                                        musicAccent = musicAccent,
-                                        isPlaying = mediaState.isPlaying,
-                                        albumArt = mediaState.albumArt,
-                                        effectivePillStyle = effectivePillStyle,
-                                        crossWindowBlurSupported = crossWindowBlurSupported,
-                                        onCopyOtp = { code ->
-                                            onRequestHaptic()
-                                            app.clipboardMonitor.copySensitiveOtp(code)
-                                            app.soundManager.playCopy()
-                                            app.islandController.showTransientBanner("OTP copied · clears in 60s")
+                                    // Background-only shell layer with metaball RenderEffect (clipped inside status-bar clearance)
+                                    if (metaballActive) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(splitLayout.gapDp.dp),
+                                            modifier = Modifier
+                                                .clipToBounds()
+                                                .metaballParentLayer(true)
+                                                .testTag("split_metaball_shell_layer")
+                                        ) {
+                                            val shellColor = if (effectivePillStyle == PillStyle.BLACK) {
+                                                Color.Black
+                                            } else {
+                                                Color(0xD80A0C12)
+                                            }
+                                            if (settings.companionPosition == CompanionPosition.LEFT) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(splitLayout.companionSizeDp.dp)
+                                                        .clip(CircleShape)
+                                                        .background(shellColor)
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(splitLayout.clampedPrimaryWidthDp.dp)
+                                                    .height(compactMetrics.pillHeightDp.dp)
+                                                    .clip(CircleShape)
+                                                    .background(shellColor)
+                                            )
+                                            if (settings.companionPosition == CompanionPosition.RIGHT) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(splitLayout.companionSizeDp.dp)
+                                                        .clip(CircleShape)
+                                                        .background(shellColor)
+                                                )
+                                            }
                                         }
-                                    )
-                                    if (settings.companionPosition == CompanionPosition.RIGHT) {
-                                        companionView()
+                                    }
+
+                                    // Foreground crisp content layer — ZERO RenderEffect / ZERO blur
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(splitLayout.gapDp.dp),
+                                        modifier = Modifier.testTag("split_content_layer")
+                                    ) {
+                                        if (settings.companionPosition == CompanionPosition.LEFT) {
+                                            companionView()
+                                        }
+                                        CompactPillView(
+                                            state = state,
+                                            settings = settings,
+                                            exclusionZone = exclusionZone,
+                                            accentColor = effectiveAccentColor,
+                                            musicAccent = musicAccent,
+                                            isPlaying = mediaState.isPlaying,
+                                            albumArt = mediaState.albumArt,
+                                            effectivePillStyle = effectivePillStyle,
+                                            crossWindowBlurSupported = crossWindowBlurSupported,
+                                            onCopyOtp = { code ->
+                                                onRequestHaptic()
+                                                app.clipboardMonitor.copySensitiveOtp(code)
+                                                app.soundManager.playCopy()
+                                                app.islandController.showTransientBanner("OTP copied · clears in 60s")
+                                            },
+                                            onApproveAction = { act, action ->
+                                                onRequestHaptic()
+                                                val res = NotificationActionBridge.executeAction(action)
+                                                app.islandController.showTransientBanner(
+                                                    if (res.success) "✓ Approved" else "Open app to act"
+                                                )
+                                                if (res.success) {
+                                                    app.islandController.dismissNotificationById(act.id)
+                                                    app.islandController.collapse()
+                                                }
+                                            },
+                                            onDenyAction = { act, action ->
+                                                onRequestHaptic()
+                                                val res = NotificationActionBridge.executeAction(action)
+                                                app.islandController.showTransientBanner(
+                                                    if (res.success) "✕ Denied" else "Open app to act"
+                                                )
+                                                if (res.success) {
+                                                    app.islandController.dismissNotificationById(act.id)
+                                                    app.islandController.collapse()
+                                                }
+                                            }
+                                        )
+                                        if (settings.companionPosition == CompanionPosition.RIGHT) {
+                                            companionView()
+                                        }
                                     }
                                 }
                             }
@@ -1860,7 +1941,9 @@ fun CompactPillView(
     albumArt: Bitmap? = null,
     effectivePillStyle: PillStyle = if (settings.solidFallback) PillStyle.BLACK else settings.pillStyle,
     crossWindowBlurSupported: Boolean = false,
-    onCopyOtp: (String) -> Unit = {}
+    onCopyOtp: (String) -> Unit = {},
+    onApproveAction: (IslandActivity.NotificationPreview, NotificationActionItem) -> Unit = { _, _ -> },
+    onDenyAction: (IslandActivity.NotificationPreview, NotificationActionItem) -> Unit = { _, _ -> }
 ) {
     val activity = state.primaryActivity
     val hideTextOnLock = state.isDeviceLocked && settings.lockScreenPreset == LockScreenPreset.PRIVACY_HIDE_TEXT
@@ -1937,7 +2020,7 @@ fun CompactPillView(
             entranceScale.snapTo(1f)
             entranceAlpha.snapTo(1f)
             musicScaleX.snapTo(0.90f)
-            musicScaleX.animateTo(1f, animationSpec = MotionTokens.round7OpenSpec())
+            musicScaleX.animateTo(1f, animationSpec = MotionTokens.musicCompactEntranceSpec())
         } else {
             entranceScale.snapTo(1f)
             entranceAlpha.snapTo(1f)
@@ -2249,6 +2332,58 @@ fun CompactPillView(
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1
                                     )
+                                }
+                            }
+                        } else if (!hideTextOnLock && activity.actions.any {
+                                NotificationActionBridge.isApproveAction(it.title) || NotificationActionBridge.isDenyAction(it.title)
+                            }
+                        ) {
+                            // S7: Inline one-tap Approve / Deny orbs directly on the COMPACT pill
+                            val approveAct = activity.actions.firstOrNull { NotificationActionBridge.isApproveAction(it.title) }
+                            val denyAct = activity.actions.firstOrNull { NotificationActionBridge.isDenyAction(it.title) }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                                modifier = Modifier
+                                    .widthIn(max = maxTextW)
+                                    .debugCameraDeadZoneGuard(exclusionZone, "notif_compact_approve_deny")
+                                    .testTag("compact_notif_inline_actions")
+                            ) {
+                                if (approveAct != null) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(24.dp)
+                                            .clip(CircleShape)
+                                            .background(IslandColors.AccentGreen.copy(alpha = 0.88f))
+                                            .clickable { onApproveAction(activity, approveAct) }
+                                            .testTag("line_notif_approve_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Check,
+                                            contentDescription = approveAct.title,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                }
+                                if (denyAct != null) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(24.dp)
+                                            .clip(CircleShape)
+                                            .background(IslandColors.AccentRed.copy(alpha = 0.88f))
+                                            .clickable { onDenyAction(activity, denyAct) }
+                                            .testTag("line_notif_deny_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Close,
+                                            contentDescription = denyAct.title,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
                                 }
                             }
                         } else {
@@ -2603,12 +2738,13 @@ private fun SplitSecondaryBubble(
     reduceGlass: Boolean,
     solidFallback: Boolean,
     crossWindowBlurActive: Boolean,
+    sizeDp: Float = 37f,
     onClick: () -> Unit
 ) {
     Box(modifier = Modifier.clickable(onClick = onClick).testTag("split_companion_bubble")) {
         Box(
             modifier = Modifier
-                .size(37.dp)
+                .size(sizeDp.dp)
                 .islandGlassChrome(
                     shape = CircleShape,
                     pillStyle = effectivePillStyle,
@@ -3066,14 +3202,20 @@ fun LineExpandedPillView(
                     ) {
                         Icon(tabIcon(state.activeTab), contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
                     }
-                    Text(
-                        text = state.activeTab.title,
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    val safeLineTitle = resolveLineTabTitle(state.activeTab.title, sideWidthDp)
+                    if (safeLineTitle != null) {
+                        Text(
+                            text = safeLineTitle,
+                            style = TextStyle(
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
         }
@@ -4092,80 +4234,95 @@ fun MediumPillView(
                     val frac = if (timerState.totalMs > 0L) {
                         (timerState.remainingMs.toFloat() / timerState.totalMs.toFloat()).coerceIn(0f, 1f)
                     } else 0f
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        LiquidGlassGaugeRing(
-                            progress = frac,
-                            accentColor = accentColor,
-                            centerPrimary = TimerEngine.formatDuration(timerState.remainingMs),
-                            centerCaption = primary.label.ifBlank { "TIMER" }.uppercase(),
-                            sizeDp = 92f,
-                            strokeDp = 6f
-                        )
-
-                        Box(
-                            modifier = Modifier
-                                .width(1.dp)
-                                .height(62.dp)
-                                .background(
-                                    Brush.verticalGradient(
-                                        listOf(Color.Transparent, Color.White.copy(alpha = 0.24f), Color.Transparent)
-                                    )
-                                )
-                        )
-
                         Row(
-                            modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                LiquidGlassOrbButton(
-                                    onClick = {
-                                        onRequestHaptic()
-                                        if (timerState.isRunning) app.timerEngine.pauseTimer() else app.timerEngine.resumeTimer()
-                                    },
-                                    sizeDp = 50f,
-                                    accentColor = accentColor,
-                                    highlighted = true,
-                                    solidDark = solidDark
-                                ) {
-                                    Icon(
-                                        imageVector = if (timerState.isRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                        contentDescription = "Toggle timer",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(24.dp)
+                            LiquidGlassGaugeRing(
+                                progress = frac,
+                                accentColor = accentColor,
+                                centerPrimary = TimerEngine.formatDuration(timerState.remainingMs),
+                                centerCaption = primary.label.ifBlank { "TIMER" }.uppercase(),
+                                sizeDp = 86f,
+                                strokeDp = 6f
+                            )
+
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .height(56.dp)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(Color.Transparent, Color.White.copy(alpha = 0.24f), Color.Transparent)
+                                        )
+                                    )
+                            )
+
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    LiquidGlassOrbButton(
+                                        onClick = {
+                                            onRequestHaptic()
+                                            if (timerState.isRunning) app.timerEngine.pauseTimer() else app.timerEngine.resumeTimer()
+                                        },
+                                        sizeDp = 48f,
+                                        accentColor = accentColor,
+                                        highlighted = true,
+                                        solidDark = solidDark
+                                    ) {
+                                        Icon(
+                                            imageVector = if (timerState.isRunning) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                            contentDescription = "Toggle timer",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = if (timerState.isRunning) "Pause" else "Resume",
+                                        color = Color.White.copy(alpha = 0.84f),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium
                                     )
                                 }
-                                Text(
-                                    text = if (timerState.isRunning) "Pause" else "Resume",
-                                    color = Color.White.copy(alpha = 0.84f),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                LiquidGlassOrbButton(
-                                    onClick = { onRequestHaptic(); app.timerEngine.cancelTimer() },
-                                    sizeDp = 50f,
-                                    accentColor = accentColor,
-                                    solidDark = solidDark
-                                ) {
-                                    Icon(Icons.Filled.Close, contentDescription = "Cancel timer", tint = Color.White, modifier = Modifier.size(22.dp))
+                                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    LiquidGlassOrbButton(
+                                        onClick = { onRequestHaptic(); app.timerEngine.cancelTimer() },
+                                        sizeDp = 48f,
+                                        accentColor = accentColor,
+                                        solidDark = solidDark
+                                    ) {
+                                        Icon(Icons.Filled.Close, contentDescription = "Cancel timer", tint = Color.White, modifier = Modifier.size(20.dp))
+                                    }
+                                    Text(
+                                        text = "Cancel",
+                                        color = Color.White.copy(alpha = 0.80f),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
                                 }
-                                Text(
-                                    text = "Cancel",
-                                    color = Color.White.copy(alpha = 0.80f),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
                             }
                         }
+                        // §4 Quick timer boost chips (+30s / +1m / +5m / +10m) in MEDIUM timer hero
+                        com.example.system.TimerBoostChipRow(
+                            accentColor = accentColor,
+                            useGlass = !solidDark,
+                            onAddTime = { deltaMs ->
+                                onRequestHaptic()
+                                app.soundManager.playTimerSet()
+                                app.timerEngine.addTime(deltaMs)
+                            }
+                        )
                     }
                 }
 
@@ -4524,10 +4681,16 @@ fun MediumPillView(
                 }
 
                 else -> {
-                    // §2 Live Home for MEDIUM no-activity state (170..240 dp tall, clean at 393 dp)
-                    val liveHomeNowMs = remember { System.currentTimeMillis() }
+                    // §2 Live Home for MEDIUM no-activity state with live 20s minute-tick refresh
+                    var liveHomeNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+                    LaunchedEffect(Unit) {
+                        while (isActive) {
+                            liveHomeNowMs = System.currentTimeMillis()
+                            delay(MEDIUM_CLOCK_TICK_MS)
+                        }
+                    }
                     val clockText = remember(liveHomeNowMs) {
-                        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(liveHomeNowMs))
+                        formatMediumLiveClock(liveHomeNowMs)
                     }
                     val dateText = remember(liveHomeNowMs) {
                         SimpleDateFormat("EEE, d MMM", Locale.getDefault()).format(Date(liveHomeNowMs))
@@ -5310,7 +5473,8 @@ private fun ExpandedTabBodyStage(
                     onTimerSetSound = { app.soundManager.playTimerSet() },
                     onStartSleepTimer = { durationMs -> app.timerEngine.startSleepTimer(durationMs) },
                     focusTimerEnabled = settings.focusTimerEnabled,
-                    onStartFocusTimer = { app.timerEngine.startFocusTimer() }
+                    onStartFocusTimer = { app.timerEngine.startFocusTimer() },
+                    onAddTime = { deltaMs -> app.timerEngine.addTime(deltaMs) }
                 )
 
                 IslandTab.SEARCH -> SearchIslandPanel(
@@ -5633,7 +5797,60 @@ internal fun computeRingArcStretch(dragX: Float, dragY: Float): Pair<Float, Floa
 internal fun shouldHideCompactPillForOcr(state: IslandState): Boolean =
     state.isSelectModeActive || state.ocrSelection != null
 
-internal const val STAGE_RETURN_TO_PILL_DELAY_MS = 220
+internal const val STAGE_RETURN_TO_PILL_DELAY_MS = 480
+internal const val MEDIUM_CLOCK_TICK_MS = 20_000L
+
+internal data class ConstrainedSplitLayout(
+    val maxAllowedRowWidthDp: Float,
+    val clampedPrimaryWidthDp: Float,
+    val companionSizeDp: Float,
+    val gapDp: Float
+)
+
+/**
+ * §1 Constrains SPLIT collapsed bar + companion bubble + metaball blur halo inside the
+ * safe status-bar clearance (STATUS_BAR_SIDE_CLEARANCE_DP = 74dp per side) so no smeared
+ * blob can overlap wifi, signal, or battery icons at any queue size.
+ */
+internal fun computeConstrainedSplitLayout(
+    screenWidthDp: Float,
+    primaryWidthDp: Float,
+    showCompanion: Boolean
+): ConstrainedSplitLayout {
+    val maxRow = (screenWidthDp - 2f * DeadZoneGeometry.STATUS_BAR_SIDE_CLEARANCE_DP).coerceAtLeast(180f)
+    if (!showCompanion) {
+        return ConstrainedSplitLayout(
+            maxAllowedRowWidthDp = maxRow,
+            clampedPrimaryWidthDp = primaryWidthDp.coerceAtMost(maxRow),
+            companionSizeDp = 37f,
+            gapDp = 8f
+        )
+    }
+    val gap = if (primaryWidthDp + 8f + 37f > maxRow) 5f else 8f
+    val bubble = if (primaryWidthDp + gap + 37f > maxRow) 33f else 37f
+    val clampedPrimary = primaryWidthDp.coerceAtMost((maxRow - bubble - gap).coerceAtLeast(120f))
+    return ConstrainedSplitLayout(
+        maxAllowedRowWidthDp = maxRow,
+        clampedPrimaryWidthDp = clampedPrimary,
+        companionSizeDp = bubble,
+        gapDp = gap
+    )
+}
+
+/**
+ * M2: Never render a truncated fragment (like "Ale…") in the narrow LINE side slot.
+ * Hides the label (icon-only) until the slot has enough horizontal room to display it whole.
+ */
+internal fun resolveLineTabTitle(title: String, availableSideWidthDp: Float): String? {
+    val trimmed = title.trim()
+    if (trimmed.isEmpty()) return null
+    // Approximate width needed: 22dp icon + 5dp gap + ~7dp per char at 11sp SemiBold + 6dp buffer
+    val estimatedRequiredDp = 33f + trimmed.length * 7.2f
+    return if (availableSideWidthDp >= estimatedRequiredDp) trimmed else null
+}
+
+internal fun formatMediumLiveClock(nowMs: Long): String =
+    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(nowMs))
 
 internal enum class MediumLiveHeroKind {
     MUSIC,

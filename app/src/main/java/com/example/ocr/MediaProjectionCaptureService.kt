@@ -684,8 +684,11 @@ class MediaProjectionCaptureService : Service() {
         } else {
             dm.widthPixels.coerceAtLeast(2) to dm.heightPixels.coerceAtLeast(2)
         }
-        val downW = (screenW / com.example.ui.theme.LiveBackdropManager.DOWNSCALE_FACTOR).coerceAtLeast(2)
-        val downH = (screenH / com.example.ui.theme.LiveBackdropManager.DOWNSCALE_FACTOR).coerceAtLeast(2)
+        val adaptiveScale = com.example.ui.theme.LiveBackdropManager.resolveAdaptiveDownscaleFactor(
+            app.liveBackdropManager.lastFrameCopyDurationMs
+        )
+        val downW = (screenW / adaptiveScale).toInt().coerceAtLeast(2)
+        val downH = (screenH / adaptiveScale).toInt().coerceAtLeast(2)
         val densityDpi = dm.densityDpi
 
         val reader = ImageReader.newInstance(downW, downH, PixelFormat.RGBA_8888, 2)
@@ -722,22 +725,40 @@ class MediaProjectionCaptureService : Service() {
         app.liveBackdropManager.onProjectionSessionStarted()
         app.liveBackdropManager.registerPreMorphCaptureHandler {
             val activeReader = imageReader ?: return@registerPreMorphCaptureHandler
-            val latest = runCatching { activeReader.acquireLatestImage() }.getOrNull() ?: return@registerPreMorphCaptureHandler
-            scope.launch(Dispatchers.Default) {
-                try {
-                    val t0 = android.os.SystemClock.elapsedRealtime()
-                    val bmp = copyImageToBitmap(latest, downW, downH)
-                    app.liveBackdropManager.recordFrameCopyDurationMs(android.os.SystemClock.elapsedRealtime() - t0)
-                    if (bmp != null) {
-                        app.liveBackdropManager.publishCapturedFrame(
-                            bitmap = bmp,
-                            screenWidthPx = screenW,
-                            screenHeightPx = screenH,
-                            capturedWhileIdle = true
-                        )
+            val currentSettings = app.settingsRepository.settingsState.value
+            val initialIslandState = app.islandController.state.value
+            if (!isSafeIdleCaptureState(initialIslandState, currentSettings)) return@registerPreMorphCaptureHandler
+            scope.launch {
+                val frameBmp = app.liveBackdropManager.runGuardedCapturePassOrNull {
+                    runCatching { activeReader.acquireLatestImage()?.close() }
+                    delay(55L)
+                    if (!isSafeIdleCaptureState(app.islandController.state.value, app.settingsRepository.settingsState.value)) {
+                        return@runGuardedCapturePassOrNull null
                     }
-                } finally {
-                    runCatching { latest.close() }
+                    val latest = runCatching { activeReader.acquireLatestImage() }.getOrNull()
+                        ?: return@runGuardedCapturePassOrNull null
+                    try {
+                        val t0 = android.os.SystemClock.elapsedRealtime()
+                        val copied = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                            copyImageToBitmap(latest, downW, downH)
+                        }
+                        app.liveBackdropManager.recordFrameCopyDurationMs(android.os.SystemClock.elapsedRealtime() - t0)
+                        copied
+                    } finally {
+                        runCatching { latest.close() }
+                    }
+                }
+                if (frameBmp != null) {
+                    val stillIdle = isSafeIdleCaptureState(
+                        app.islandController.state.value,
+                        app.settingsRepository.settingsState.value
+                    )
+                    app.liveBackdropManager.publishCapturedFrame(
+                        bitmap = frameBmp,
+                        screenWidthPx = screenW,
+                        screenHeightPx = screenH,
+                        capturedWhileIdle = stillIdle
+                    )
                 }
             }
         }

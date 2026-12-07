@@ -687,7 +687,8 @@ private fun buildLoupeSnippet(tokens: List<OcrTextToken>, focusIdx: Int): String
  */
 internal fun initialOcrCycleTier(startIdx: Int, endIdx: Int, totalTokens: Int): Int = when {
     totalTokens <= 1 || endIdx <= startIdx -> 0
-    startIdx <= 0 && endIdx >= totalTokens - 1 -> 3
+    // S13: When a single paragraph spans all tokens (block == All), stay at tier 2 (block)
+    // so the first tap advances to tier 3 (All) instead of wrapping/shrinking to word (0).
     else -> 2
 }
 

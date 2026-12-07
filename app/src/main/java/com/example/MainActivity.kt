@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.compose.NavHost
@@ -104,8 +105,8 @@ class MainActivity : ComponentActivity() {
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME) {
                         app.mediaHub.start()
-                        app.quickTogglesManager.refreshSystemStates()
-                        kotlinx.coroutines.MainScope().launch {
+                        lifecycleOwner.lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            app.quickTogglesManager.refreshSystemStates()
                             app.calendarMonitor.refreshNow()
                         }
                         val canDraw = Settings.canDrawOverlays(this@MainActivity)

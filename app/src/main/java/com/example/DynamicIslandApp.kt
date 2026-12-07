@@ -134,6 +134,7 @@ class DynamicIslandApp : Application() {
         calendarMonitor.start()
         publishDirectShareShortcuts()
 
+        vaultManager.schedulePeriodicPurgeWork()
         appScope.launch {
             vaultManager.processExpirations()
             runCatching {

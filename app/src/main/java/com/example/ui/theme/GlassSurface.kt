@@ -261,16 +261,17 @@ class ReusableLiquidRefractionPainter {
 }
 
 /**
- * Optional API 31+ RenderEffect metaball chain (gaussian soften + alpha threshold) on the parent layer
- * so companion circles merge/split cleanly without CPU field marching.
+ * Optional API 31+ RenderEffect metaball chain (gaussian soften + alpha threshold)
+ * applied STRICTLY to the background-only pill shell layer so companion circles merge/split
+ * smoothly while foreground text and icons stay razor sharp (§1).
  */
 fun Modifier.metaballParentLayer(enabled: Boolean): Modifier {
     if (!enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
     return this.graphicsLayer {
         runCatching {
             val blurEffect = AndroidRenderEffect.createBlurEffect(
-                14f,
-                14f,
+                9f,
+                9f,
                 Shader.TileMode.CLAMP
             )
             val matrix = android.graphics.ColorMatrix(
@@ -278,7 +279,7 @@ fun Modifier.metaballParentLayer(enabled: Boolean): Modifier {
                     1f, 0f, 0f, 0f, 0f,
                     0f, 1f, 0f, 0f, 0f,
                     0f, 0f, 1f, 0f, 0f,
-                    0f, 0f, 0f, 38f, -3800f
+                    0f, 0f, 0f, 32f, -3100f
                 )
             )
             val thresholdEffect = AndroidRenderEffect.createColorFilterEffect(

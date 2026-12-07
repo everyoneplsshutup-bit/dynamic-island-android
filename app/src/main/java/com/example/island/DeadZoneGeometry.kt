@@ -370,12 +370,54 @@ object DeadZoneGeometry {
         )
     }
 
+    private data class MeasureCacheKey(
+        val screenW: Int,
+        val screenH: Int,
+        val density: Float,
+        val orientation: Int,
+        val cutoutXOffsetDp: Float,
+        val cutoutYOffsetDp: Float,
+        val cutoutWidthDp: Float,
+        val cutoutHeightDp: Float
+    )
+
+    @Volatile
+    private var cachedMeasureKey: MeasureCacheKey? = null
+
+    @Volatile
+    private var cachedExclusionZone: ExclusionZone? = null
+
+    @Volatile
+    internal var liveMeasureComputeCount: Int = 0
+        private set
+
+    fun invalidateMeasureCache() {
+        cachedMeasureKey = null
+        cachedExclusionZone = null
+    }
+
     /**
-     * Queries live DisplayCutout from WindowManager / Display on every launch, rotation, and configuration change.
+     * Queries live DisplayCutout from WindowManager / Display, caching by display metrics,
+     * orientation, and cutout calibration settings so repeated monitor-loop calls are zero-cost.
      */
     fun measureLive(context: Context, settings: IslandSettings): ExclusionZone {
         val dm = context.resources.displayMetrics
         val density = dm.density.coerceAtLeast(1f)
+        val fastKey = MeasureCacheKey(
+            screenW = dm.widthPixels,
+            screenH = dm.heightPixels,
+            density = density,
+            orientation = context.resources.configuration.orientation,
+            cutoutXOffsetDp = settings.cutoutXOffsetDp,
+            cutoutYOffsetDp = settings.cutoutYOffsetDp,
+            cutoutWidthDp = settings.cutoutWidthDp,
+            cutoutHeightDp = settings.cutoutHeightDp
+        )
+        val cached = cachedExclusionZone
+        if (cached != null && cachedMeasureKey == fastKey) {
+            return cached
+        }
+        liveMeasureComputeCount++
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
 
         var screenW = dm.widthPixels
@@ -475,7 +517,7 @@ object DeadZoneGeometry {
 
         val rightEdgeLandscape = isLandscape && (cutoutPx.centerX() > screenW / 2)
 
-        return ExclusionZone(
+        val result = ExclusionZone(
             density = density,
             screenWidthPx = screenW,
             screenHeightPx = screenH,
@@ -491,5 +533,8 @@ object DeadZoneGeometry {
             isRightEdgeInLandscape = rightEdgeLandscape,
             detectedFromSystem = detectedFromSystem
         )
+        cachedMeasureKey = fastKey
+        cachedExclusionZone = result
+        return result
     }
 }

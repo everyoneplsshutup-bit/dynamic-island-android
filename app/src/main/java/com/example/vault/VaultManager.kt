@@ -427,6 +427,18 @@ class VaultManager(
         }
     }
 
+    fun schedulePeriodicPurgeWork() {
+        runCatching {
+            val req = androidx.work.PeriodicWorkRequestBuilder<VaultPurgeWorker>(24L, TimeUnit.HOURS)
+                .build()
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                VaultExpiryWorker.PERIODIC_PURGE_WORK_NAME,
+                androidx.work.ExistingPeriodicWorkPolicy.KEEP,
+                req
+            )
+        }
+    }
+
     suspend fun clearAllVaultFiles() = withContext(Dispatchers.IO) {
         vaultDir.listFiles()?.forEach { runCatching { it.delete() } }
         vaultDao.clearAll()

@@ -30,6 +30,7 @@ import com.example.system.CompanionPosition
 import com.example.system.IslandSettings
 import com.example.system.IslandTab
 import com.example.system.TimerUiState
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -474,6 +475,71 @@ class CameraDeadZoneTest {
             zone = zone,
             contextLabel = "music_compact_pill_marquee"
         )
+    }
+
+    @Test
+    fun `idle pill tap expands to medium view and second tap expands fully on non-calibrated cutout`() {
+        val controller = com.example.island.IslandController()
+        val zone = DeadZoneGeometry.fromSyntheticHole(
+            holeWidthDp = 27f,
+            holeHeightDp = 34f,
+            screenWidthDp = 393f,
+            density = 2.75f
+        )
+        val settings = IslandSettings(
+            twoStageOpen = true,
+            cutoutWidthDp = 27f,
+            cutoutHeightDp = 34f
+        )
+        assertEquals(IslandMode.IDLE, controller.state.value.mode)
+
+        // First tap on IDLE non-calibrated cutout routes directly to MEDIUM
+        controller.openFromPill(settings.twoStageOpen)
+        assertEquals(IslandMode.MEDIUM, controller.state.value.mode)
+
+        // Second tap escalates from MEDIUM to EXPANDED
+        controller.openFromPill(settings.twoStageOpen)
+        assertEquals(IslandMode.EXPANDED, controller.state.value.mode)
+
+        // Safe cutout bounds remain valid on non-calibrated hole
+        assertTrue(zone.holeWidthDp >= 26f)
+        assertTrue(zone.exclusionRectPx.width() > zone.cutoutRectPx.width())
+    }
+
+    @OptIn(androidx.compose.animation.ExperimentalSharedTransitionApi::class)
+    @Test
+    fun `shared transition scope music_hero_album_art and music_stage_art morph cleanly across compact line and expanded`() {
+        val stageState = androidx.compose.runtime.mutableStateOf(IslandMode.COMPACT)
+        composeRule.setContent {
+            androidx.compose.animation.SharedTransitionLayout {
+                androidx.compose.animation.AnimatedContent(
+                    targetState = stageState.value,
+                    label = "music_hero_stage_test"
+                ) { mode ->
+                    CompositionLocalProvider(
+                        com.example.media.LocalIslandSharedTransitionScope provides this@SharedTransitionLayout,
+                        com.example.media.LocalIslandAnimatedVisibilityScope provides this
+                    ) {
+                        val heroMod = com.example.media.musicHeroSharedElementModifier("music_hero_album_art")
+                        val stageMod = com.example.media.musicHeroSharedElementModifier("music_stage_art")
+                        Box(modifier = heroMod.then(stageMod)) {
+                            androidx.compose.material3.Text(mode.name)
+                        }
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.runOnUiThread { stageState.value = IslandMode.LINE }
+        composeRule.waitForIdle()
+
+        composeRule.runOnUiThread { stageState.value = IslandMode.EXPANDED }
+        composeRule.waitForIdle()
+
+        composeRule.onNode(
+            androidx.compose.ui.test.hasText(IslandMode.EXPANDED.name)
+        ).assertExists()
     }
 
     private fun assertNoTextIntersectsExclusionZone(

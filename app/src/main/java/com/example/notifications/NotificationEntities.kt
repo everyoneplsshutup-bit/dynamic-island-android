@@ -50,6 +50,7 @@ object TaskConstants {
     const val MAX_TASKS = 4
     const val MAX_STORED_TASKS = 50
     const val MAX_TITLE_LENGTH = 120
+    const val DONE_FADE_RETENTION_MS = 650L
 }
 
 @Entity(tableName = "local_tasks")

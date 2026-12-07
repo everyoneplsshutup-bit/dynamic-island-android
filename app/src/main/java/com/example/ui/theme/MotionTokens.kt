@@ -127,6 +127,56 @@ object MotionTokens {
         )
     }
 
+    /** Crisp low-overshoot entrance for compact LINE stage bar (S9). */
+    fun <T> lineEntranceSpec(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): FiniteAnimationSpec<T> {
+        if (style == AnimationStyle.NONE) return snap()
+        val damping = if (style == AnimationStyle.SMOOTH) Spring.DampingRatioNoBouncy else 0.86f
+        return spring(
+            dampingRatio = damping,
+            stiffness = 340f * durationScale.coerceIn(0.5f, 1.8f)
+        )
+    }
+
+    /** Balanced tactile entrance for MEDIUM Live Home / card stage (S9). */
+    fun <T> mediumEntranceSpec(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): FiniteAnimationSpec<T> {
+        if (style == AnimationStyle.NONE) return snap()
+        val damping = if (style == AnimationStyle.SMOOTH) Spring.DampingRatioNoBouncy else 0.80f
+        return spring(
+            dampingRatio = damping,
+            stiffness = 290f * durationScale.coerceIn(0.5f, 1.8f)
+        )
+    }
+
+    /** Snappy horizontal stretch-X entrance for compact music pill (S9). */
+    fun <T> musicCompactEntranceSpec(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): FiniteAnimationSpec<T> {
+        if (style == AnimationStyle.NONE) return snap()
+        return spring(
+            dampingRatio = 0.78f,
+            stiffness = 330f * durationScale.coerceIn(0.5f, 1.8f)
+        )
+    }
+
+    /** Critically-damped default fallback morph spec (S9). */
+    fun <T> fallbackMorphSpec(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): FiniteAnimationSpec<T> {
+        if (style == AnimationStyle.NONE) return snap()
+        return spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = 360f * durationScale.coerceIn(0.5f, 1.8f)
+        )
+    }
+
     /** Dramatic Bluetooth connect bloom with soft overshoot (§5). */
     fun <T> bluetoothBloomSpec(
         style: AnimationStyle = AnimationStyle.FRUIT,

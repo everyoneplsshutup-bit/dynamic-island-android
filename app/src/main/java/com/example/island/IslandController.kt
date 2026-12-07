@@ -31,6 +31,8 @@ class IslandController(
     private var transientCollapseJob: Job? = null
     private var bannerClearJob: Job? = null
     private var undoClearJob: Job? = null
+    private var modeBeforeInboxClear: IslandMode? = null
+    private val otpExpiryJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
 
     private var activeDwellActivityId: String? = null
     private var activeDwellTotalMs: Long = 0L
@@ -149,9 +151,27 @@ class IslandController(
             }
         }
 
+        if (activity is IslandActivity.NotificationPreview && activity.otpExpiresAtMs > 0L) {
+            scheduleOtpExpiry(activity.id, activity.otpExpiresAtMs)
+        }
+
         if (autoDismissMs != null && autoDismissMs > 0L) {
             startDwellTimer(activity.id, autoDismissMs)
         }
+    }
+
+    internal fun hasScheduledOtpExpiry(activityId: String): Boolean =
+        otpExpiryJobs[activityId]?.isActive == true
+
+    private fun scheduleOtpExpiry(activityId: String, expiresAtMs: Long) {
+        otpExpiryJobs.remove(activityId)?.cancel()
+        val delayMs = (expiresAtMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        val job = scope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            otpExpiryJobs.remove(activityId)
+            expireOtp(activityId)
+        }
+        otpExpiryJobs[activityId] = job
     }
 
     private fun startDwellTimer(activityId: String, durationMs: Long) {
@@ -256,7 +276,15 @@ class IslandController(
         if (twoStageOpen) {
             when (currentMode) {
                 IslandMode.IDLE -> expandToMedium(tab)
-                IslandMode.COMPACT, IslandMode.SPLIT -> expandToLine(tab)
+                IslandMode.COMPACT -> {
+                    val primary = _state.value.primaryActivity
+                    if (primary is IslandActivity.Alert || primary is IslandActivity.NotificationPreview) {
+                        expandToMedium(tab)
+                    } else {
+                        expandToLine(tab)
+                    }
+                }
+                IslandMode.SPLIT -> expandToLine(tab)
                 else -> expand(tab)
             }
         } else {
@@ -452,12 +480,29 @@ class IslandController(
     }
 
     fun clearInboxWithUndo() {
+        val previousMode = _state.value.mode
+        val wasOpen = previousMode == IslandMode.EXPANDED ||
+            previousMode == IslandMode.MEDIUM ||
+            previousMode == IslandMode.LINE
+        modeBeforeInboxClear = if (wasOpen) previousMode else null
+        lastCloseTimestampMs = System.currentTimeMillis()
+        setDwellPaused(DwellPauseReason.EXPANDED, false)
         _state.update { current ->
             val snapshot = current.notificationsHistory to current.alertsHistory
             val nonAlerts = current.activityQueue.filterNot {
                 it is IslandActivity.Alert || it is IslandActivity.NotificationPreview
             }
+            val nextMode = when {
+                nonAlerts.size >= 2 -> IslandMode.SPLIT
+                nonAlerts.size == 1 -> IslandMode.COMPACT
+                else -> IslandMode.IDLE
+            }
             current.copy(
+                mode = nextMode,
+                isMoreRowOpen = false,
+                isFlashlightCardOpen = false,
+                pullDownProgress = 0f,
+                needsKeyboardFocus = false,
                 notificationsHistory = emptyList(),
                 alertsHistory = emptyList(),
                 activityQueue = nonAlerts,
@@ -467,6 +512,7 @@ class IslandController(
         undoClearJob?.cancel()
         undoClearJob = scope.launch {
             delay(5000L)
+            modeBeforeInboxClear = null
             _state.update { it.copy(undoableClearedInbox = null) }
         }
         onSoundEvent(IslandSoundEvent.COLLAPSE)
@@ -474,9 +520,12 @@ class IslandController(
 
     fun undoInboxClear() {
         undoClearJob?.cancel()
+        val restoreMode = modeBeforeInboxClear
+        modeBeforeInboxClear = null
         _state.update { current ->
             val snap = current.undoableClearedInbox ?: return@update current
             current.copy(
+                mode = restoreMode ?: current.mode,
                 notificationsHistory = snap.first,
                 alertsHistory = snap.second,
                 undoableClearedInbox = null
@@ -783,6 +832,7 @@ class IslandController(
     }
 
     fun expireOtp(activityId: String) {
+        otpExpiryJobs.remove(activityId)?.cancel()
         _state.update { current ->
             val newQueue = current.activityQueue.map { act ->
                 if (act.id == activityId && act is IslandActivity.NotificationPreview) {

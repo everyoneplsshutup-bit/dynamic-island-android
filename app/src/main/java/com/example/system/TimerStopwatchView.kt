@@ -97,7 +97,8 @@ fun TimerStopwatchPanel(
     onTimerSetSound: () -> Unit = {},
     onStartSleepTimer: (Long) -> Unit = {},
     focusTimerEnabled: Boolean = true,
-    onStartFocusTimer: () -> Unit = {}
+    onStartFocusTimer: () -> Unit = {},
+    onAddTime: (Long) -> Unit = {}
 ) {
     var modeIndex by remember { mutableIntStateOf(0) } // 0 = Timer, 1 = Stopwatch, 2 = Sleep, 3 = Focus
     val stageShape = RoundedCornerShape(18.dp)
@@ -226,7 +227,8 @@ fun TimerStopwatchPanel(
                                 useGlass = useGlass,
                                 onPause = { onHaptic(); onTimerSetSound(); onPauseTimer() },
                                 onResume = { onHaptic(); onTimerSetSound(); onResumeTimer() },
-                                onCancel = { onHaptic(); onCancelTimer() }
+                                onCancel = { onHaptic(); onCancelTimer() },
+                                onAddTime = { deltaMs -> onHaptic(); onTimerSetSound(); onAddTime(deltaMs) }
                             )
                         } else {
                             WheelTimerPickerView(
@@ -448,13 +450,14 @@ private fun formatClockMinutes(minutesFromMidnight: Int): String {
 }
 
 @Composable
-private fun ActiveTimerRingView(
+internal fun ActiveTimerRingView(
     state: TimerUiState,
     accentColor: Color,
     useGlass: Boolean,
     onPause: () -> Unit,
     onResume: () -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    onAddTime: (Long) -> Unit = {}
 ) {
     val progress = if (state.totalMs > 0L) {
         (state.remainingMs.toFloat() / state.totalMs.toFloat()).coerceIn(0f, 1f)
@@ -472,13 +475,17 @@ private fun ActiveTimerRingView(
         label = "timer_ring_color"
     )
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(92.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(84.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -622,6 +629,61 @@ private fun ActiveTimerRingView(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(Icons.Filled.Refresh, contentDescription = "Cancel timer", tint = Color.White, modifier = Modifier.size(20.dp))
+            }
+        }
+    }
+
+        // §4 Quick timer boost chips (+30s / +1m / +5m / +10m), >=44dp accessible tap targets
+        TimerBoostChipRow(
+            accentColor = ringColor,
+            useGlass = useGlass,
+            onAddTime = onAddTime
+        )
+    }
+}
+
+@Composable
+internal fun TimerBoostChipRow(
+    accentColor: Color,
+    useGlass: Boolean,
+    onAddTime: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val chips = remember {
+        listOf(
+            30_000L to "30s",
+            60_000L to "1m",
+            300_000L to "5m",
+            600_000L to "10m"
+        )
+    }
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        chips.forEach { (deltaMs, suffix) ->
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+                    .clip(CircleShape)
+                    .background(if (!useGlass) Color(0xFF222530) else accentColor.copy(alpha = 0.18f))
+                    .border(0.85.dp, accentColor.copy(alpha = 0.50f), CircleShape)
+                    .clickable { onAddTime(deltaMs) }
+                    .testTag("timer_boost_$suffix")
+            ) {
+                Text(
+                    text = "+$suffix",
+                    style = TextStyle(
+                        color = Color.White,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    maxLines = 1
+                )
             }
         }
     }

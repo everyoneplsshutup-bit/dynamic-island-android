@@ -305,15 +305,13 @@ fun SettingsGroupDetailScreen(
                                         .testTag("look_live_bend_status")
                                 ) {
                                     Text(
-                                        text = when {
-                                            settings.solidFallback -> "Solid fallback ON — real bend paused."
-                                            settings.pillStyle == PillStyle.LIQUID_GLASS -> when {
-                                                liveSnap.isProjectionSessionActive && liveSnap.bitmap != null -> "Live AGSL rim bend active."
-                                                !liveSnap.fallbackReason.isNullOrBlank() -> liveSnap.fallbackReason!!
-                                                else -> "Ready — grant screen capture for live bend."
-                                            }
-                                            else -> "Real optical bend needs Liquid Glass."
-                                        },
+                                        text = resolveLiveBendStatusText(
+                                            pillStyle = settings.pillStyle,
+                                            solidFallback = settings.solidFallback,
+                                            isSessionActive = liveSnap.isProjectionSessionActive,
+                                            hasBitmap = liveSnap.bitmap != null,
+                                            fallbackReason = liveSnap.fallbackReason
+                                        ),
                                         color = Color.White.copy(alpha = 0.84f),
                                         fontSize = 11.sp,
                                         maxLines = 1,
@@ -2114,3 +2112,21 @@ private fun <T> EnumPickerRow(
         }
     }
 }
+
+internal fun resolveLiveBendStatusText(
+    pillStyle: PillStyle,
+    solidFallback: Boolean,
+    isSessionActive: Boolean,
+    hasBitmap: Boolean,
+    fallbackReason: String?
+): String = when {
+    solidFallback -> "Solid fallback ON — real bend paused."
+    pillStyle == PillStyle.LIQUID_GLASS -> when {
+        isSessionActive && hasBitmap -> "Live AGSL rim bend active."
+        isSessionActive -> "Screen capture active — awaiting idle frame."
+        !fallbackReason.isNullOrBlank() -> fallbackReason
+        else -> "Ready — grant screen capture for live bend."
+    }
+    else -> "Real optical bend needs Liquid Glass."
+}
+

@@ -64,6 +64,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
 
+internal fun computeVisibleIslandTasks(
+    allTasks: List<LocalTaskEntity>,
+    recentlyCompletedIds: Set<String>
+): List<LocalTaskEntity> =
+    allTasks
+        .filter { !it.isDone || it.id in recentlyCompletedIds }
+        .take(TaskConstants.MAX_VISIBLE_ISLAND_ROWS)
+
 /**
  * F15 Local-Only Tasks Panel inside the Dynamic Island (strictly <= 4 rows visible, glance & check-off only).
  */
@@ -81,6 +89,8 @@ fun TasksIslandCompactSection(
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     var pendingDoneIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var recentlyCompletedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var prevIncompleteIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     LaunchedEffect(Unit) {
         runCatching {
@@ -88,8 +98,25 @@ fun TasksIslandCompactSection(
         }
     }
 
-    val visibleTasks = remember(incompleteTasks) {
-        incompleteTasks.take(TaskConstants.MAX_VISIBLE_ISLAND_ROWS)
+    // S4: Data-driven done-row retention — detects completions from BOTH island taps and external setDone() calls
+    LaunchedEffect(allTasks) {
+        val currentIncomplete = allTasks.filterNot { it.isDone }.map { it.id }.toSet()
+        val doneNow = allTasks.filter { it.isDone }.map { it.id }.toSet()
+        val newlyCompleted = prevIncompleteIds.intersect(doneNow)
+        prevIncompleteIds = currentIncomplete
+        if (newlyCompleted.isNotEmpty()) {
+            recentlyCompletedIds = recentlyCompletedIds + newlyCompleted
+            newlyCompleted.forEach { completedId ->
+                launch {
+                    delay(TaskConstants.DONE_FADE_RETENTION_MS)
+                    recentlyCompletedIds = recentlyCompletedIds - completedId
+                }
+            }
+        }
+    }
+
+    val visibleTasks = remember(allTasks, recentlyCompletedIds) {
+        computeVisibleIslandTasks(allTasks, recentlyCompletedIds)
     }
     val overflowCount = (incompleteTasks.size - TaskConstants.MAX_VISIBLE_ISLAND_ROWS).coerceAtLeast(0)
 
@@ -131,11 +158,11 @@ fun TasksIslandCompactSection(
             }
         } else {
             visibleTasks.forEachIndexed { idx, task ->
-                val isMarkedDone = task.isDone || task.id in pendingDoneIds
+                val isMarkedDone = task.isDone || task.id in pendingDoneIds || task.id in recentlyCompletedIds
                 val rowAlpha by animateFloatAsState(
-                    targetValue = if (isMarkedDone) 0.45f else 1f,
-                    animationSpec = MotionTokens.effectsDefault(),
-                    label = "task_done_fade"
+                    targetValue = if (isMarkedDone) 0f else 1f,
+                    animationSpec = tween(durationMillis = TaskConstants.DONE_FADE_RETENTION_MS.toInt()),
+                    label = "task_done_fade_${task.id}"
                 )
                 val shape = RoundedCornerShape(11.dp)
                 Row(
@@ -152,14 +179,12 @@ fun TasksIslandCompactSection(
                         .border(0.75.dp, Color.White.copy(alpha = 0.18f), shape)
                         .combinedClickable(
                             onClick = {
-                                if (task.id in pendingDoneIds) return@combinedClickable
+                                if (task.id in pendingDoneIds || task.id in recentlyCompletedIds) return@combinedClickable
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 app.soundManager.playToggle(isOn = !task.isDone)
                                 if (!task.isDone) {
-                                    // Show check, strikethrough, and fade beat before removing from incomplete list
                                     pendingDoneIds = pendingDoneIds + task.id
                                     scope.launch {
-                                        delay(650L)
                                         taskDao.setDone(task.id, true)
                                         pendingDoneIds = pendingDoneIds - task.id
                                     }

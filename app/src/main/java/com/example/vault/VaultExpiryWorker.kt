@@ -13,11 +13,15 @@ class VaultExpiryWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? DynamicIslandApp ?: return Result.failure()
         app.vaultManager.processExpirations()
+        runCatching {
+            app.database.taskDao().deleteCompletedOlderThan(System.currentTimeMillis() - 86_400_000L)
+        }
         return Result.success()
     }
 
     companion object {
         const val KEY_ITEM_ID = "vault_item_id"
+        const val PERIODIC_PURGE_WORK_NAME = "vault_periodic_purge"
     }
 }
 
@@ -29,6 +33,9 @@ class VaultPurgeWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? DynamicIslandApp ?: return Result.failure()
         app.vaultManager.processExpirations()
+        runCatching {
+            app.database.taskDao().deleteCompletedOlderThan(System.currentTimeMillis() - 86_400_000L)
+        }
         return Result.success()
     }
 }

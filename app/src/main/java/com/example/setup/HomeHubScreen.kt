@@ -813,7 +813,8 @@ fun HomeHubScreen(
                                         onResetStopwatch = { app.timerEngine.resetStopwatch() },
                                         onLapStopwatch = { app.timerEngine.lapStopwatch() },
                                         onTimerSetSound = { app.soundManager.playTimerSet() },
-                                        onStartSleepTimer = { durationMs -> app.timerEngine.startSleepTimer(durationMs) }
+                                        onStartSleepTimer = { durationMs -> app.timerEngine.startSleepTimer(durationMs) },
+                                        onAddTime = { deltaMs -> app.timerEngine.addTime(deltaMs) }
                                     )
                                     IslandTab.SEARCH -> SearchIslandPanel(app = app, accentColor = accentColor, onCollapse = {})
                                     IslandTab.TOOLS -> ToolsIslandPanel(

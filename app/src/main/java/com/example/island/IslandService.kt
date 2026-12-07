@@ -168,19 +168,6 @@ class IslandService : AccessibilityService() {
             if (initialSettings.islandEnabled && !landscapeBlocked) {
                 val attached = overlayHost?.attach(app, latestSettings, latestState, latestKeepAwake) == true
                 _isHostingOverlay.value = attached
-                if (attached && !postedInitialWelcome) {
-                    postedInitialWelcome = true
-                    app.islandController.upsertActivity(
-                        IslandActivity.Alert(
-                            id = "island_connected_${System.currentTimeMillis()}",
-                            kind = AlertKind.GENERAL,
-                            title = "Dynamic Island Active",
-                            subtitle = "Tap or pull down the pill"
-                        ),
-                        autoShowCompact = true,
-                        autoDismissMs = 2000L
-                    )
-                }
             }
             val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
             app.islandController.setDeviceLocked(km?.isKeyguardLocked == true)

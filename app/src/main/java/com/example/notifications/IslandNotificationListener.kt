@@ -283,7 +283,10 @@ class IslandNotificationListener : NotificationListenerService() {
                 antiSpamEnabled = settings.antiSpamEnabled,
                 neverSuppressPackages = settings.neverSuppressPackages
             )
-            app.islandController.updateSuppressedLastHour(app.spamSuppressionEngine.suppressedCountLastHour())
+            app.islandController.updateSuppressedLastHour(
+                count = app.spamSuppressionEngine.suppressedCountLastHour(),
+                perApp = app.spamSuppressionEngine.suppressedByAppLastHour()
+            )
 
             if (spamDecision.shouldSuppress && !spamDecision.isFirstTriggerOfBurst) {
                 app.database.notificationDao().insert(
