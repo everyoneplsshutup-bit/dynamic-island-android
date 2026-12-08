@@ -1144,6 +1144,7 @@ fun IslandOverlayRoot(
                                 val splitLayout = remember(
                                     exclusionZone.screenWidthPx,
                                     exclusionZone.density,
+                                    exclusionZone.cutoutRectDp.centerX,
                                     compactMetrics.totalWidthDp,
                                     showCompanion,
                                     state.companionCount
@@ -1152,7 +1153,8 @@ fun IslandOverlayRoot(
                                         screenWidthDp = exclusionZone.screenWidthPx / exclusionZone.density.coerceAtLeast(1f),
                                         primaryWidthDp = compactMetrics.totalWidthDp,
                                         showCompanion = showCompanion,
-                                        companionCount = state.companionCount
+                                        companionCount = state.companionCount,
+                                        anchorCenterXDp = exclusionZone.cutoutRectDp.centerX
                                     )
                                 }
                                 // §2 Single unified entrance Animatable shared by BOTH the metaball shell layer
@@ -1220,17 +1222,26 @@ fun IslandOverlayRoot(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
                                         .widthIn(max = splitLayout.maxAllowedRowWidthDp.dp)
+                                        .clipToBounds()
                                         .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
                                         .onGloballyPositioned { coords ->
                                             val b = coords.boundsInWindow()
-                                            onDrawnPillBoundsChanged(
-                                                android.graphics.Rect(
-                                                    b.left.roundToInt(),
-                                                    b.top.roundToInt(),
-                                                    b.right.roundToInt(),
-                                                    b.bottom.roundToInt()
-                                                )
+                                            val rect = android.graphics.Rect(
+                                                b.left.roundToInt(),
+                                                b.top.roundToInt(),
+                                                b.right.roundToInt(),
+                                                b.bottom.roundToInt()
                                             )
+                                            if (showCompanion) {
+                                                android.util.Log.d(
+                                                    "SplitBounds",
+                                                    "base=${compactMetrics.totalWidthDp}dp clamped=${splitLayout.clampedPrimaryWidthDp}dp " +
+                                                        "gap=${splitLayout.gapDp}dp bubble=${splitLayout.companionSizeDp}dp " +
+                                                        "maxRow=${splitLayout.maxAllowedRowWidthDp}dp anchorX=${exclusionZone.cutoutRectDp.centerX}dp " +
+                                                        "drawn=[${rect.left},${rect.right}] (${rect.width()}px)"
+                                                )
+                                            }
+                                            onDrawnPillBoundsChanged(rect)
                                         }
                                         .graphicsLayer {
                                             val pull = pullDownProgressProvider()
@@ -1303,54 +1314,70 @@ fun IslandOverlayRoot(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(splitLayout.gapDp.dp),
                                         modifier = Modifier
-                                            .widthIn(max = splitLayout.maxAllowedRowWidthDp.dp)
+                                            .then(
+                                                if (showCompanion) {
+                                                    Modifier.width(splitLayout.totalRowWidthDp.dp)
+                                                } else {
+                                                    Modifier.widthIn(max = splitLayout.maxAllowedRowWidthDp.dp)
+                                                }
+                                            )
                                             .clipToBounds()
                                             .testTag("split_content_layer")
                                     ) {
                                         if (settings.companionPosition == CompanionPosition.LEFT) {
                                             companionView()
                                         }
-                                        CompactPillView(
-                                            state = state,
-                                            settings = settings,
-                                            exclusionZone = exclusionZone,
-                                            accentColor = effectiveAccentColor,
-                                            musicAccent = musicAccent,
-                                            isPlaying = mediaState.isPlaying,
-                                            albumArt = mediaState.albumArt,
-                                            effectivePillStyle = effectivePillStyle,
-                                            crossWindowBlurSupported = crossWindowBlurSupported,
-                                            forcedWidthDp = if (showCompanion) splitLayout.clampedPrimaryWidthDp else null,
-                                            externalEntranceAlphaProvider = { splitSharedEntranceAlpha.value },
-                                            onCopyOtp = { code ->
-                                                onRequestHaptic()
-                                                app.clipboardMonitor.copySensitiveOtp(code)
-                                                app.soundManager.playCopy()
-                                                app.islandController.showTransientBanner("OTP copied · clears in 60s")
-                                            },
-                                            onApproveAction = { act, action ->
-                                                onRequestHaptic()
-                                                val res = NotificationActionBridge.executeAction(action)
-                                                app.islandController.showTransientBanner(
-                                                    if (res.success) "✓ Approved" else "Open app to act"
-                                                )
-                                                if (res.success) {
-                                                    app.islandController.dismissNotificationById(act.id)
-                                                    app.islandController.collapse()
-                                                }
-                                            },
-                                            onDenyAction = { act, action ->
-                                                onRequestHaptic()
-                                                val res = NotificationActionBridge.executeAction(action)
-                                                app.islandController.showTransientBanner(
-                                                    if (res.success) "✕ Denied" else "Open app to act"
-                                                )
-                                                if (res.success) {
-                                                    app.islandController.dismissNotificationById(act.id)
-                                                    app.islandController.collapse()
-                                                }
+                                        Box(
+                                            modifier = if (showCompanion) {
+                                                Modifier
+                                                    .width(splitLayout.clampedPrimaryWidthDp.dp)
+                                                    .clipToBounds()
+                                            } else {
+                                                Modifier
                                             }
-                                        )
+                                        ) {
+                                            CompactPillView(
+                                                state = state,
+                                                settings = settings,
+                                                exclusionZone = exclusionZone,
+                                                accentColor = effectiveAccentColor,
+                                                musicAccent = musicAccent,
+                                                isPlaying = mediaState.isPlaying,
+                                                albumArt = mediaState.albumArt,
+                                                effectivePillStyle = effectivePillStyle,
+                                                crossWindowBlurSupported = crossWindowBlurSupported,
+                                                forcedWidthDp = if (showCompanion || state.mode == IslandMode.SPLIT) splitLayout.clampedPrimaryWidthDp else null,
+                                                externalEntranceAlphaProvider = { splitSharedEntranceAlpha.value },
+                                                onCopyOtp = { code ->
+                                                    onRequestHaptic()
+                                                    app.clipboardMonitor.copySensitiveOtp(code)
+                                                    app.soundManager.playCopy()
+                                                    app.islandController.showTransientBanner("OTP copied · clears in 60s")
+                                                },
+                                                onApproveAction = { act, action ->
+                                                    onRequestHaptic()
+                                                    val res = NotificationActionBridge.executeAction(action)
+                                                    app.islandController.showTransientBanner(
+                                                        if (res.success) "✓ Approved" else "Open app to act"
+                                                    )
+                                                    if (res.success) {
+                                                        app.islandController.dismissNotificationById(act.id)
+                                                        app.islandController.collapse()
+                                                    }
+                                                },
+                                                onDenyAction = { act, action ->
+                                                    onRequestHaptic()
+                                                    val res = NotificationActionBridge.executeAction(action)
+                                                    app.islandController.showTransientBanner(
+                                                        if (res.success) "✕ Denied" else "Open app to act"
+                                                    )
+                                                    if (res.success) {
+                                                        app.islandController.dismissNotificationById(act.id)
+                                                        app.islandController.collapse()
+                                                    }
+                                                }
+                                            )
+                                        }
                                         if (settings.companionPosition == CompanionPosition.RIGHT) {
                                             companionView()
                                         }
@@ -2190,6 +2217,7 @@ fun CompactPillView(
         modifier = pillModifier
             .width(metrics.totalWidthDp.dp)
             .height(metrics.pillHeightDp.dp)
+            .clipToBounds()
             .testTag("compact_pill_portrait")
     ) {
         Row(
@@ -2859,7 +2887,8 @@ internal fun SplitSecondaryBubble(
                     .align(Alignment.TopEnd)
                     .size(16.dp)
                     .clip(CircleShape)
-                    .background(accentColor),
+                    .background(accentColor)
+                    .testTag("split_companion_badge"),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -3669,7 +3698,8 @@ fun MediumPillView(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.testTag("medium_header_badge_label"),
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    softWrap = false,
+                    overflow = if (primary is IslandActivity.Alert) TextOverflow.Visible else TextOverflow.Ellipsis
                 )
             }
 
@@ -5350,7 +5380,10 @@ private fun ExpandedTopGlassBezel(
                     is IslandActivity.Timer -> TimerEngine.formatDuration(primaryActivity.remainingMs)
                     is IslandActivity.Charging -> "${primaryActivity.levelPercent}%"
                     is IslandActivity.NotificationPreview -> primaryActivity.appName.ifBlank { primaryActivity.title }
-                    is IslandActivity.Alert -> primaryActivity.title
+                    is IslandActivity.Alert -> resolveCompactAlertTitle(
+                        title = primaryActivity.title,
+                        availableWidthDp = EXPANDED_HEADER_LIVE_CHIP_TEXT_MAX_DP
+                    )
                     is IslandActivity.VoiceRecording -> TimerEngine.formatDuration(primaryActivity.elapsedMs)
                     is IslandActivity.DownloadProgress -> if (primaryActivity.max > 0) "${(primaryActivity.progress * 100 / primaryActivity.max).coerceIn(0, 100)}%" else "Saving"
                     is IslandActivity.ScreenRecording -> if (primaryActivity.isCountdown) "REC ${primaryActivity.countdownSec}" else TimerEngine.formatDuration(primaryActivity.elapsedMs)
@@ -5377,7 +5410,8 @@ private fun ExpandedTopGlassBezel(
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         softWrap = false,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = if (primaryActivity is IslandActivity.Alert) TextOverflow.Visible else TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("expanded_header_live_chip_label")
                     )
                 }
             }
@@ -5901,7 +5935,13 @@ internal const val COMPACT_TIMER_DIGIT_FADE_IN_MS = 40
 internal const val COMPACT_TIMER_DIGIT_FADE_OUT_MS = 35
 internal const val SPLIT_ALERT_ENTRANCE_MS = 150
 internal const val SPLIT_BUBBLE_INITIAL_SCALE = 0.88f
-internal const val SPLIT_BADGE_OVERHANG_DP = 8f
+/**
+ * The "+N" count badge inside [SplitSecondaryBubble] is aligned `Alignment.TopEnd` *within*
+ * the bubble's own Box, so it adds 0 dp of drawn overhang beyond the bubble's right edge.
+ */
+internal const val SPLIT_BADGE_OVERHANG_DP = 0f
+internal const val MEDIUM_HEADER_BADGE_TEXT_MAX_DP = 84f
+internal const val EXPANDED_HEADER_LIVE_CHIP_TEXT_MAX_DP = 88f
 
 internal data class ConstrainedSplitLayout(
     val maxAllowedRowWidthDp: Float,
@@ -5911,14 +5951,15 @@ internal data class ConstrainedSplitLayout(
     val badgeOverhangDp: Float = 0f
 ) {
     val totalRowWidthDp: Float
-        get() = clampedPrimaryWidthDp + gapDp + companionSizeDp + badgeOverhangDp
+        get() = clampedPrimaryWidthDp + gapDp + companionSizeDp
 }
 
 /**
- * §1/§3 Constrains SPLIT collapsed bar + companion bubble + optional "+N" badge overhang
- * inside the safe status-bar clearance (`STATUS_BAR_SIDE_CLEARANCE_DP = 74 dp` per side)
- * so neither the metaball shell nor the foreground content can overlap wifi, signal, or
- * battery icons at any pill length or queue size.
+ * §1/§3 Anchor-aware clamp constraining the SPLIT collapsed bar + companion bubble inside
+ * the safe status-bar clearance (`STATUS_BAR_SIDE_CLEARANCE_DP = 74 dp` per side) relative
+ * to the actual cutout anchor center [anchorCenterXDp] (defaulting to screen center when
+ * omitted). Because the "+N" badge is drawn *inside* [SplitSecondaryBubble], no phantom
+ * badge overhang is reserved or allowed to mask an off-center cutout.
  *
  * **Deterministic SPLIT live-verification trigger (§9-3):**
  * 1. Start a live timer so the collapsed bar rests in `IslandMode.COMPACT`.
@@ -5931,9 +5972,13 @@ internal fun computeConstrainedSplitLayout(
     screenWidthDp: Float,
     primaryWidthDp: Float,
     showCompanion: Boolean,
-    companionCount: Int = 0
+    companionCount: Int = 0,
+    anchorCenterXDp: Float? = null
 ): ConstrainedSplitLayout {
-    val maxRow = (screenWidthDp - 2f * DeadZoneGeometry.STATUS_BAR_SIDE_CLEARANCE_DP).coerceAtLeast(180f)
+    val effectiveAnchorX = anchorCenterXDp ?: (screenWidthDp / 2f)
+    val leftClear = effectiveAnchorX - DeadZoneGeometry.STATUS_BAR_SIDE_CLEARANCE_DP
+    val rightClear = screenWidthDp - DeadZoneGeometry.STATUS_BAR_SIDE_CLEARANCE_DP - effectiveAnchorX
+    val maxRow = (2f * minOf(leftClear, rightClear)).coerceAtLeast(180f)
     if (!showCompanion) {
         return ConstrainedSplitLayout(
             maxAllowedRowWidthDp = maxRow,
@@ -5943,25 +5988,25 @@ internal fun computeConstrainedSplitLayout(
             badgeOverhangDp = 0f
         )
     }
-    val badgeOverhang = if (companionCount >= 1) SPLIT_BADGE_OVERHANG_DP else 0f
-    val gap = if (primaryWidthDp + 8f + 37f + badgeOverhang > maxRow) 5f else 8f
-    val bubble = if (primaryWidthDp + gap + 37f + badgeOverhang > maxRow) 33f else 37f
+    val gap = if (primaryWidthDp + 8f + 37f > maxRow) 5f else 8f
+    val bubble = if (primaryWidthDp + gap + 37f > maxRow) 33f else 37f
     val clampedPrimary = primaryWidthDp.coerceAtMost(
-        (maxRow - bubble - gap - badgeOverhang).coerceAtLeast(112f)
+        (maxRow - bubble - gap).coerceAtLeast(112f)
     )
     return ConstrainedSplitLayout(
         maxAllowedRowWidthDp = maxRow,
         clampedPrimaryWidthDp = clampedPrimary,
         companionSizeDp = bubble,
         gapDp = gap,
-        badgeOverhangDp = badgeOverhang
+        badgeOverhangDp = 0f
     )
 }
 
 /**
- * §1 Never render an ellipsised fragment (such as "Saved t…" or "Saved to …") in the narrow
- * COMPACT/SPLIT right slot. Maps sentence-length live alerts to crisp whole short labels when
- * the full title exceeds [availableWidthDp]; the full text remains in the inbox card.
+ * §1/§2 Never render an ellipsised fragment (such as "Saved t…" or "1 Shelf item(s) …") in the
+ * narrow COMPACT/SPLIT right slot or MEDIUM/EXPANDED header badges. Maps sentence-length live
+ * alerts to crisp whole short labels when the full title exceeds [availableWidthDp]; the full
+ * text remains in the inbox card.
  */
 internal fun resolveCompactAlertTitle(
     title: String,
@@ -5976,6 +6021,9 @@ internal fun resolveCompactAlertTitle(
     val lower = trimmed.lowercase(Locale.US)
     val shortForm = when {
         "saved to shelf" in lower || lower.startsWith("saved") -> "Saved"
+        "shelf" in lower && "expired" in lower -> {
+            if ("Shelf expired".length * 6.0f <= availableWidthDp + 2f) "Shelf expired" else "Expired"
+        }
         "expired" in lower -> "Expired"
         "timer done" in lower -> "Done"
         "copied" in lower -> "Copied"
@@ -6091,7 +6139,10 @@ internal fun resolveMediumHeaderBadgeLabel(
     is IslandActivity.ScreenRecording -> "Recording"
     is IslandActivity.CalendarEvent -> "Calendar"
     is IslandActivity.Volume -> primary.outputLabel
-    is IslandActivity.Alert -> primary.title
+    is IslandActivity.Alert -> resolveCompactAlertTitle(
+        title = primary.title,
+        availableWidthDp = MEDIUM_HEADER_BADGE_TEXT_MAX_DP
+    )
     else -> resolveIdleLiveMomentLabel(state)?.first ?: nowClockLabel.ifBlank { "Live" }
 }
 

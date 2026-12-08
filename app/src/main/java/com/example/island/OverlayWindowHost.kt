@@ -1265,7 +1265,8 @@ class OverlayWindowHost(
                             screenWidthDp = screenWidthDp,
                             primaryWidthDp = compactMetrics.totalWidthDp,
                             showCompanion = hasCompanion,
-                            companionCount = state.companionCount
+                            companionCount = state.companionCount,
+                            anchorCenterXDp = zone.cutoutRectDp.centerX
                         )
                         widthDp = if (hasCompanion) splitLayout.totalRowWidthDp else splitLayout.clampedPrimaryWidthDp
                         heightDp = compactMetrics.pillHeightDp
