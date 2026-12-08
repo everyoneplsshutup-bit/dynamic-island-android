@@ -90,10 +90,105 @@ class MediaProjectionCaptureService : Service() {
         const val LIVE_LOOP_WATCHDOG_MAX_RECOVERIES = 3
         /** Follow-up #18.6 §1c-3: Independent 1 s staleness evaluation ticker while live session is active. */
         const val STALENESS_TICKER_INTERVAL_MS = 1_000L
+        /** Follow-up #18.7 §1c: Maximum allowed frame age for snap-from-live (frozen frames do NOT bypass). */
+        const val SNAP_MAX_FRAME_AGE_MS = LiveBackdropManager.STALE_THRESHOLD_MS
+        /** Follow-up #18.7 §1b: Max wait for an in-process loop pass before tearing down and re-granting. */
+        const val STALLED_GRANT_RESTART_WAIT_MS = 5_000L
         const val LIVE_CAPTURE_STALLED_STATUS = "Live capture stalled — tap Grant to restart"
+
+        internal data class SnapLivePassResult(
+            val bitmap: Bitmap,
+            val frameTimestampMs: Long
+        )
 
         @Volatile
         private var activeInstance: MediaProjectionCaptureService? = null
+
+        fun isLiveLoopAliveNow(): Boolean = activeInstance?.liveBackdropJob?.isActive == true
+
+        fun isLiveProjectionAliveNow(): Boolean = activeInstance?.hasLiveProjectionObjects() == true
+
+        /**
+         * Follow-up #18.7 §1b (SUPERSEDES #18.6 stalled-Grant safe-idle gate):
+         * Attempts in-process loop restart first when the projection is alive; if no pass arrives
+         * within [waitMs] (5 s) or the projection is dead, tears down and launches fresh consent.
+         * Never silently no-ops.
+         */
+        suspend fun requestStalledGrantRecovery(
+            context: Context,
+            app: DynamicIslandApp,
+            modeName: String,
+            waitMs: Long = STALLED_GRANT_RESTART_WAIT_MS,
+            launchConsent: () -> Unit = { MediaProjectionPromptActivity.launchForLiveBackdrop(context) }
+        ): String {
+            val instance = activeInstance
+            val sessionActive = app.liveBackdropManager.snapshot.value.isProjectionSessionActive ||
+                instance?.activeMode == MediaProjectionPromptActivity.MODE_LIVE_BACKDROP
+            val loopAlive = instance?.liveBackdropJob?.isActive == true
+            val tapLine = "live-grant-tap sessionActive=$sessionActive loopAlive=$loopAlive mode=$modeName"
+            Log.i(LIVE_BACKDROP_LOOP_TAG, tapLine)
+            instance?.liveLoopLogSinkForTest?.add(tapLine)
+
+            if (instance != null && instance.hasLiveProjectionObjects()) {
+                val baselinePasses = instance.liveLoopPassCount.get()
+                app.liveBackdropManager.updateWatchdogDiagnostics(
+                    restarting = true,
+                    regranting = false,
+                    bumpTickSeq = true
+                )
+                val relaunched = instance.tryRestartLiveLoopInProcessForGrant(app)
+                if (relaunched) {
+                    val passArrived = withTimeoutOrNull(waitMs.coerceAtLeast(1L)) {
+                        while (instance.liveLoopPassCount.get() <= baselinePasses) {
+                            delay(100L)
+                        }
+                        true
+                    } == true
+                    if (passArrived) {
+                        app.liveBackdropManager.updateWatchdogDiagnostics(
+                            armed = true,
+                            restarting = false,
+                            regranting = false,
+                            exhausted = false,
+                            lastLoopPassMs = instance.lastLoopPassAtMs.get(),
+                            bumpTickSeq = true
+                        )
+                        instance.logLiveLoop("live-grant-recovery result=in-process-ok mode=$modeName")
+                        return "restarted"
+                    }
+                }
+                instance.logLiveLoop("live-grant-recovery result=in-process-timeout-regrant mode=$modeName")
+            }
+
+            app.liveBackdropManager.updateWatchdogDiagnostics(
+                armed = false,
+                restarting = false,
+                regranting = true,
+                bumpTickSeq = true
+            )
+            instance?.tearDownForRegrant("Re-granting screen capture…")
+            val launched = runCatching {
+                launchConsent()
+                true
+            }.onFailure { err ->
+                val failLine = "live-grant-recovery result=regrant-failed error=${err.javaClass.simpleName}"
+                Log.w(LIVE_BACKDROP_LOOP_TAG, failLine)
+                instance?.liveLoopLogSinkForTest?.add(failLine)
+                app.liveBackdropManager.updateWatchdogDiagnostics(
+                    restarting = false,
+                    regranting = false,
+                    bumpTickSeq = true
+                )
+            }.getOrDefault(false)
+
+            if (launched) {
+                val okLine = "live-grant-recovery result=regrant-launched mode=$modeName"
+                Log.i(LIVE_BACKDROP_LOOP_TAG, okLine)
+                instance?.liveLoopLogSinkForTest?.add(okLine)
+                return "regrant-launched"
+            }
+            return "failed"
+        }
 
         /**
          * Follow-up #18.6 §1b: If a healthy live backdrop session is active, routes the Shelf snap
@@ -283,12 +378,16 @@ class MediaProjectionCaptureService : Service() {
     @Volatile
     private var lastPassTimedOut: Boolean = false
 
-    // Follow-up #18.6 §1a: Liveness watchdog heartbeat, pass counter, recovery counter & terminal disarm flag.
+    // Follow-up #18.6 §1a / #18.7 §1a: Liveness watchdog heartbeat, pass counter, recovery counter & disarm/exhaustion flags.
     private val lastLoopPassAtMs = AtomicLong(0L)
     private val liveLoopPassCount = AtomicLong(0L)
     private val watchdogRecoveryCount = AtomicInteger(0)
     private val liveVdDead = AtomicBoolean(false)
     private val watchdogDisarmed = AtomicBoolean(false)
+    private val watchdogExhausted = AtomicBoolean(false)
+    private val liveVdWasAttached = AtomicBoolean(false)
+    // Follow-up #18.7 §1c.3: One-shot gate override for a single forced pill-free snap pass while gated.
+    private val snapCaptureOverride = AtomicBoolean(false)
 
     @VisibleForTesting
     internal var singleFrameTimeoutMsForTest: Long = SINGLE_FRAME_TIMEOUT_MS
@@ -339,8 +438,24 @@ class MediaProjectionCaptureService : Service() {
     ) {
         projection = mp
         liveVirtualDisplay = vd
+        liveVdWasAttached.set(vd != null)
         liveImageReader = reader
+        liveVdDead.set(false)
+        watchdogDisarmed.set(false)
+        watchdogExhausted.set(false)
+        watchdogRecoveryCount.set(0)
         activeMode = MediaProjectionPromptActivity.MODE_LIVE_BACKDROP
+    }
+
+    @VisibleForTesting
+    internal fun clearLiveObjectsForTest(
+        clearProjection: Boolean = false,
+        clearVd: Boolean = false,
+        clearReader: Boolean = false
+    ) {
+        if (clearProjection) projection = null
+        if (clearVd) liveVirtualDisplay = null
+        if (clearReader) liveImageReader = null
     }
 
     @VisibleForTesting
@@ -423,14 +538,62 @@ class MediaProjectionCaptureService : Service() {
     @VisibleForTesting
     internal fun evaluateWatchdogTickForTest(
         nowMs: Long,
-        isSafeIdle: Boolean,
+        @Suppress("UNUSED_PARAMETER") isSafeIdle: Boolean = true,
         onRestartLoop: () -> Unit,
-        onExhausted: (String) -> Unit = {}
+        onExhausted: (String) -> Unit = {},
+        onProjectionDead: (String) -> Unit = {},
+        diagnosticsManager: LiveBackdropManager? = null,
+        wallClockMs: Long = System.currentTimeMillis()
     ): Boolean = evaluateWatchdogTick(
         nowMs = nowMs,
-        isSafeIdle = isSafeIdle,
+        wallClockMs = wallClockMs,
+        diagnosticsManager = diagnosticsManager,
         onRestartLoop = onRestartLoop,
-        onExhausted = onExhausted
+        onExhausted = onExhausted,
+        onProjectionDead = onProjectionDead
+    )
+
+    @VisibleForTesting
+    internal fun watchdogExhaustedForTest(): Boolean = watchdogExhausted.get()
+
+    @VisibleForTesting
+    internal fun startWatchdogJobForTest(
+        pollMs: Long = 20L,
+        clockMs: () -> Long,
+        onRestartLoop: () -> Unit,
+        onExhausted: (String) -> Unit = {},
+        onProjectionDead: (String) -> Unit = {}
+    ): Job {
+        liveLoopWatchdogJob?.cancel()
+        val job = scope.launch {
+            while (isActive && !watchdogDisarmed.get() && !liveVdDead.get()) {
+                delay(pollMs)
+                evaluateWatchdogTick(
+                    nowMs = clockMs(),
+                    wallClockMs = System.currentTimeMillis(),
+                    diagnosticsManager = null,
+                    onRestartLoop = onRestartLoop,
+                    onExhausted = onExhausted,
+                    onProjectionDead = onProjectionDead
+                )
+            }
+        }
+        liveLoopWatchdogJob = job
+        return job
+    }
+
+    @VisibleForTesting
+    internal fun isWatchdogJobActiveForTest(): Boolean = liveLoopWatchdogJob?.isActive == true
+
+    @VisibleForTesting
+    internal suspend fun runGatedSkipPassForTest(
+        unsafeReason: String,
+        onSkipAction: suspend () -> Unit,
+        retryDelayMs: Long = 1L
+    ): Boolean = executeGatedSkipPass(
+        unsafeReason = unsafeReason,
+        retryDelayMs = retryDelayMs,
+        skipBody = onSkipAction
     )
 
     @VisibleForTesting
@@ -465,14 +628,23 @@ class MediaProjectionCaptureService : Service() {
         targetWidthPx: Int = resources.displayMetrics.widthPixels,
         targetHeightPx: Int = resources.displayMetrics.heightPixels,
         onRunLivePass: (suspend () -> Bitmap?)? = null,
+        onRunLivePassWithTimestamp: (suspend () -> SnapLivePassResult?)? = null,
         onSaveBitmap: (Bitmap) -> Unit,
+        onSnapRefused: (Long, String) -> Unit = { _, _ -> },
         onConsentFallback: () -> Unit = {}
     ): Boolean = executeSnapFromLive(
         manager = manager,
         targetWidthPx = targetWidthPx,
         targetHeightPx = targetHeightPx,
-        onRunLivePass = onRunLivePass,
+        onRunLivePass = onRunLivePassWithTimestamp ?: onRunLivePass?.let { legacy ->
+            {
+                legacy()?.let { bmp ->
+                    SnapLivePassResult(bmp, manager.snapshot.value.frameTimestampMs)
+                }
+            }
+        },
         onSaveBitmap = onSaveBitmap,
+        onSnapRefused = onSnapRefused,
         onConsentFallback = onConsentFallback
     )
 
@@ -1505,19 +1677,160 @@ class MediaProjectionCaptureService : Service() {
         }
     }
 
+    private fun hasLiveProjectionObjects(): Boolean {
+        val hasProj = projection != null
+        val hasReader = liveImageReader != null
+        val hasVd = !liveVdWasAttached.get() || liveVirtualDisplay != null
+        return hasProj && hasReader && hasVd && !liveVdDead.get()
+    }
+
+    private fun tryRestartLiveLoopInProcessForGrant(app: DynamicIslandApp): Boolean {
+        val mp = projection ?: return false
+        val reader = liveImageReader ?: return false
+        if (liveVdWasAttached.get() && liveVirtualDisplay == null) return false
+        if (liveDownW <= 1 || liveDownH <= 1) {
+            return false
+        }
+        watchdogDisarmed.set(false)
+        watchdogExhausted.set(false)
+        launchLiveBackdropLoop(
+            app = app,
+            mp = mp,
+            reader = reader,
+            downW = liveDownW,
+            downH = liveDownH,
+            screenW = liveScreenW,
+            screenH = liveScreenH,
+            cancelSource = "relaunch"
+        )
+        startLiveLoopWatchdog(app, mp, reader, liveDownW, liveDownH, liveScreenW, liveScreenH)
+        startStalenessTicker(app, mp)
+        return true
+    }
+
+    private fun tearDownForRegrant(reason: String) {
+        releaseCurrentProjectionOnly()
+        tearDownProjectionOnly()
+        (applicationContext as? DynamicIslandApp)?.liveBackdropManager?.onProjectionSessionStopped(reason)
+    }
+
+    /**
+     * Follow-up #18.7 §1c.3: One-shot forced pill-free capture pass for Shelf Snap when the cached
+     * frame is older than [SNAP_MAX_FRAME_AGE_MS] (even while COMPACT/gated). Always hides the
+     * overlay via [LiveBackdropManager.runGuardedCapturePassOrNull] and clears [snapCaptureOverride]
+     * in `finally`. Never returns the old snapshot bitmap on failure.
+     */
+    private suspend fun acquireForcedLiveFrameForSnap(
+        app: DynamicIslandApp,
+        reader: ImageReader,
+        downW: Int,
+        downH: Int,
+        screenW: Int,
+        screenH: Int
+    ): SnapLivePassResult? {
+        snapCaptureOverride.set(true)
+        return try {
+            val hz = displayRefreshRateHzForTest ?: displayRefreshRateHz(this)
+            val floorMs = postHideSettleFloorMs(hz)
+            val graceMs = postHideSettleGraceMs(hz)
+            val baselineGen = liveFrameGeneration.get()
+            val hideStartedAtMs = SystemClock.elapsedRealtime()
+            val frameBmp = app.liveBackdropManager.runGuardedCapturePassOrNull {
+                val drawStartMs = SystemClock.elapsedRealtime()
+                val drawn = app.liveBackdropManager.awaitOverlayDrawnAfterHide(LiveBackdropManager.HIDE_DRAW_TIMEOUT_MS)
+                val drawWaitMs = (SystemClock.elapsedRealtime() - drawStartMs).coerceAtLeast(0L)
+                if (!drawn) {
+                    logLiveLoop("hide-draw-timeout waitMs=$drawWaitMs source=snap-forced")
+                    return@runGuardedCapturePassOrNull null
+                }
+                logLiveLoop("hide-drawn waitMs=$drawWaitMs source=snap-forced")
+                awaitGenerationAndAcquire(
+                    baselineGen = baselineGen,
+                    hideStartedAtMs = hideStartedAtMs,
+                    timeoutMs = liveFrameWaitTimeoutMsForTest,
+                    settleFloorMs = floorMs,
+                    settleGraceMs = graceMs,
+                    source = "snap-forced",
+                    isStillSafeIdle = {
+                        snapCaptureOverride.get() || isSafeIdleCaptureState(
+                            app.islandController.state.value,
+                            app.settingsRepository.settingsState.value
+                        )
+                    },
+                    unsafeReason = {
+                        firstUnsafeIdleCaptureReason(
+                            app.islandController.state.value,
+                            app.settingsRepository.settingsState.value
+                        ) ?: "unknown"
+                    },
+                    tryAcquireQueued = {
+                        tryAcquireAndCopyLatestLiveImage(
+                            app = app,
+                            reader = reader,
+                            downW = downW,
+                            downH = downH,
+                            source = "snap-forced",
+                            logIfEmpty = false
+                        )
+                    },
+                    drainOnTimeout = {
+                        runCatching { reader.acquireLatestImage()?.close() }
+                    },
+                    acquireAndCopy = {
+                        tryAcquireAndCopyLatestLiveImage(
+                            app = app,
+                            reader = reader,
+                            downW = downW,
+                            downH = downH,
+                            source = "snap-forced",
+                            logIfEmpty = true
+                        )
+                    }
+                )
+            }
+            if (frameBmp == null || frameBmp.isRecycled) {
+                return null
+            }
+            val capturedAtMs = app.liveBackdropManager.currentClockMs()
+            val stillIdle = isSafeIdleCaptureState(
+                app.islandController.state.value,
+                app.settingsRepository.settingsState.value
+            )
+            if (stillIdle) {
+                val publishCopy = runCatching { frameBmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                if (publishCopy != null) {
+                    app.liveBackdropManager.publishCapturedFrame(
+                        bitmap = publishCopy,
+                        screenWidthPx = screenW,
+                        screenHeightPx = screenH,
+                        capturedWhileIdle = stillIdle
+                    )
+                }
+            }
+            SnapLivePassResult(bitmap = frameBmp, frameTimestampMs = capturedAtMs)
+        } finally {
+            snapCaptureOverride.set(false)
+        }
+    }
+
     private fun canServeSnapFromLive(): Boolean {
-        val isLiveSession = activeMode == MediaProjectionPromptActivity.MODE_LIVE_BACKDROP &&
-            projection != null &&
-            liveImageReader != null &&
-            !liveVdDead.get()
-        if (!isLiveSession) return false
-        val lastPass = lastLoopPassAtMs.get()
+        if (activeMode != MediaProjectionPromptActivity.MODE_LIVE_BACKDROP) return false
+        if (!hasLiveProjectionObjects()) return false
         val app = applicationContext as? DynamicIslandApp
+        val snap = app?.liveBackdropManager?.snapshot?.value
+        val nowMs = app?.liveBackdropManager?.currentClockMs() ?: SystemClock.elapsedRealtime()
+        val cachedAgeMs = if (snap != null && snap.frameTimestampMs > 0L) {
+            (nowMs - snap.frameTimestampMs).coerceAtLeast(0L)
+        } else {
+            Long.MAX_VALUE
+        }
         val hasFreshCached = app?.liveBackdropManager?.isLiveFrameUsableNow() == true &&
-            app.liveBackdropManager.snapshot.value.bitmap?.isRecycled == false
-        val loopAlive = liveBackdropJob?.isActive == true
+            snap?.bitmap?.isRecycled == false &&
+            cachedAgeMs <= SNAP_MAX_FRAME_AGE_MS
         if (hasFreshCached) return true
+        val loopAlive = liveBackdropJob?.isActive == true
         if (!loopAlive) return false
+        val lastPass = lastLoopPassAtMs.get()
         if (lastPass <= 0L) return true
         val ageMs = (SystemClock.elapsedRealtime() - lastPass).coerceAtLeast(0L)
         return ageMs <= LIVE_LOOP_WATCHDOG_THRESHOLD_MS
@@ -1543,16 +1856,14 @@ class MediaProjectionCaptureService : Service() {
                 targetHeightPx = dm.heightPixels,
                 onRunLivePass = if (reader != null && downW > 1 && downH > 1) {
                     {
-                        acquireAndPublishLiveFrame(
+                        acquireForcedLiveFrameForSnap(
                             app = app,
                             reader = reader,
                             downW = downW,
                             downH = downH,
                             screenW = screenW,
-                            screenH = screenH,
-                            source = "snap"
+                            screenH = screenH
                         )
-                        app.liveBackdropManager.snapshot.value.bitmap?.takeIf { !it.isRecycled }
                     }
                 } else {
                     null
@@ -1561,6 +1872,17 @@ class MediaProjectionCaptureService : Service() {
                     app.vaultManager.saveBitmap(bmp, sourceType = "CAPTURED", namePrefix = "island_shot")
                     if (!bmp.isRecycled) bmp.recycle()
                 },
+                onSnapRefused = { _, message ->
+                    app.soundManager.playError()
+                    app.islandController.showTransientBanner(message)
+                    mainHandler.post {
+                        android.widget.Toast.makeText(
+                            applicationContext,
+                            message,
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                },
                 onConsentFallback = {
                     MediaProjectionPromptActivity.launchConsentForVaultScreenshot(this@MediaProjectionCaptureService)
                 }
@@ -1568,52 +1890,97 @@ class MediaProjectionCaptureService : Service() {
         }
     }
 
+    /**
+     * Follow-up #18.7 §1c (SUPERSEDES #18.6 snap freshness rule):
+     * Both cached and live-pass branches MUST satisfy `ageMs <= SNAP_MAX_FRAME_AGE_MS` (1,200 ms).
+     * A frozen open-panel backdrop frame does NOT bypass the age check for snaps.
+     * When the cached frame is too old, forces one pill-free capture pass (`snap-forced`); if that
+     * fails or is still stale, refuses visibly (`snap-refused`) and never saves the stale frame.
+     */
     private suspend fun executeSnapFromLive(
         manager: LiveBackdropManager,
         targetWidthPx: Int,
         targetHeightPx: Int,
-        onRunLivePass: (suspend () -> Bitmap?)?,
+        onRunLivePass: (suspend () -> SnapLivePassResult?)?,
         onSaveBitmap: suspend (Bitmap) -> Unit,
+        onSnapRefused: (Long, String) -> Unit = { _, _ -> },
         onConsentFallback: () -> Unit
     ): Boolean {
         val liveActive = activeMode == MediaProjectionPromptActivity.MODE_LIVE_BACKDROP &&
-            projection != null &&
-            liveImageReader != null &&
-            !liveVdDead.get()
+            hasLiveProjectionObjects()
         if (!liveActive) {
             logLiveLoop("snap-consent-fallback reason=live-inactive")
             onConsentFallback()
             return false
         }
+        val nowMs = manager.currentClockMs()
         val cachedSnap = manager.snapshot.value
         val cachedBmp = cachedSnap.bitmap
-        if (manager.isLiveFrameUsableNow() && cachedBmp != null && !cachedBmp.isRecycled) {
-            logLiveLoop("snap-from-live source=cached-fresh")
-            val copy = reconcileLiveSnapBitmap(cachedBmp, targetWidthPx, targetHeightPx)
-            if (copy != null) {
-                val savedW = copy.width
-                val savedH = copy.height
-                onSaveBitmap(copy)
-                logLiveLoop("snap-live-frame-saved size=${savedW}x${savedH} source=cached-fresh")
-                return true
-            }
+        val cachedAgeMs = if (cachedSnap.frameTimestampMs > 0L) {
+            (nowMs - cachedSnap.frameTimestampMs).coerceAtLeast(0L)
+        } else {
+            Long.MAX_VALUE
         }
-        if (onRunLivePass != null) {
-            logLiveLoop("snap-from-live source=live-pass")
-            val freshBmp = onRunLivePass()
-            if (freshBmp != null && !freshBmp.isRecycled) {
-                val copy = reconcileLiveSnapBitmap(freshBmp, targetWidthPx, targetHeightPx)
+        if (cachedBmp != null && !cachedBmp.isRecycled) {
+            // Frozen frames must NOT bypass age check for snaps (#18.7 §1c.1).
+            if (manager.isLiveFrameUsableNow() && cachedAgeMs <= SNAP_MAX_FRAME_AGE_MS) {
+                logLiveLoop("snap-from-live source=cached-fresh ageMs=$cachedAgeMs")
+                val copy = reconcileLiveSnapBitmap(cachedBmp, targetWidthPx, targetHeightPx)
                 if (copy != null) {
                     val savedW = copy.width
                     val savedH = copy.height
                     onSaveBitmap(copy)
-                    logLiveLoop("snap-live-frame-saved size=${savedW}x${savedH} source=live-pass")
+                    logLiveLoop("snap-live-frame-saved size=${savedW}x${savedH} source=cached-fresh ageMs=$cachedAgeMs")
                     return true
+                }
+            } else {
+                logLiveLoop(
+                    "snap-cached-too-old ageMs=$cachedAgeMs frozen=${cachedSnap.isFrozenForOpenPanel} " +
+                        "maxAgeMs=$SNAP_MAX_FRAME_AGE_MS"
+                )
+            }
+        }
+        if (onRunLivePass != null) {
+            logLiveLoop("snap-from-live source=snap-forced")
+            val passResult = onRunLivePass()
+            if (passResult != null && !passResult.bitmap.isRecycled) {
+                val passAgeMs = if (passResult.frameTimestampMs > 0L) {
+                    (manager.currentClockMs() - passResult.frameTimestampMs).coerceAtLeast(0L)
+                } else {
+                    Long.MAX_VALUE
+                }
+                if (passAgeMs <= SNAP_MAX_FRAME_AGE_MS) {
+                    logLiveLoop("snap-live-pass-fresh ageMs=$passAgeMs")
+                    val copy = reconcileLiveSnapBitmap(passResult.bitmap, targetWidthPx, targetHeightPx)
+                    if (passResult.bitmap !== cachedBmp && !passResult.bitmap.isRecycled) {
+                        passResult.bitmap.recycle()
+                    }
+                    if (copy != null) {
+                        val savedW = copy.width
+                        val savedH = copy.height
+                        onSaveBitmap(copy)
+                        logLiveLoop(
+                            "snap-live-frame-saved size=${savedW}x${savedH} source=snap-forced ageMs=$passAgeMs"
+                        )
+                        return true
+                    }
+                } else {
+                    logLiveLoop("snap-live-pass-stale ageMs=$passAgeMs maxAgeMs=$SNAP_MAX_FRAME_AGE_MS")
+                    if (passResult.bitmap !== cachedBmp && !passResult.bitmap.isRecycled) {
+                        passResult.bitmap.recycle()
+                    }
                 }
             }
         }
-        logLiveLoop("snap-consent-fallback reason=live-loop-dead-or-stalled")
-        onConsentFallback()
+        val refuseAgeMs = cachedAgeMs.takeIf { it < Long.MAX_VALUE } ?: -1L
+        val ageSec = if (refuseAgeMs >= 0L) (refuseAgeMs / 1000L).coerceAtLeast(1L) else 0L
+        val message = if (ageSec > 0L) {
+            "Photo is ${ageSec}s old — retake"
+        } else {
+            "Could not capture fresh frame — retake"
+        }
+        logLiveLoop("snap-refused ageMs=$refuseAgeMs")
+        onSnapRefused(refuseAgeMs, message)
         return false
     }
 
@@ -1626,18 +1993,58 @@ class MediaProjectionCaptureService : Service() {
         liveBackdropJob = null
     }
 
+    /**
+     * Follow-up #18.7 §1a.1–§1a.5:
+     * - Armed whenever a live session exists (IDLE, COMPACT, SPLIT, or panel open) — NO safe-idle gate.
+     * - Verifies projection, VirtualDisplay, and ImageReader liveness before relaunching; never silently no-ops.
+     * - Does NOT optimistically refresh [lastLoopPassAtMs] before [onRestartLoop]; heartbeat updates only
+     *   when a loop pass actually runs after recovery.
+     * - Emits all watchdog log lines from the watchdog's own job and pushes UI-visible state to [diagnosticsManager].
+     */
     private fun evaluateWatchdogTick(
         nowMs: Long,
-        isSafeIdle: Boolean,
+        wallClockMs: Long = System.currentTimeMillis(),
+        diagnosticsManager: LiveBackdropManager? = null,
         onRestartLoop: () -> Unit,
-        onExhausted: (String) -> Unit
+        onExhausted: (String) -> Unit,
+        onProjectionDead: (String) -> Unit = {}
     ): Boolean {
         if (watchdogDisarmed.get() || liveVdDead.get()) return false
-        if (activeMode != MediaProjectionPromptActivity.MODE_LIVE_BACKDROP || projection == null || liveImageReader == null) {
+        if (activeMode != MediaProjectionPromptActivity.MODE_LIVE_BACKDROP) {
             return false
         }
-        if (!isSafeIdle) return false
         val lastPass = lastLoopPassAtMs.get()
+        diagnosticsManager?.updateWatchdogDiagnostics(
+            armed = true,
+            lastTickWallMs = wallClockMs,
+            lastLoopPassMs = lastPass,
+            recoveries = watchdogRecoveryCount.get().coerceAtMost(LIVE_LOOP_WATCHDOG_MAX_RECOVERIES),
+            maxRecoveries = LIVE_LOOP_WATCHDOG_MAX_RECOVERIES,
+            exhausted = watchdogExhausted.get(),
+            bumpTickSeq = true
+        )
+
+        val projectionAlive = projection != null
+        val readerAlive = liveImageReader != null
+        val vdAlive = !liveVdWasAttached.get() || liveVirtualDisplay != null
+        if (!projectionAlive || !readerAlive || !vdAlive) {
+            watchdogDisarmed.set(true)
+            liveLoopWatchdogJob?.cancel()
+            liveLoopWatchdogJob = null
+            logLiveLoop(
+                "live-loop-watchdog-projection-dead projectionAlive=$projectionAlive " +
+                    "vdAlive=$vdAlive readerAlive=$readerAlive"
+            )
+            diagnosticsManager?.updateWatchdogDiagnostics(
+                armed = false,
+                lastTickWallMs = wallClockMs,
+                lastLoopPassMs = lastPass,
+                bumpTickSeq = true
+            )
+            onProjectionDead(LIVE_CAPTURE_STALLED_STATUS)
+            return false
+        }
+
         if (lastPass <= 0L) return false
         val elapsedMs = (nowMs - lastPass).coerceAtLeast(0L)
         if (elapsedMs <= LIVE_LOOP_WATCHDOG_THRESHOLD_MS) return false
@@ -1648,17 +2055,79 @@ class MediaProjectionCaptureService : Service() {
             "live-loop-watchdog lastPassXsAgo=${elapsedSec}s sessionActive=true " +
                 "attempt=$attempt/$LIVE_LOOP_WATCHDOG_MAX_RECOVERIES"
         )
+        logLiveLoop(
+            "live-loop-watchdog-liveness projectionAlive=true vdAlive=$vdAlive readerAlive=true"
+        )
         if (attempt > LIVE_LOOP_WATCHDOG_MAX_RECOVERIES) {
             watchdogDisarmed.set(true)
+            watchdogExhausted.set(true)
             liveLoopWatchdogJob?.cancel()
             liveLoopWatchdogJob = null
             logLiveLoop("live-loop-watchdog-exhausted status=$LIVE_CAPTURE_STALLED_STATUS")
+            diagnosticsManager?.updateWatchdogDiagnostics(
+                armed = false,
+                lastTickWallMs = wallClockMs,
+                lastLoopPassMs = lastPass,
+                recoveries = LIVE_LOOP_WATCHDOG_MAX_RECOVERIES,
+                maxRecoveries = LIVE_LOOP_WATCHDOG_MAX_RECOVERIES,
+                exhausted = true,
+                bumpTickSeq = true
+            )
             onExhausted(LIVE_CAPTURE_STALLED_STATUS)
             return false
         }
-        lastLoopPassAtMs.set(nowMs)
-        onRestartLoop()
-        return true
+
+        // §1a.3: Do NOT optimistically refresh lastLoopPassAtMs here; only a real pass refreshes it.
+        val restartResult = runCatching { onRestartLoop() }
+        if (restartResult.isSuccess) {
+            logLiveLoop(
+                "live-loop-watchdog-recovery result=restarted " +
+                    "attempt=$attempt/$LIVE_LOOP_WATCHDOG_MAX_RECOVERIES"
+            )
+            diagnosticsManager?.updateWatchdogDiagnostics(
+                armed = true,
+                lastTickWallMs = wallClockMs,
+                lastLoopPassMs = lastLoopPassAtMs.get(),
+                recoveries = attempt,
+                maxRecoveries = LIVE_LOOP_WATCHDOG_MAX_RECOVERIES,
+                exhausted = false,
+                bumpTickSeq = true
+            )
+            return true
+        } else {
+            val errName = restartResult.exceptionOrNull()?.javaClass?.simpleName ?: "unknown"
+            logLiveLoop(
+                "live-loop-watchdog-recovery result=failed:$errName " +
+                    "attempt=$attempt/$LIVE_LOOP_WATCHDOG_MAX_RECOVERIES"
+            )
+            return false
+        }
+    }
+
+    /**
+     * Follow-up #18.7 §1a.6: Hardens the gated skip pass so any non-cancellation exception thrown
+     * inside `onCompactEntered()`, `onPanelOpened()`, the idle-wait, or `evaluateStaleness()` is
+     * logged (`live-loop-skip-exception`) and retried after [retryDelayMs] (380 ms) instead of
+     * escaping to the outer `catch (Throwable)` and killing the live loop job.
+     */
+    private suspend fun executeGatedSkipPass(
+        unsafeReason: String,
+        retryDelayMs: Long = 380L,
+        skipBody: suspend () -> Unit
+    ): Boolean {
+        return try {
+            logLiveLoop("skip-reason=gate-closed:$unsafeReason source=loop")
+            lastLoopPassAtMs.set(SystemClock.elapsedRealtime())
+            liveLoopPassCount.incrementAndGet()
+            skipBody()
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            logLiveLoop("live-loop-skip-exception error=${t.javaClass.simpleName} reason=$unsafeReason")
+            delay(retryDelayMs)
+            false
+        }
     }
 
     private fun startLiveBackdropCapture(
@@ -1705,6 +2174,7 @@ class MediaProjectionCaptureService : Service() {
         watchdogRecoveryCount.set(0)
         liveVdDead.set(false)
         watchdogDisarmed.set(false)
+        watchdogExhausted.set(false)
         lastLoopPassAtMs.set(SystemClock.elapsedRealtime())
 
         val reader = ImageReader.newInstance(downW, downH, PixelFormat.RGBA_8888, 2)
@@ -1736,6 +2206,7 @@ class MediaProjectionCaptureService : Service() {
         }
         val createdVd = vdResult.getOrNull()
         liveVirtualDisplay = createdVd
+        liveVdWasAttached.set(createdVd != null)
 
         if (createdVd == null) {
             val errName = vdResult.exceptionOrNull()?.javaClass?.simpleName ?: "null-virtual-display"
@@ -1832,35 +2303,39 @@ class MediaProjectionCaptureService : Service() {
                     val unsafeReason = firstUnsafeIdleCaptureReason(islandState, latestSettings)
 
                     if (unsafeReason != null) {
-                        logLiveLoop("skip-reason=gate-closed:$unsafeReason source=loop")
-                        lastLoopPassAtMs.set(SystemClock.elapsedRealtime())
-                        liveLoopPassCount.incrementAndGet()
-                        _isActivelyCapturingBackdrop.value = false
-                        wasCapturing = false
-                        val hasOpenPanel = islandState.mode == IslandMode.LINE ||
-                            islandState.mode == IslandMode.MEDIUM ||
-                            islandState.mode == IslandMode.EXPANDED ||
-                            islandState.isFlashlightCardOpen ||
-                            islandState.approvalPrompt != null ||
-                            islandState.ocrSelection != null
-                        val isCompactOrSplit = islandState.mode == IslandMode.COMPACT ||
-                            islandState.mode == IslandMode.SPLIT
-                        when {
-                            hasOpenPanel -> app.liveBackdropManager.onPanelOpened()
-                            isCompactOrSplit -> app.liveBackdropManager.onCompactEntered()
+                        var transitionedToIdle = false
+                        executeGatedSkipPass(unsafeReason = unsafeReason) {
+                            _isActivelyCapturingBackdrop.value = false
+                            wasCapturing = false
+                            val hasOpenPanel = islandState.mode == IslandMode.LINE ||
+                                islandState.mode == IslandMode.MEDIUM ||
+                                islandState.mode == IslandMode.EXPANDED ||
+                                islandState.isFlashlightCardOpen ||
+                                islandState.approvalPrompt != null ||
+                                islandState.ocrSelection != null
+                            val isCompactOrSplit = islandState.mode == IslandMode.COMPACT ||
+                                islandState.mode == IslandMode.SPLIT
+                            when {
+                                hasOpenPanel -> app.liveBackdropManager.onPanelOpened()
+                                isCompactOrSplit -> app.liveBackdropManager.onCompactEntered()
+                            }
+                            // Stop capturing completely while any panel is open; bounded wait until IDLE (no drain).
+                            val becameIdle = withTimeoutOrNull(IDLE_WAIT_TIMEOUT_MS) {
+                                combine(
+                                    app.islandController.state,
+                                    app.settingsRepository.settingsState
+                                ) { st, cfg ->
+                                    isSafeIdleCaptureState(st, cfg)
+                                }.first { it }
+                            }
+                            lastLoopPassAtMs.set(SystemClock.elapsedRealtime())
+                            if (becameIdle != true) {
+                                app.liveBackdropManager.evaluateStaleness()
+                            } else {
+                                transitionedToIdle = true
+                            }
                         }
-                        // Stop capturing completely while any panel is open; bounded wait until IDLE (no drain).
-                        val becameIdle = withTimeoutOrNull(IDLE_WAIT_TIMEOUT_MS) {
-                            combine(
-                                app.islandController.state,
-                                app.settingsRepository.settingsState
-                            ) { st, cfg ->
-                                isSafeIdleCaptureState(st, cfg)
-                            }.first { it }
-                        }
-                        lastLoopPassAtMs.set(SystemClock.elapsedRealtime())
-                        if (becameIdle != true) {
-                            app.liveBackdropManager.evaluateStaleness()
+                        if (!transitionedToIdle) {
                             continue
                         }
                         returningFromOpen = true
@@ -1958,10 +2433,13 @@ class MediaProjectionCaptureService : Service() {
     }
 
     /**
-     * Follow-up #18.6 §1a: Watches [lastLoopPassAtMs] every [LIVE_LOOP_WATCHDOG_POLL_MS] (2 s)
-     * while a live session is active and safe-idle. If no pass completes for
-     * [LIVE_LOOP_WATCHDOG_THRESHOLD_MS] (15 s), restarts the loop in-process on the existing
-     * projection / VD / ImageReader (zero new consent, `createVirtualDisplay()`, or `getMediaProjection()`).
+     * Follow-up #18.7 §1a: Watches [lastLoopPassAtMs] every [LIVE_LOOP_WATCHDOG_POLL_MS] (2 s)
+     * whenever a live session exists (IDLE, COMPACT, SPLIT, or panel open — NO safe-idle gate).
+     * Runs as a sibling job under [scope]'s SupervisorJob so cancelling the loop job never cancels
+     * the watchdog. If no pass completes for [LIVE_LOOP_WATCHDOG_THRESHOLD_MS] (15 s), checks
+     * projection/VD/reader liveness and restarts in-process on the existing objects (zero new consent,
+     * `createVirtualDisplay()`, or `getMediaProjection()`). If projection/VD/reader is dead, logs
+     * `live-loop-watchdog-projection-dead`, tears down, and launches re-grant.
      */
     private fun startLiveLoopWatchdog(
         app: DynamicIslandApp,
@@ -1974,15 +2452,14 @@ class MediaProjectionCaptureService : Service() {
     ) {
         liveLoopWatchdogJob?.cancel()
         liveLoopWatchdogJob = scope.launch {
-            while (isActive && projection === mp && !watchdogDisarmed.get() && !liveVdDead.get()) {
+            while (isActive && activeMode == MediaProjectionPromptActivity.MODE_LIVE_BACKDROP &&
+                !watchdogDisarmed.get() && !liveVdDead.get()
+            ) {
                 delay(LIVE_LOOP_WATCHDOG_POLL_MS)
-                val safeIdle = isSafeIdleCaptureState(
-                    app.islandController.state.value,
-                    app.settingsRepository.settingsState.value
-                )
                 evaluateWatchdogTick(
                     nowMs = SystemClock.elapsedRealtime(),
-                    isSafeIdle = safeIdle,
+                    wallClockMs = System.currentTimeMillis(),
+                    diagnosticsManager = app.liveBackdropManager,
                     onRestartLoop = {
                         launchLiveBackdropLoop(
                             app = app,
@@ -1996,7 +2473,14 @@ class MediaProjectionCaptureService : Service() {
                         )
                     },
                     onExhausted = { stalledStatus ->
-                        app.liveBackdropManager.onProjectionSessionStopped(stalledStatus)
+                        app.liveBackdropManager.onProjectionSessionStopped(
+                            reason = stalledStatus,
+                            preserveWatchdogExhausted = true
+                        )
+                    },
+                    onProjectionDead = { stalledStatus ->
+                        tearDownForRegrant(stalledStatus)
+                        runCatching { MediaProjectionPromptActivity.launchForLiveBackdrop(this@MediaProjectionCaptureService) }
                     }
                 )
             }
@@ -2004,9 +2488,8 @@ class MediaProjectionCaptureService : Service() {
     }
 
     /**
-     * Follow-up #18.6 §1c-3: Independent 1 s staleness evaluation ticker so that if the live
-     * loop ever stops, `LiveBackdropManager` drops the stale bitmap and recomposes Look status
-     * within ~1.2 s instead of leaving `isStale = false` indefinitely.
+     * Follow-up #18.6 §1c-3 + #18.7 §1a.4: Independent 1 s staleness evaluation & watchdog UI
+     * diagnostics ticker so the Look screen recomposes every second (`last loop pass Xs ago`).
      */
     private fun startStalenessTicker(app: DynamicIslandApp, mp: MediaProjection) {
         stalenessTickerJob?.cancel()
@@ -2014,6 +2497,14 @@ class MediaProjectionCaptureService : Service() {
             while (isActive && projection === mp) {
                 delay(STALENESS_TICKER_INTERVAL_MS)
                 app.liveBackdropManager.evaluateStaleness()
+                app.liveBackdropManager.updateWatchdogDiagnostics(
+                    armed = !watchdogDisarmed.get() && !liveVdDead.get(),
+                    lastLoopPassMs = lastLoopPassAtMs.get(),
+                    recoveries = watchdogRecoveryCount.get().coerceAtMost(LIVE_LOOP_WATCHDOG_MAX_RECOVERIES),
+                    maxRecoveries = LIVE_LOOP_WATCHDOG_MAX_RECOVERIES,
+                    exhausted = watchdogExhausted.get(),
+                    bumpTickSeq = true
+                )
             }
         }
     }

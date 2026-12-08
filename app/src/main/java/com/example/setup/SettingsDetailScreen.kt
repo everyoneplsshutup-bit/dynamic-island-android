@@ -319,7 +319,11 @@ fun SettingsGroupDetailScreen(
                                             fallbackReason = liveSnap.fallbackReason,
                                             isFrameFresh = isFrameFresh,
                                             lastFrameAgeMs = lastFrameAgeMs,
-                                            isStale = liveSnap.isStale
+                                            isStale = liveSnap.isStale,
+                                            watchdogRecoveries = liveSnap.watchdogRecoveries,
+                                            watchdogExhausted = liveSnap.watchdogExhausted,
+                                            watchdogRestarting = liveSnap.watchdogRestarting,
+                                            watchdogRegranting = liveSnap.watchdogRegranting
                                         ),
                                         color = Color.White.copy(alpha = 0.84f),
                                         fontSize = 11.sp,
@@ -334,7 +338,7 @@ fun SettingsGroupDetailScreen(
                                             isSessionActive = liveSnap.isProjectionSessionActive,
                                             hasBitmap = liveSnap.bitmap != null,
                                             isFrameFresh = isFrameFresh,
-                                            isStale = liveSnap.isStale
+                                            isStale = liveSnap.isStale || liveSnap.watchdogExhausted
                                         )
                                     ) {
                                         Spacer(Modifier.width(8.dp))
@@ -349,11 +353,32 @@ fun SettingsGroupDetailScreen(
                                                 .clickable {
                                                     app.soundManager.playTap()
                                                     val currentState = app.islandController.state.value
-                                                    if (!com.example.ocr.MediaProjectionCaptureService.isSafeIdleCaptureState(currentState, settings)) {
+                                                    val isStalled = (liveSnap.isProjectionSessionActive &&
+                                                        (liveSnap.isStale || !isFrameFresh)) ||
+                                                        liveSnap.watchdogExhausted
+                                                    if (isStalled) {
+                                                        scope.launch {
+                                                            handleLiveBendGrantTap(
+                                                                context = context,
+                                                                app = app,
+                                                                isStalledSession = true,
+                                                                currentState = currentState,
+                                                                settings = settings
+                                                            )
+                                                        }
+                                                    } else if (!com.example.ocr.MediaProjectionCaptureService.isSafeIdleCaptureState(currentState, settings)) {
+                                                        android.util.Log.i(
+                                                            com.example.ocr.MediaProjectionCaptureService.LIVE_BACKDROP_LOOP_TAG,
+                                                            "live-grant-tap sessionActive=false loopAlive=false mode=${currentState.mode.name}"
+                                                        )
                                                         val msg = "Close the island panel first, then grant capture"
                                                         app.islandController.showTransientBanner(msg)
                                                         android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
                                                     } else {
+                                                        android.util.Log.i(
+                                                            com.example.ocr.MediaProjectionCaptureService.LIVE_BACKDROP_LOOP_TAG,
+                                                            "live-grant-tap sessionActive=false loopAlive=false mode=${currentState.mode.name}"
+                                                        )
                                                         com.example.ocr.MediaProjectionPromptActivity.launchForLiveBackdrop(context)
                                                     }
                                                 }
@@ -376,6 +401,26 @@ fun SettingsGroupDetailScreen(
                                                 .testTag("look_switch_to_liquid_glass")
                                         )
                                     }
+                                }
+                                // Follow-up #18.7 §1a.4: UI-visible watchdog diagnostics row (updates every 1 s).
+                                if (liveSnap.isProjectionSessionActive || liveSnap.watchdogExhausted) {
+                                    @Suppress("UNUSED_VARIABLE")
+                                    val tickSeq = liveSnap.diagnosticsTickSeq
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = formatWatchdogDiagnosticsText(
+                                            snapshot = liveSnap,
+                                            nowElapsedMs = android.os.SystemClock.elapsedRealtime()
+                                        ),
+                                        color = Color.White.copy(alpha = 0.62f),
+                                        fontSize = 10.sp,
+                                        maxLines = 2,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 2.dp)
+                                            .testTag("look_watchdog_state")
+                                    )
                                 }
                             }
                         }
@@ -2157,8 +2202,86 @@ private fun <T> EnumPickerRow(
 }
 
 /**
- * Follow-up #18.6 §1c (SUPERSEDES #18.5 session-state predicate): Never report
- * "Live AGSL rim bend active" when a session is active with a stale/non-flowing frame.
+ * Follow-up #18.7 §1a.4: Formats the UI-visible watchdog diagnostics row collected from
+ * [com.example.ui.theme.LiveBackdropManager.snapshot] (`look_watchdog_state`).
+ */
+internal fun formatWatchdogDiagnosticsText(
+    snapshot: com.example.ui.theme.LiveBackdropSnapshot,
+    nowElapsedMs: Long = android.os.SystemClock.elapsedRealtime()
+): String {
+    val stateLabel = when {
+        snapshot.watchdogExhausted -> "exhausted"
+        snapshot.watchdogArmed -> "armed"
+        else -> "disarmed"
+    }
+    val tickTimeStr = if (snapshot.watchdogLastTickWallMs > 0L) {
+        java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+            .format(java.util.Date(snapshot.watchdogLastTickWallMs))
+    } else {
+        "--:--:--"
+    }
+    val passAgeSec = if (snapshot.watchdogLastLoopPassMs > 0L) {
+        ((nowElapsedMs - snapshot.watchdogLastLoopPassMs).coerceAtLeast(0L)) / 1000L
+    } else {
+        0L
+    }
+    val recSuffix = if (snapshot.watchdogExhausted) {
+        "recoveries ${snapshot.watchdogRecoveries}/${snapshot.watchdogMaxRecoveries} — exhausted"
+    } else {
+        "recoveries ${snapshot.watchdogRecoveries}/${snapshot.watchdogMaxRecoveries}"
+    }
+    return "Watchdog: $stateLabel • last tick $tickTimeStr • last loop pass ${passAgeSec}s ago • $recSuffix"
+}
+
+/**
+ * Follow-up #18.7 §1b (SUPERSEDES #18.6 stalled-Grant safe-idle gate):
+ * When the session is stalled, bypasses `isSafeIdleCaptureState` completely and drives
+ * [com.example.ocr.MediaProjectionCaptureService.requestStalledGrantRecovery] (in-process
+ * restart first with 5 s pass wait, then teardown + fresh consent launch).
+ */
+internal suspend fun handleLiveBendGrantTap(
+    context: android.content.Context,
+    app: DynamicIslandApp,
+    isStalledSession: Boolean,
+    currentState: com.example.island.IslandState,
+    settings: IslandSettings,
+    waitMs: Long = com.example.ocr.MediaProjectionCaptureService.STALLED_GRANT_RESTART_WAIT_MS,
+    launchConsent: () -> Unit = { com.example.ocr.MediaProjectionPromptActivity.launchForLiveBackdrop(context) }
+): String {
+    if (isStalledSession) {
+        val outcome = com.example.ocr.MediaProjectionCaptureService.requestStalledGrantRecovery(
+            context = context,
+            app = app,
+            modeName = currentState.mode.name,
+            waitMs = waitMs,
+            launchConsent = launchConsent
+        )
+        if (outcome == "failed") {
+            val msg = "Live capture restart failed — tap Grant to try again"
+            app.islandController.showTransientBanner(msg)
+            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+        }
+        return outcome
+    }
+
+    android.util.Log.i(
+        com.example.ocr.MediaProjectionCaptureService.LIVE_BACKDROP_LOOP_TAG,
+        "live-grant-tap sessionActive=false loopAlive=false mode=${currentState.mode.name}"
+    )
+    return if (!com.example.ocr.MediaProjectionCaptureService.isSafeIdleCaptureState(currentState, settings)) {
+        val msg = "Close the island panel first, then grant capture"
+        app.islandController.showTransientBanner(msg)
+        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+        "blocked-not-idle"
+    } else {
+        launchConsent()
+        "initial-grant-launched"
+    }
+}
+
+/**
+ * Follow-up #18.6 §1c + #18.7 §1a.4/§1b.5: Never report "Live AGSL rim bend active" when a session
+ * is active with a stale/non-flowing frame. Appends ` • recovered n×` when `watchdogRecoveries > 0`.
  */
 internal fun resolveLiveBendStatusText(
     pillStyle: PillStyle,
@@ -2168,24 +2291,37 @@ internal fun resolveLiveBendStatusText(
     fallbackReason: String?,
     isFrameFresh: Boolean = true,
     lastFrameAgeMs: Long = 0L,
-    isStale: Boolean = false
-): String = when {
-    solidFallback -> "Solid fallback ON — real bend paused."
-    pillStyle == PillStyle.LIQUID_GLASS || pillStyle == PillStyle.BLACK -> when {
-        isSessionActive && (isStale || (hasBitmap && !isFrameFresh)) -> {
-            val ageSec = (lastFrameAgeMs / 1000L).coerceAtLeast(1L)
-            "Live bend stalled — last frame ${ageSec}s ago. Tap Grant to restart."
+    isStale: Boolean = false,
+    watchdogRecoveries: Int = 0,
+    watchdogExhausted: Boolean = false,
+    watchdogRestarting: Boolean = false,
+    watchdogRegranting: Boolean = false
+): String {
+    val recoveredSuffix = if (watchdogRecoveries > 0) " • recovered ${watchdogRecoveries}×" else ""
+    return when {
+        solidFallback -> "Solid fallback ON — real bend paused."
+        pillStyle == PillStyle.LIQUID_GLASS || pillStyle == PillStyle.BLACK -> when {
+            watchdogRestarting -> "Restarting live capture…"
+            watchdogRegranting -> "Re-granting screen capture…"
+            watchdogExhausted -> "Live bend stalled — recoveries 3/3 — exhausted. Tap Grant to restart.$recoveredSuffix"
+            isSessionActive && (isStale || (hasBitmap && !isFrameFresh)) -> {
+                val ageSec = (lastFrameAgeMs / 1000L).coerceAtLeast(1L)
+                "Live bend stalled — last frame ${ageSec}s ago. Tap Grant to restart.$recoveredSuffix"
+            }
+            isSessionActive && hasBitmap -> {
+                val base = if (pillStyle == PillStyle.BLACK) {
+                    "Live AGSL rim bend active (Dark tint)."
+                } else {
+                    "Live AGSL rim bend active."
+                }
+                base + recoveredSuffix
+            }
+            isSessionActive -> "Screen capture active — awaiting idle frame.$recoveredSuffix"
+            !fallbackReason.isNullOrBlank() -> fallbackReason
+            else -> "Ready — grant screen capture for live bend."
         }
-        isSessionActive && hasBitmap -> if (pillStyle == PillStyle.BLACK) {
-            "Live AGSL rim bend active (Dark tint)."
-        } else {
-            "Live AGSL rim bend active."
-        }
-        isSessionActive -> "Screen capture active — awaiting idle frame."
-        !fallbackReason.isNullOrBlank() -> fallbackReason
-        else -> "Ready — grant screen capture for live bend."
+        else -> "Real optical bend runs on Liquid Glass or Dark."
     }
-    else -> "Real optical bend runs on Liquid Glass or Dark."
 }
 
 /**
@@ -2202,5 +2338,6 @@ internal fun shouldShowGrantLiveBendAction(
 ): Boolean = !solidFallback &&
     (pillStyle == PillStyle.LIQUID_GLASS || pillStyle == PillStyle.BLACK) &&
     (!isSessionActive || isStale || (hasBitmap && !isFrameFresh))
+
 
 

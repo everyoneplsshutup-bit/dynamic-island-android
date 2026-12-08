@@ -26,7 +26,17 @@ data class LiveBackdropSnapshot(
     val capturedWhileIdle: Boolean = true,
     val isFrozenForOpenPanel: Boolean = false,
     val isCompactDwell: Boolean = false,
-    val fallbackReason: String? = null
+    val fallbackReason: String? = null,
+    // Follow-up #18.7 §1a.4: UI-visible watchdog diagnostics state collected by Look screen.
+    val watchdogArmed: Boolean = false,
+    val watchdogLastTickWallMs: Long = 0L,
+    val watchdogLastLoopPassMs: Long = 0L,
+    val watchdogRecoveries: Int = 0,
+    val watchdogMaxRecoveries: Int = 3,
+    val watchdogExhausted: Boolean = false,
+    val watchdogRestarting: Boolean = false,
+    val watchdogRegranting: Boolean = false,
+    val diagnosticsTickSeq: Long = 0L
 ) {
     fun isUsableAt(nowMs: Long, staleThresholdMs: Long = LiveBackdropManager.STALE_THRESHOLD_MS): Boolean {
         val bmp = bitmap ?: return false
@@ -192,7 +202,37 @@ class LiveBackdropManager(
         }
     }
 
+    fun currentClockMs(): Long = clockMs()
+
     fun isLiveFrameUsableNow(): Boolean = _snapshot.value.isUsableAt(clockMs(), staleThresholdMs)
+
+    /**
+     * Follow-up #18.7 §1a.4: Updates UI-visible watchdog diagnostics on the existing snapshot StateFlow.
+     */
+    fun updateWatchdogDiagnostics(
+        armed: Boolean = _snapshot.value.watchdogArmed,
+        lastTickWallMs: Long = _snapshot.value.watchdogLastTickWallMs,
+        lastLoopPassMs: Long = _snapshot.value.watchdogLastLoopPassMs,
+        recoveries: Int = _snapshot.value.watchdogRecoveries,
+        maxRecoveries: Int = _snapshot.value.watchdogMaxRecoveries,
+        exhausted: Boolean = _snapshot.value.watchdogExhausted,
+        restarting: Boolean = _snapshot.value.watchdogRestarting,
+        regranting: Boolean = _snapshot.value.watchdogRegranting,
+        bumpTickSeq: Boolean = false
+    ) {
+        val cur = _snapshot.value
+        _snapshot.value = cur.copy(
+            watchdogArmed = armed,
+            watchdogLastTickWallMs = lastTickWallMs,
+            watchdogLastLoopPassMs = lastLoopPassMs,
+            watchdogRecoveries = recoveries,
+            watchdogMaxRecoveries = maxRecoveries,
+            watchdogExhausted = exhausted,
+            watchdogRestarting = restarting,
+            watchdogRegranting = regranting,
+            diagnosticsTickSeq = if (bumpTickSeq) cur.diagnosticsTickSeq + 1L else cur.diagnosticsTickSeq
+        )
+    }
 
     fun onConsentGranted() {
         val cur = _snapshot.value
@@ -211,13 +251,21 @@ class LiveBackdropManager(
 
     fun onProjectionSessionStarted() {
         val cur = _snapshot.value
-        lastHeartbeatMs = clockMs()
+        val now = clockMs()
+        lastHeartbeatMs = now
         _snapshot.value = cur.copy(
             isProjectionSessionActive = true,
             isConsentDeclined = false,
             isStale = false,
             isUniformBlack = false,
-            fallbackReason = null
+            fallbackReason = null,
+            watchdogArmed = true,
+            watchdogLastTickWallMs = System.currentTimeMillis(),
+            watchdogLastLoopPassMs = now,
+            watchdogRecoveries = 0,
+            watchdogExhausted = false,
+            watchdogRestarting = false,
+            watchdogRegranting = false
         )
     }
 
@@ -304,10 +352,14 @@ class LiveBackdropManager(
         return closedAt > 0L && (nowMs - closedAt) < POST_CLOSE_CAPTURE_GRACE_MS
     }
 
-    fun onProjectionSessionStopped(reason: String = "Blur-only fallback active (capture session stopped)") {
+    fun onProjectionSessionStopped(
+        reason: String = "Blur-only fallback active (capture session stopped)",
+        preserveWatchdogExhausted: Boolean = false
+    ) {
         clearCaptureSession(
             consentDeclined = _snapshot.value.isConsentDeclined,
-            reason = reason
+            reason = reason,
+            preserveWatchdogExhausted = preserveWatchdogExhausted
         )
     }
 
@@ -533,7 +585,8 @@ class LiveBackdropManager(
     private fun clearCaptureSession(
         consentDeclined: Boolean,
         locked: Boolean = _snapshot.value.isDeviceLocked,
-        reason: String
+        reason: String,
+        preserveWatchdogExhausted: Boolean = false
     ) {
         val cur = _snapshot.value
         val prev = cur.bitmap
@@ -556,7 +609,15 @@ class LiveBackdropManager(
             isCapturingOverlayHidden = false,
             capturedWhileIdle = true,
             isFrozenForOpenPanel = false,
-            fallbackReason = reason
+            fallbackReason = reason,
+            watchdogArmed = false,
+            watchdogLastTickWallMs = if (preserveWatchdogExhausted) cur.watchdogLastTickWallMs else 0L,
+            watchdogLastLoopPassMs = if (preserveWatchdogExhausted) cur.watchdogLastLoopPassMs else 0L,
+            watchdogRecoveries = if (preserveWatchdogExhausted) cur.watchdogRecoveries else 0,
+            watchdogMaxRecoveries = cur.watchdogMaxRecoveries,
+            watchdogExhausted = if (preserveWatchdogExhausted) cur.watchdogExhausted else false,
+            watchdogRestarting = false,
+            watchdogRegranting = false
         )
         rotateRetiredBitmap(prev)
     }
