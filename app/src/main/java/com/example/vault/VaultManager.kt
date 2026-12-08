@@ -276,7 +276,7 @@ class VaultManager(
                     IslandActivity.Alert(
                         id = deterministicId,
                         kind = AlertKind.VAULT_EXPIRING,
-                        title = "${expired.size} Shelf item(s) expired",
+                        title = if (expired.size == 1) "1 Shelf item expired" else "${expired.size} Shelf items expired",
                         subtitle = "Open Shelf Trash to restore (24h window)"
                     ),
                     autoShowCompact = true,

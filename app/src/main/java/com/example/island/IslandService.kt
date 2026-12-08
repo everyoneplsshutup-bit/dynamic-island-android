@@ -55,6 +55,8 @@ class IslandService : AccessibilityService() {
         const val LIFECYCLE_LOG_TAG = "IslandServiceLifecycle"
         private val serviceStartCounter = java.util.concurrent.atomic.AtomicInteger(0)
 
+        fun currentStartCount(): Int = serviceStartCounter.get()
+
         @Volatile
         private var activeInstance: IslandService? = null
 
@@ -356,10 +358,10 @@ class IslandService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        val deathCount = (applicationContext as? DynamicIslandApp)
-            ?.runtimeStateStore
-            ?.incrementServiceDeathCount()
-            ?: 0
+        val store = (applicationContext as? DynamicIslandApp)?.runtimeStateStore
+        val epoch = serviceStartCounter.get()
+        store?.recordServiceDeath(epoch)
+        val deathCount = store?.getServiceDeathCount() ?: 0
         logLifecycle("onDestroy deathCount=$deathCount")
         if (activeInstance === this) activeInstance = null
         _isRunning.value = false

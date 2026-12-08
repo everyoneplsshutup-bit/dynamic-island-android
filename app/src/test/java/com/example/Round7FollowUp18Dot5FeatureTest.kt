@@ -340,7 +340,6 @@ class Round7FollowUp18Dot5FeatureTest {
         val liveMp = Shadow.newInstanceOf(MediaProjection::class.java)
         val liveReader = ImageReader.newInstance(16, 16, PixelFormat.RGBA_8888, 2)
         service.attachLiveSessionForTest(liveMp, null, liveReader)
-        service.setStoredProjectionGrantForTest(android.app.Activity.RESULT_OK, Intent("test.GRANT"))
         service.getMediaProjectionCallCountForTest = 0
 
         service.beginSingleFrameCaptureForTest(

@@ -54,8 +54,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToLong
 
@@ -71,6 +73,8 @@ class MediaProjectionCaptureService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         const val ACTION_STOP_RECORDING = "com.example.action.STOP_SCREEN_RECORDING"
         const val ACTION_STOP_LIVE_BACKDROP = "com.example.action.STOP_LIVE_BACKDROP"
+        /** Follow-up #18.6 §1b: Serves a Shelf screenshot directly from the active live session. */
+        const val ACTION_SNAP_FROM_LIVE = "com.example.action.SNAP_FROM_LIVE"
         private const val NOTIF_ID = 3042
         const val LIVE_BACKDROP_LOOP_TAG = "LiveBackdropLoop"
         const val IDLE_WAIT_TIMEOUT_MS = 8_000L
@@ -80,7 +84,59 @@ class MediaProjectionCaptureService : Service() {
         const val LIVE_FRAME_WAIT_TIMEOUT_MS = 1_000L
         /** Consecutive no-frame-timeout passes before declaring the live VD terminally stalled (#18.5 §1b). */
         const val VD_STARVATION_FALLBACK_THRESHOLD = 3
+        /** Follow-up #18.6 §1a: Live-loop liveness watchdog polling interval, stall threshold, and max in-process recoveries. */
+        const val LIVE_LOOP_WATCHDOG_POLL_MS = 2_000L
+        const val LIVE_LOOP_WATCHDOG_THRESHOLD_MS = 15_000L
+        const val LIVE_LOOP_WATCHDOG_MAX_RECOVERIES = 3
+        /** Follow-up #18.6 §1c-3: Independent 1 s staleness evaluation ticker while live session is active. */
+        const val STALENESS_TICKER_INTERVAL_MS = 1_000L
         const val LIVE_CAPTURE_STALLED_STATUS = "Live capture stalled — tap Grant to restart"
+
+        @Volatile
+        private var activeInstance: MediaProjectionCaptureService? = null
+
+        /**
+         * Follow-up #18.6 §1b: If a healthy live backdrop session is active, routes the Shelf snap
+         * straight to this service with [ACTION_SNAP_FROM_LIVE] (no consent prompt, zero new
+         * `getMediaProjection()` calls) and returns true.
+         */
+        fun tryRequestSnapFromLiveSession(context: Context): Boolean {
+            val instance = activeInstance ?: return false
+            if (!instance.canServeSnapFromLive()) return false
+            val intent = Intent(context, MediaProjectionCaptureService::class.java).apply {
+                action = ACTION_SNAP_FROM_LIVE
+            }
+            return runCatching {
+                context.startService(intent)
+                true
+            }.getOrDefault(false)
+        }
+
+        /**
+         * Follow-up #18.6 §1b.4: Reconciles the live VD bitmap (`maximumWindowMetrics`, e.g. 1080x2400)
+         * against the snap VD's `displayMetrics` bounds (e.g. 1080x2201). Full-resolution live frames
+         * taller/wider than `displayMetrics` are cropped from (0, 0) to match snap bounds; downscaled
+         * live frames (or frames already within bounds) are copied as-is.
+         */
+        fun reconcileLiveSnapBitmap(
+            source: Bitmap,
+            targetWidthPx: Int,
+            targetHeightPx: Int
+        ): Bitmap? {
+            if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
+            val shouldCrop = targetWidthPx > 0 && targetHeightPx > 0 &&
+                source.width >= targetWidthPx &&
+                (source.width > targetWidthPx || source.height > targetHeightPx)
+            return runCatching {
+                if (shouldCrop) {
+                    val cropW = minOf(source.width, targetWidthPx)
+                    val cropH = minOf(source.height, targetHeightPx)
+                    Bitmap.createBitmap(source, 0, 0, cropW, cropH)
+                } else {
+                    source.copy(Bitmap.Config.ARGB_8888, false)
+                }
+            }.getOrNull()
+        }
         private const val DEFAULT_REFRESH_RATE_HZ = 60f
         private const val MIN_REFRESH_RATE_HZ = 30f
         private const val MAX_REFRESH_RATE_HZ = 240f
@@ -199,6 +255,8 @@ class MediaProjectionCaptureService : Service() {
     private var mediaRecorder: MediaRecorder? = null
     private var recordingJob: Job? = null
     private var liveBackdropJob: Job? = null
+    private var liveLoopWatchdogJob: Job? = null
+    private var stalenessTickerJob: Job? = null
     private var singleFrameTimeoutJob: Job? = null
     private var pendingSingleFrameRunnable: Runnable? = null
     private var pendingStartJob: Job? = null
@@ -208,6 +266,10 @@ class MediaProjectionCaptureService : Service() {
     private var activeMode: String = ""
     private var outputUri: Uri? = null
     private var outputPfd: ParcelFileDescriptor? = null
+    private var liveDownW: Int = 0
+    private var liveDownH: Int = 0
+    private var liveScreenW: Int = 0
+    private var liveScreenH: Int = 0
 
     // Follow-up #18.2 §1b / #18.4 §1a-3: Event-driven listener generation & invocation tracking.
     private val liveFrameGeneration = AtomicLong(0L)
@@ -221,9 +283,12 @@ class MediaProjectionCaptureService : Service() {
     @Volatile
     private var lastPassTimedOut: Boolean = false
 
-    // Retained ONLY for test-seam source compatibility; NEVER passed to getMediaProjection in production (#18.5 §1d).
-    private var storedGrantResultCode: Int = Activity.RESULT_CANCELED
-    private var storedGrantData: Intent? = null
+    // Follow-up #18.6 §1a: Liveness watchdog heartbeat, pass counter, recovery counter & terminal disarm flag.
+    private val lastLoopPassAtMs = AtomicLong(0L)
+    private val liveLoopPassCount = AtomicLong(0L)
+    private val watchdogRecoveryCount = AtomicInteger(0)
+    private val liveVdDead = AtomicBoolean(false)
+    private val watchdogDisarmed = AtomicBoolean(false)
 
     @VisibleForTesting
     internal var singleFrameTimeoutMsForTest: Long = SINGLE_FRAME_TIMEOUT_MS
@@ -315,6 +380,12 @@ class MediaProjectionCaptureService : Service() {
         if (consecutiveNoFrameTimeouts >= VD_STARVATION_FALLBACK_THRESHOLD) {
             val count = consecutiveNoFrameTimeouts
             consecutiveNoFrameTimeouts = 0
+            liveVdDead.set(true)
+            watchdogDisarmed.set(true)
+            liveLoopWatchdogJob?.cancel()
+            liveLoopWatchdogJob = null
+            stalenessTickerJob?.cancel()
+            stalenessTickerJob = null
             releaseOld()
             logLiveLoop(
                 "live-vd-dead consecutiveTimeouts=$count " +
@@ -326,10 +397,100 @@ class MediaProjectionCaptureService : Service() {
     }
 
     @VisibleForTesting
-    internal fun setStoredProjectionGrantForTest(resultCode: Int, data: Intent) {
-        storedGrantResultCode = resultCode
-        storedGrantData = Intent(data)
+    internal fun recordLoopPassHeartbeatForTest(atMs: Long) {
+        lastLoopPassAtMs.set(atMs)
+        liveLoopPassCount.incrementAndGet()
     }
+
+    @VisibleForTesting
+    internal fun lastLoopPassAtMsForTest(): Long = lastLoopPassAtMs.get()
+
+    @VisibleForTesting
+    internal fun liveLoopPassCountForTest(): Long = liveLoopPassCount.get()
+
+    @VisibleForTesting
+    internal fun isWatchdogDisarmedForTest(): Boolean = watchdogDisarmed.get()
+
+    @VisibleForTesting
+    internal fun watchdogRecoveryCountForTest(): Int = watchdogRecoveryCount.get()
+
+    @VisibleForTesting
+    internal fun disarmWatchdogForTest(disarmed: Boolean) {
+        watchdogDisarmed.set(disarmed)
+        liveVdDead.set(disarmed)
+    }
+
+    @VisibleForTesting
+    internal fun evaluateWatchdogTickForTest(
+        nowMs: Long,
+        isSafeIdle: Boolean,
+        onRestartLoop: () -> Unit,
+        onExhausted: (String) -> Unit = {}
+    ): Boolean = evaluateWatchdogTick(
+        nowMs = nowMs,
+        isSafeIdle = isSafeIdle,
+        onRestartLoop = onRestartLoop,
+        onExhausted = onExhausted
+    )
+
+    @VisibleForTesting
+    internal fun attachLiveLoopJobForTest(job: Job, lastPassAtMs: Long, passes: Long = 1L) {
+        liveBackdropJob = job
+        this.lastLoopPassAtMs.set(lastPassAtMs)
+        liveLoopPassCount.set(passes)
+    }
+
+    @VisibleForTesting
+    internal fun cancelLiveLoopForTest(source: String) {
+        cancelLiveBackdropJobWithLog(source)
+    }
+
+    @VisibleForTesting
+    internal suspend fun runLiveLoopFinallyForTest(
+        reason: String,
+        lastPassAtMs: Long,
+        passes: Long
+    ) {
+        this.lastLoopPassAtMs.set(lastPassAtMs)
+        liveLoopPassCount.set(passes)
+        logLiveLoop(
+            "live-loop-exited reason=$reason lastPassAtMs=${this.lastLoopPassAtMs.get()} " +
+                "passes=${liveLoopPassCount.get()}"
+        )
+    }
+
+    @VisibleForTesting
+    internal suspend fun requestSnapFromLiveForTest(
+        manager: LiveBackdropManager,
+        targetWidthPx: Int = resources.displayMetrics.widthPixels,
+        targetHeightPx: Int = resources.displayMetrics.heightPixels,
+        onRunLivePass: (suspend () -> Bitmap?)? = null,
+        onSaveBitmap: (Bitmap) -> Unit,
+        onConsentFallback: () -> Unit = {}
+    ): Boolean = executeSnapFromLive(
+        manager = manager,
+        targetWidthPx = targetWidthPx,
+        targetHeightPx = targetHeightPx,
+        onRunLivePass = onRunLivePass,
+        onSaveBitmap = onSaveBitmap,
+        onConsentFallback = onConsentFallback
+    )
+
+    @VisibleForTesting
+    internal fun invokeStartProjectionForModeForTest(
+        resultCode: Int,
+        data: Intent,
+        mode: String,
+        stopOnNullProjection: Boolean = false
+    ): Boolean = startProjectionForMode(
+        resultCode = resultCode,
+        data = data,
+        mode = mode,
+        bounds = null,
+        tapX = -1,
+        tapY = -1,
+        stopOnNullProjection = stopOnNullProjection
+    )
 
     @VisibleForTesting
     internal fun notifyLiveFrameAvailableForTest(atMs: Long = SystemClock.elapsedRealtime()) {
@@ -412,6 +573,11 @@ class MediaProjectionCaptureService : Service() {
         captureSingleFrame(mp, mode, bounds, tapX, tapY, onVirtualDisplayCreated)
     }
 
+    override fun onCreate() {
+        super.onCreate()
+        activeInstance = this
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -421,6 +587,10 @@ class MediaProjectionCaptureService : Service() {
         }
         if (intent?.action == ACTION_STOP_LIVE_BACKDROP) {
             stopLiveBackdropCapture("Blur-only fallback active (stopped)")
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_SNAP_FROM_LIVE) {
+            handleSnapFromLiveAction()
             return START_NOT_STICKY
         }
 
@@ -451,6 +621,10 @@ class MediaProjectionCaptureService : Service() {
         val tapY = intent?.getIntExtra(MediaProjectionPromptActivity.EXTRA_TAP_Y, -1) ?: -1
 
         if (resultCode != Activity.RESULT_OK || data == null) {
+            logLiveLoop(
+                "session-start-aborted reason=invalid-result resultCode=$resultCode " +
+                    "hasData=${data != null} mode=$mode"
+            )
             cleanupAndStop()
             return START_NOT_STICKY
         }
@@ -462,9 +636,16 @@ class MediaProjectionCaptureService : Service() {
 
         pendingStartJob?.cancel()
         when {
+            isSingleFrameSnap && mode == MediaProjectionPromptActivity.MODE_VAULT_SCREENSHOT && canServeSnapFromLive() -> {
+                // Follow-up #18.6 §1b (SUPERSEDES #18.5 §1c): Obtaining a second MediaProjection while
+                // live is active causes Android to stop the live projection at grant time. Serve
+                // Shelf snaps from the existing live session without calling getMediaProjection().
+                handleSnapFromLiveAction()
+            }
             isSingleFrameSnap -> {
-                // Follow-up #18.5 §1c: Single-frame snap uses its own projection/VD/ImageReader
-                // fields and NEVER tears down or pauses the live backdrop session.
+                // Consent-backed single-frame snap (used when live backdrop is inactive, dead/stalled,
+                // or for Tier B OCR). Field separation keeps snap fields distinct from live fields,
+                // though Android allows only one active MediaProjection per app at a time (#18.6 §1b).
                 backdropInterruptedBySingleFrame = isLiveActive
                 releaseSingleFrameResources()
                 releaseSnapProjectionOnly()
@@ -528,6 +709,7 @@ class MediaProjectionCaptureService : Service() {
             }
             .getOrNull()
         if (mp == null) {
+            logLiveLoop("get-media-projection-null mode=$mode stopOnNull=$stopOnNullProjection")
             if (stopOnNullProjection) {
                 cleanupAndStop()
             }
@@ -1323,11 +1505,168 @@ class MediaProjectionCaptureService : Service() {
         }
     }
 
+    private fun canServeSnapFromLive(): Boolean {
+        val isLiveSession = activeMode == MediaProjectionPromptActivity.MODE_LIVE_BACKDROP &&
+            projection != null &&
+            liveImageReader != null &&
+            !liveVdDead.get()
+        if (!isLiveSession) return false
+        val lastPass = lastLoopPassAtMs.get()
+        val app = applicationContext as? DynamicIslandApp
+        val hasFreshCached = app?.liveBackdropManager?.isLiveFrameUsableNow() == true &&
+            app.liveBackdropManager.snapshot.value.bitmap?.isRecycled == false
+        val loopAlive = liveBackdropJob?.isActive == true
+        if (hasFreshCached) return true
+        if (!loopAlive) return false
+        if (lastPass <= 0L) return true
+        val ageMs = (SystemClock.elapsedRealtime() - lastPass).coerceAtLeast(0L)
+        return ageMs <= LIVE_LOOP_WATCHDOG_THRESHOLD_MS
+    }
+
+    private fun handleSnapFromLiveAction() {
+        val app = applicationContext as? DynamicIslandApp
+        if (app == null) {
+            logLiveLoop("snap-consent-fallback reason=null-app")
+            MediaProjectionPromptActivity.launchConsentForVaultScreenshot(this)
+            return
+        }
+        val dm = resources.displayMetrics
+        val reader = liveImageReader
+        val downW = liveDownW
+        val downH = liveDownH
+        val screenW = liveScreenW
+        val screenH = liveScreenH
+        scope.launch {
+            executeSnapFromLive(
+                manager = app.liveBackdropManager,
+                targetWidthPx = dm.widthPixels,
+                targetHeightPx = dm.heightPixels,
+                onRunLivePass = if (reader != null && downW > 1 && downH > 1) {
+                    {
+                        acquireAndPublishLiveFrame(
+                            app = app,
+                            reader = reader,
+                            downW = downW,
+                            downH = downH,
+                            screenW = screenW,
+                            screenH = screenH,
+                            source = "snap"
+                        )
+                        app.liveBackdropManager.snapshot.value.bitmap?.takeIf { !it.isRecycled }
+                    }
+                } else {
+                    null
+                },
+                onSaveBitmap = { bmp ->
+                    app.vaultManager.saveBitmap(bmp, sourceType = "CAPTURED", namePrefix = "island_shot")
+                    if (!bmp.isRecycled) bmp.recycle()
+                },
+                onConsentFallback = {
+                    MediaProjectionPromptActivity.launchConsentForVaultScreenshot(this@MediaProjectionCaptureService)
+                }
+            )
+        }
+    }
+
+    private suspend fun executeSnapFromLive(
+        manager: LiveBackdropManager,
+        targetWidthPx: Int,
+        targetHeightPx: Int,
+        onRunLivePass: (suspend () -> Bitmap?)?,
+        onSaveBitmap: suspend (Bitmap) -> Unit,
+        onConsentFallback: () -> Unit
+    ): Boolean {
+        val liveActive = activeMode == MediaProjectionPromptActivity.MODE_LIVE_BACKDROP &&
+            projection != null &&
+            liveImageReader != null &&
+            !liveVdDead.get()
+        if (!liveActive) {
+            logLiveLoop("snap-consent-fallback reason=live-inactive")
+            onConsentFallback()
+            return false
+        }
+        val cachedSnap = manager.snapshot.value
+        val cachedBmp = cachedSnap.bitmap
+        if (manager.isLiveFrameUsableNow() && cachedBmp != null && !cachedBmp.isRecycled) {
+            logLiveLoop("snap-from-live source=cached-fresh")
+            val copy = reconcileLiveSnapBitmap(cachedBmp, targetWidthPx, targetHeightPx)
+            if (copy != null) {
+                val savedW = copy.width
+                val savedH = copy.height
+                onSaveBitmap(copy)
+                logLiveLoop("snap-live-frame-saved size=${savedW}x${savedH} source=cached-fresh")
+                return true
+            }
+        }
+        if (onRunLivePass != null) {
+            logLiveLoop("snap-from-live source=live-pass")
+            val freshBmp = onRunLivePass()
+            if (freshBmp != null && !freshBmp.isRecycled) {
+                val copy = reconcileLiveSnapBitmap(freshBmp, targetWidthPx, targetHeightPx)
+                if (copy != null) {
+                    val savedW = copy.width
+                    val savedH = copy.height
+                    onSaveBitmap(copy)
+                    logLiveLoop("snap-live-frame-saved size=${savedW}x${savedH} source=live-pass")
+                    return true
+                }
+            }
+        }
+        logLiveLoop("snap-consent-fallback reason=live-loop-dead-or-stalled")
+        onConsentFallback()
+        return false
+    }
+
+    private fun cancelLiveBackdropJobWithLog(source: String) {
+        val job = liveBackdropJob
+        if (job != null) {
+            logLiveLoop("live-loop-cancel source=$source")
+            job.cancel()
+        }
+        liveBackdropJob = null
+    }
+
+    private fun evaluateWatchdogTick(
+        nowMs: Long,
+        isSafeIdle: Boolean,
+        onRestartLoop: () -> Unit,
+        onExhausted: (String) -> Unit
+    ): Boolean {
+        if (watchdogDisarmed.get() || liveVdDead.get()) return false
+        if (activeMode != MediaProjectionPromptActivity.MODE_LIVE_BACKDROP || projection == null || liveImageReader == null) {
+            return false
+        }
+        if (!isSafeIdle) return false
+        val lastPass = lastLoopPassAtMs.get()
+        if (lastPass <= 0L) return false
+        val elapsedMs = (nowMs - lastPass).coerceAtLeast(0L)
+        if (elapsedMs <= LIVE_LOOP_WATCHDOG_THRESHOLD_MS) return false
+
+        val elapsedSec = elapsedMs / 1000L
+        val attempt = watchdogRecoveryCount.incrementAndGet()
+        logLiveLoop(
+            "live-loop-watchdog lastPassXsAgo=${elapsedSec}s sessionActive=true " +
+                "attempt=$attempt/$LIVE_LOOP_WATCHDOG_MAX_RECOVERIES"
+        )
+        if (attempt > LIVE_LOOP_WATCHDOG_MAX_RECOVERIES) {
+            watchdogDisarmed.set(true)
+            liveLoopWatchdogJob?.cancel()
+            liveLoopWatchdogJob = null
+            logLiveLoop("live-loop-watchdog-exhausted status=$LIVE_CAPTURE_STALLED_STATUS")
+            onExhausted(LIVE_CAPTURE_STALLED_STATUS)
+            return false
+        }
+        lastLoopPassAtMs.set(nowMs)
+        onRestartLoop()
+        return true
+    }
+
     private fun startLiveBackdropCapture(
         mp: MediaProjection,
         stopServiceOnVdFailure: Boolean = true
     ): Boolean {
         val app = applicationContext as? DynamicIslandApp ?: run {
+            logLiveLoop("session-start-aborted reason=null-app")
             if (stopServiceOnVdFailure) cleanupAndStop()
             return false
         }
@@ -1350,6 +1689,10 @@ class MediaProjectionCaptureService : Service() {
         val downW = (screenW / adaptiveScale).toInt().coerceAtLeast(2)
         val downH = (screenH / adaptiveScale).toInt().coerceAtLeast(2)
         val densityDpi = dm.densityDpi
+        liveDownW = downW
+        liveDownH = downH
+        liveScreenW = screenW
+        liveScreenH = screenH
 
         liveFrameGeneration.set(0L)
         liveFrameListenerInvocations.set(0L)
@@ -1358,6 +1701,11 @@ class MediaProjectionCaptureService : Service() {
         firstLiveFrameAcquired.set(false)
         liveFramesPublishedCount.set(0L)
         consecutiveNoFrameTimeouts = 0
+        liveLoopPassCount.set(0L)
+        watchdogRecoveryCount.set(0)
+        liveVdDead.set(false)
+        watchdogDisarmed.set(false)
+        lastLoopPassAtMs.set(SystemClock.elapsedRealtime())
 
         val reader = ImageReader.newInstance(downW, downH, PixelFormat.RGBA_8888, 2)
         liveImageReader = reader
@@ -1366,6 +1714,7 @@ class MediaProjectionCaptureService : Service() {
         if (projectionCallback == null) {
             val callback = object : MediaProjection.Callback() {
                 override fun onStop() {
+                    logLiveLoop("live-projection-stopped-by-system")
                     stopLiveBackdropCapture("Blur-only fallback active (capture stopped by system/lock)")
                 }
             }
@@ -1442,7 +1791,32 @@ class MediaProjectionCaptureService : Service() {
                 }
             }
         }
-        liveBackdropJob?.cancel()
+        launchLiveBackdropLoop(
+            app = app,
+            mp = mp,
+            reader = reader,
+            downW = downW,
+            downH = downH,
+            screenW = screenW,
+            screenH = screenH,
+            cancelSource = "relaunch"
+        )
+        startLiveLoopWatchdog(app, mp, reader, downW, downH, screenW, screenH)
+        startStalenessTicker(app, mp)
+        return true
+    }
+
+    private fun launchLiveBackdropLoop(
+        app: DynamicIslandApp,
+        mp: MediaProjection,
+        reader: ImageReader,
+        downW: Int,
+        downH: Int,
+        screenW: Int,
+        screenH: Int,
+        cancelSource: String
+    ) {
+        cancelLiveBackdropJobWithLog(cancelSource)
         liveBackdropJob = scope.launch {
             val activeReader = reader
             var latestSettings = app.settingsRepository.settingsState.value
@@ -1451,6 +1825,7 @@ class MediaProjectionCaptureService : Service() {
             }
             var wasCapturing = false
             var returningFromOpen = false
+            var exitReason = "projection-changed"
             try {
                 while (isActive && projection === mp) {
                     val islandState = app.islandController.state.value
@@ -1458,6 +1833,8 @@ class MediaProjectionCaptureService : Service() {
 
                     if (unsafeReason != null) {
                         logLiveLoop("skip-reason=gate-closed:$unsafeReason source=loop")
+                        lastLoopPassAtMs.set(SystemClock.elapsedRealtime())
+                        liveLoopPassCount.incrementAndGet()
                         _isActivelyCapturingBackdrop.value = false
                         wasCapturing = false
                         val hasOpenPanel = islandState.mode == IslandMode.LINE ||
@@ -1481,6 +1858,7 @@ class MediaProjectionCaptureService : Service() {
                                 isSafeIdleCaptureState(st, cfg)
                             }.first { it }
                         }
+                        lastLoopPassAtMs.set(SystemClock.elapsedRealtime())
                         if (becameIdle != true) {
                             app.liveBackdropManager.evaluateStaleness()
                             continue
@@ -1520,17 +1898,23 @@ class MediaProjectionCaptureService : Service() {
                         screenH = screenH,
                         source = "loop"
                     )
+                    // Heartbeat updates on every completed pass (published, hash-match deduped, or timed-out).
+                    lastLoopPassAtMs.set(SystemClock.elapsedRealtime())
+                    liveLoopPassCount.incrementAndGet()
 
-                    // Follow-up #18.5 §1b: On Android 14+, each MediaProjection allows exactly one
-                    // createVirtualDisplay() call — never recreate on the same projection. After
-                    // VD_STARVATION_FALLBACK_THRESHOLD (3) consecutive timeouts, log terminal
-                    // live-vd-dead, surface the truthful stalled status, release live resources,
-                    // and stop the loop so the user can manually Grant a fresh consent session.
+                    // Follow-up #18.5 §1b + #18.6 §1a.3: After 3 consecutive timeouts, disarm watchdog,
+                    // log terminal live-vd-dead, surface stalled status, release live resources, and stop.
                     if (lastPassTimedOut) {
                         consecutiveNoFrameTimeouts++
                         if (consecutiveNoFrameTimeouts >= VD_STARVATION_FALLBACK_THRESHOLD) {
                             val count = consecutiveNoFrameTimeouts
                             consecutiveNoFrameTimeouts = 0
+                            liveVdDead.set(true)
+                            watchdogDisarmed.set(true)
+                            liveLoopWatchdogJob?.cancel()
+                            liveLoopWatchdogJob = null
+                            stalenessTickerJob?.cancel()
+                            stalenessTickerJob = null
                             logLiveLoop(
                                 "live-vd-dead consecutiveTimeouts=$count " +
                                     "listenerInvocations=${liveFrameListenerInvocations.get()}"
@@ -1541,6 +1925,7 @@ class MediaProjectionCaptureService : Service() {
                                 activeMode = ""
                             }
                             app.liveBackdropManager.onProjectionSessionStopped(LIVE_CAPTURE_STALLED_STATUS)
+                            exitReason = "projection-changed"
                             break
                         }
                     } else {
@@ -1549,12 +1934,88 @@ class MediaProjectionCaptureService : Service() {
 
                     delay(380L)
                 }
+                if (!isActive) {
+                    exitReason = "cancelled"
+                } else if (projection !== mp) {
+                    exitReason = "projection-changed"
+                }
+            } catch (ce: CancellationException) {
+                exitReason = "cancelled"
+                throw ce
+            } catch (t: Throwable) {
+                exitReason = "exception"
+                logLiveLoop("live-loop-exception error=${t.javaClass.simpleName}")
+                throw t
             } finally {
                 _isActivelyCapturingBackdrop.value = false
                 settingsCollectJob.cancel()
+                logLiveLoop(
+                    "live-loop-exited reason=$exitReason lastPassAtMs=${lastLoopPassAtMs.get()} " +
+                        "passes=${liveLoopPassCount.get()}"
+                )
             }
         }
-        return true
+    }
+
+    /**
+     * Follow-up #18.6 §1a: Watches [lastLoopPassAtMs] every [LIVE_LOOP_WATCHDOG_POLL_MS] (2 s)
+     * while a live session is active and safe-idle. If no pass completes for
+     * [LIVE_LOOP_WATCHDOG_THRESHOLD_MS] (15 s), restarts the loop in-process on the existing
+     * projection / VD / ImageReader (zero new consent, `createVirtualDisplay()`, or `getMediaProjection()`).
+     */
+    private fun startLiveLoopWatchdog(
+        app: DynamicIslandApp,
+        mp: MediaProjection,
+        reader: ImageReader,
+        downW: Int,
+        downH: Int,
+        screenW: Int,
+        screenH: Int
+    ) {
+        liveLoopWatchdogJob?.cancel()
+        liveLoopWatchdogJob = scope.launch {
+            while (isActive && projection === mp && !watchdogDisarmed.get() && !liveVdDead.get()) {
+                delay(LIVE_LOOP_WATCHDOG_POLL_MS)
+                val safeIdle = isSafeIdleCaptureState(
+                    app.islandController.state.value,
+                    app.settingsRepository.settingsState.value
+                )
+                evaluateWatchdogTick(
+                    nowMs = SystemClock.elapsedRealtime(),
+                    isSafeIdle = safeIdle,
+                    onRestartLoop = {
+                        launchLiveBackdropLoop(
+                            app = app,
+                            mp = mp,
+                            reader = reader,
+                            downW = downW,
+                            downH = downH,
+                            screenW = screenW,
+                            screenH = screenH,
+                            cancelSource = "relaunch"
+                        )
+                    },
+                    onExhausted = { stalledStatus ->
+                        app.liveBackdropManager.onProjectionSessionStopped(stalledStatus)
+                    }
+                )
+            }
+        }
+    }
+
+    /**
+     * Follow-up #18.6 §1c-3: Independent 1 s staleness evaluation ticker so that if the live
+     * loop ever stops, `LiveBackdropManager` drops the stale bitmap and recomposes Look status
+     * within ~1.2 s instead of leaving `isStale = false` indefinitely.
+     */
+    private fun startStalenessTicker(app: DynamicIslandApp, mp: MediaProjection) {
+        stalenessTickerJob?.cancel()
+        stalenessTickerJob = scope.launch {
+            while (isActive && projection === mp) {
+                delay(STALENESS_TICKER_INTERVAL_MS)
+                app.liveBackdropManager.evaluateStaleness()
+            }
+        }
     }
 
     private fun copyImageToBitmap(image: android.media.Image, targetW: Int, targetH: Int): Bitmap? {
@@ -1581,17 +2042,25 @@ class MediaProjectionCaptureService : Service() {
 
     private fun stopLiveBackdropCapture(reason: String) {
         _isActivelyCapturingBackdrop.value = false
-        liveBackdropJob?.cancel()
-        liveBackdropJob = null
+        liveLoopWatchdogJob?.cancel()
+        liveLoopWatchdogJob = null
+        stalenessTickerJob?.cancel()
+        stalenessTickerJob = null
+        cancelLiveBackdropJobWithLog("stopLiveBackdropCapture")
         (applicationContext as? DynamicIslandApp)?.liveBackdropManager?.onProjectionSessionStopped(reason)
         cleanupAndStop()
     }
 
     private suspend fun tearDownProjectionAndAwaitBackdrop() {
         _isActivelyCapturingBackdrop.value = false
+        liveLoopWatchdogJob?.cancel()
+        liveLoopWatchdogJob = null
+        stalenessTickerJob?.cancel()
+        stalenessTickerJob = null
         val job = liveBackdropJob
         liveBackdropJob = null
         if (job != null) {
+            logLiveLoop("live-loop-cancel source=tearDownProjectionAndAwaitBackdrop")
             job.cancel()
             withTimeoutOrNull(BACKDROP_TEARDOWN_TIMEOUT_MS) {
                 job.join()
@@ -1605,8 +2074,11 @@ class MediaProjectionCaptureService : Service() {
         _isActivelyCapturingBackdrop.value = false
         pendingStartJob?.cancel()
         pendingStartJob = null
-        liveBackdropJob?.cancel()
-        liveBackdropJob = null
+        liveLoopWatchdogJob?.cancel()
+        liveLoopWatchdogJob = null
+        stalenessTickerJob?.cancel()
+        stalenessTickerJob = null
+        cancelLiveBackdropJobWithLog("tearDownProjectionOnly")
         releaseSingleFrameResources()
         releaseSnapProjectionOnly()
         releaseLiveBackdropResources()
@@ -1621,6 +2093,9 @@ class MediaProjectionCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         tearDownProjectionOnly()
         captureThread?.quitSafely()
         captureThread = null

@@ -308,6 +308,20 @@ class TimerEngine(
         if (cur.isDone) return
 
         val completedRunToken = timerEndWallMs
+        val deterministicAlertId = "alert_timer_done_${completedRunToken}"
+
+        // Follow-up #18.6 §1g (SUPERSEDES #18.2 title guard): Cross-restart guard matches THIS
+        // run's deterministic id BEFORE clearing state or mutating UI, so an earlier Timer Done
+        // card from a different run never suppresses a dead-window completion re-fire.
+        val duplicateInHistory = !fromTicker && islandController.state.value.alertsHistory.any {
+            if (completedRunToken > 0L) {
+                it.id == deterministicAlertId
+            } else {
+                it.id == deterministicAlertId || it.id.startsWith("alert_timer_done_")
+            }
+        }
+        if (duplicateInHistory) return
+
         stateStore?.clearTimerState()
         _state.update {
             it.copy(
@@ -319,17 +333,10 @@ class TimerEngine(
         }
         islandController.removeActivity("timer_primary")
 
-        // §3.2c: Cross-restart guard (timerEndWallMs is in-memory only) — skip alarm re-emit if
-        // an identical TIMER_DONE ("Timer Done") card is already in the inbox.
-        val duplicateInHistory = !fromTicker && islandController.state.value.alertsHistory.any {
-            it.kind == AlertKind.TIMER_DONE && it.title == "Timer Done"
-        }
-        if (duplicateInHistory) return
-
         onTimerCompletedSound()
         islandController.upsertActivity(
             IslandActivity.Alert(
-                id = "alert_timer_done_${completedRunToken}",
+                id = deterministicAlertId,
                 kind = AlertKind.TIMER_DONE,
                 title = "Timer Done",
                 subtitle = "Countdown finished"

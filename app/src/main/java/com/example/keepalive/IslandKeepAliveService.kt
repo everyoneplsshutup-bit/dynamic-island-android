@@ -275,6 +275,9 @@ class IslandKeepAliveService : Service() {
     }
 
     @androidx.annotation.VisibleForTesting
+    internal var monitorLogSinkForTest: MutableList<String>? = null
+
+    @androidx.annotation.VisibleForTesting
     internal fun pollMonitorHeartbeatOnceForTest(
         app: DynamicIslandApp,
         elapsedMs: Long = android.os.SystemClock.elapsedRealtime()
@@ -282,11 +285,29 @@ class IslandKeepAliveService : Service() {
         app.runtimeStateStore.recordHeartbeat(elapsedMs)
     }
 
+    /**
+     * Follow-up #18.6 §1e: Records an AccessibilityService loss observed by the monitor on an
+     * active->inactive transition (or inactive while previously enabled), deduped once per
+     * [startCountEpoch] against `IslandService.onDestroy`.
+     */
+    @androidx.annotation.VisibleForTesting
+    internal fun recordAccessibilityLostIfNewEpoch(
+        app: DynamicIslandApp,
+        startCountEpoch: Int = IslandService.currentStartCount()
+    ): Boolean {
+        val recorded = app.runtimeStateStore.recordServiceDeath(startCountEpoch)
+        val msg = "accessibility-service-lost startCount=$startCountEpoch recorded=$recorded"
+        android.util.Log.w(IslandService.LIFECYCLE_LOG_TAG, msg)
+        monitorLogSinkForTest?.add(msg)
+        return recorded
+    }
+
     private fun startMonitor() {
         monitorJob?.cancel()
         monitorJob = scope.launch {
             val app = applicationContext as? DynamicIslandApp ?: return@launch
             var alerted = false
+            var wasActive = IslandService.isRunning.value
             while (isActive) {
                 pollMonitorHeartbeatOnceForTest(app)
                 val active = IslandService.isRunning.value
@@ -311,12 +332,19 @@ class IslandKeepAliveService : Service() {
                 }
 
                 if (active) {
+                    wasActive = true
                     alerted = false
                     (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
                         ?.cancel(ALERT_ACCESSIBILITY_OFF_ID)
-                } else if (wasEnabled && !active && !alerted) {
-                    alerted = true
-                    postAccessibilityStoppedNotification()
+                } else {
+                    if (wasActive) {
+                        wasActive = false
+                        recordAccessibilityLostIfNewEpoch(app)
+                    }
+                    if (wasEnabled && !alerted) {
+                        alerted = true
+                        postAccessibilityStoppedNotification()
+                    }
                 }
                 delay(10_000L)
             }

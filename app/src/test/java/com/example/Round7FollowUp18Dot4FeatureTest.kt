@@ -313,7 +313,7 @@ class Round7FollowUp18Dot4FeatureTest {
     }
 
     @Test
-    fun `followUp18Dot4_5 failed resume after snap logs live-resume-failed and never fake started`() {
+    fun `followUp18Dot4_5 deleted snap-resume logs and guarded getMediaProjection`() {
         // Superseded by #18.5 §1c-§1d: resume step deleted completely (no fake started/completed/failed);
         // getMediaProjection is wrapped in runCatching and logs get-media-projection-failed on failure.
         val src = mainSourceFile("java/com/example/ocr/MediaProjectionCaptureService.kt").readText()

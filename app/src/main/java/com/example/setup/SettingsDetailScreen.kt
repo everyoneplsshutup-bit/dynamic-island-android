@@ -294,6 +294,12 @@ fun SettingsGroupDetailScreen(
                                 Spacer(Modifier.height(8.dp))
                                 // §3-7 / S12: Honest live-bend status rendered for ALL THREE styles
                                 val liveSnap by app.liveBackdropManager.snapshot.collectAsState()
+                                val isFrameFresh = app.liveBackdropManager.isLiveFrameUsableNow()
+                                val lastFrameAgeMs = if (liveSnap.frameTimestampMs > 0L) {
+                                    (android.os.SystemClock.elapsedRealtime() - liveSnap.frameTimestampMs).coerceAtLeast(0L)
+                                } else {
+                                    0L
+                                }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -310,7 +316,10 @@ fun SettingsGroupDetailScreen(
                                             solidFallback = settings.solidFallback,
                                             isSessionActive = liveSnap.isProjectionSessionActive,
                                             hasBitmap = liveSnap.bitmap != null,
-                                            fallbackReason = liveSnap.fallbackReason
+                                            fallbackReason = liveSnap.fallbackReason,
+                                            isFrameFresh = isFrameFresh,
+                                            lastFrameAgeMs = lastFrameAgeMs,
+                                            isStale = liveSnap.isStale
                                         ),
                                         color = Color.White.copy(alpha = 0.84f),
                                         fontSize = 11.sp,
@@ -323,7 +332,9 @@ fun SettingsGroupDetailScreen(
                                             pillStyle = settings.pillStyle,
                                             solidFallback = settings.solidFallback,
                                             isSessionActive = liveSnap.isProjectionSessionActive,
-                                            hasBitmap = liveSnap.bitmap != null
+                                            hasBitmap = liveSnap.bitmap != null,
+                                            isFrameFresh = isFrameFresh,
+                                            isStale = liveSnap.isStale
                                         )
                                     ) {
                                         Spacer(Modifier.width(8.dp))
@@ -2145,15 +2156,26 @@ private fun <T> EnumPickerRow(
     }
 }
 
+/**
+ * Follow-up #18.6 §1c (SUPERSEDES #18.5 session-state predicate): Never report
+ * "Live AGSL rim bend active" when a session is active with a stale/non-flowing frame.
+ */
 internal fun resolveLiveBendStatusText(
     pillStyle: PillStyle,
     solidFallback: Boolean,
     isSessionActive: Boolean,
     hasBitmap: Boolean,
-    fallbackReason: String?
+    fallbackReason: String?,
+    isFrameFresh: Boolean = true,
+    lastFrameAgeMs: Long = 0L,
+    isStale: Boolean = false
 ): String = when {
     solidFallback -> "Solid fallback ON — real bend paused."
     pillStyle == PillStyle.LIQUID_GLASS || pillStyle == PillStyle.BLACK -> when {
+        isSessionActive && (isStale || (hasBitmap && !isFrameFresh)) -> {
+            val ageSec = (lastFrameAgeMs / 1000L).coerceAtLeast(1L)
+            "Live bend stalled — last frame ${ageSec}s ago. Tap Grant to restart."
+        }
         isSessionActive && hasBitmap -> if (pillStyle == PillStyle.BLACK) {
             "Live AGSL rim bend active (Dark tint)."
         } else {
@@ -2167,16 +2189,18 @@ internal fun resolveLiveBendStatusText(
 }
 
 /**
- * Follow-up #18.1 §1b / #18.2 §4.1: Shows the manual "Grant capture" action on the Look screen
- * only when no projection session is active, style is LIQUID_GLASS or BLACK, and solidFallback is off.
+ * Follow-up #18.6 §1c: Shows the manual "Grant capture" action on the Look screen when no
+ * projection session is active OR when the active session's frame flow has stalled.
  */
 internal fun shouldShowGrantLiveBendAction(
     pillStyle: PillStyle,
     solidFallback: Boolean,
     isSessionActive: Boolean,
-    @Suppress("UNUSED_PARAMETER") hasBitmap: Boolean
+    hasBitmap: Boolean,
+    isFrameFresh: Boolean = true,
+    isStale: Boolean = false
 ): Boolean = !solidFallback &&
     (pillStyle == PillStyle.LIQUID_GLASS || pillStyle == PillStyle.BLACK) &&
-    !isSessionActive
+    (!isSessionActive || isStale || (hasBitmap && !isFrameFresh))
 
 

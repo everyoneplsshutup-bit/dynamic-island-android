@@ -54,6 +54,8 @@ class RuntimeStateStore(
         private const val KEY_LAST_CRASH_AT_MS = "last_crash_at_ms"
         private const val KEY_LAST_HEARTBEAT_MS = "last_heartbeat_ms"
         private const val KEY_SERVICE_DEATH_COUNT = "accessibility_service_death_count"
+        private const val KEY_LAST_RECORDED_DEATH_EPOCH = "accessibility_last_recorded_death_epoch"
+        private const val KEY_APP_START_COUNT = "app_start_count"
         const val MAX_ALERTS = 25
         const val MAX_NOTIFS = 40
 
@@ -233,6 +235,32 @@ class RuntimeStateStore(
     }
 
     fun getLastHeartbeatMs(): Long = prefs.getLong(KEY_LAST_HEARTBEAT_MS, 0L)
+
+    fun incrementAppStartCount(): Int {
+        val next = prefs.getInt(KEY_APP_START_COUNT, 0) + 1
+        prefs.edit().putInt(KEY_APP_START_COUNT, next).commit()
+        return next
+    }
+
+    fun getAppStartCount(): Int = prefs.getInt(KEY_APP_START_COUNT, 0)
+
+    /**
+     * Follow-up #18.6 §1e: Records an AccessibilityService death ONCE per [startCountEpoch],
+     * deduping between `IslandService.onDestroy` and `IslandKeepAliveService` monitor polling
+     * so a single death is never counted twice even when both observers fire.
+     *
+     * @return true if this epoch had not yet been recorded and the counter was incremented.
+     */
+    fun recordServiceDeath(startCountEpoch: Int): Boolean {
+        val lastEpoch = prefs.getInt(KEY_LAST_RECORDED_DEATH_EPOCH, Int.MIN_VALUE)
+        if (lastEpoch == startCountEpoch) return false
+        val next = prefs.getInt(KEY_SERVICE_DEATH_COUNT, 0) + 1
+        prefs.edit()
+            .putInt(KEY_LAST_RECORDED_DEATH_EPOCH, startCountEpoch)
+            .putInt(KEY_SERVICE_DEATH_COUNT, next)
+            .commit()
+        return true
+    }
 
     fun incrementServiceDeathCount(): Int {
         val next = prefs.getInt(KEY_SERVICE_DEATH_COUNT, 0) + 1

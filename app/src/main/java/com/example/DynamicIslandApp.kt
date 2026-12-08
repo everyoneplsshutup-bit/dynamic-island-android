@@ -91,6 +91,11 @@ class DynamicIslandApp : Application() {
         createNotificationChannels()
 
         runtimeStateStore = com.example.system.RuntimeStateStore(this)
+        val appStartCount = runtimeStateStore.incrementAppStartCount()
+        android.util.Log.i(
+            APP_LOG_TAG,
+            "app-start pid=${android.os.Process.myPid()} startCount=$appStartCount"
+        )
         val startReport = runtimeStateStore.recordAppStartAndCheckUnclean()
         lastStartReport = startReport
         if (startReport.wasUnclean) {
