@@ -1208,7 +1208,7 @@ class OverlayWindowHost(
                 slotWidthDp = settings.pillSizePreset.slotWidthDp,
                 customPillLengthDp = settings.pillLengthDp,
                 screenWidthDp = screenWidthDp,
-                exemptMusicFromCustomLength = state.mode == IslandMode.COMPACT
+                exemptMusicFromCustomLength = true
             )
 
             val widthDp: Float
@@ -1261,7 +1261,13 @@ class OverlayWindowHost(
                         widthDp = compactMetrics.pillHeightDp
                         heightDp = compactMetrics.totalWidthDp + if (hasCompanion) 8f + compactMetrics.pillHeightDp else 0f
                     } else {
-                        widthDp = compactMetrics.totalWidthDp + if (hasCompanion) 8f + compactMetrics.pillHeightDp else 0f
+                        val splitLayout = computeConstrainedSplitLayout(
+                            screenWidthDp = screenWidthDp,
+                            primaryWidthDp = compactMetrics.totalWidthDp,
+                            showCompanion = hasCompanion,
+                            companionCount = state.companionCount
+                        )
+                        widthDp = if (hasCompanion) splitLayout.totalRowWidthDp else splitLayout.clampedPrimaryWidthDp
                         heightDp = compactMetrics.pillHeightDp
                     }
                 }

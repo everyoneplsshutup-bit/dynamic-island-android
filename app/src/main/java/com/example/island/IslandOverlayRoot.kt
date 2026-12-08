@@ -938,7 +938,7 @@ fun IslandOverlayRoot(
                 Modifier
             }
 
-            Box(modifier = morphChromeMod) {
+            Box(modifier = morphChromeMod, contentAlignment = anchorAlign) {
                 AnimatedContent(
                     targetState = stageKey,
                     transitionSpec = {
@@ -1141,12 +1141,36 @@ fun IslandOverlayRoot(
                                     return@CompositionLocalProvider
                                 }
                                 val showCompanion = state.mode == IslandMode.SPLIT && state.secondaryActivity != null
-                                val splitLayout = remember(exclusionZone.screenWidthPx, exclusionZone.density, compactMetrics.totalWidthDp, showCompanion) {
+                                val splitLayout = remember(
+                                    exclusionZone.screenWidthPx,
+                                    exclusionZone.density,
+                                    compactMetrics.totalWidthDp,
+                                    showCompanion,
+                                    state.companionCount
+                                ) {
                                     computeConstrainedSplitLayout(
                                         screenWidthDp = exclusionZone.screenWidthPx / exclusionZone.density.coerceAtLeast(1f),
                                         primaryWidthDp = compactMetrics.totalWidthDp,
-                                        showCompanion = showCompanion
+                                        showCompanion = showCompanion,
+                                        companionCount = state.companionCount
                                     )
+                                }
+                                // §2 Single unified entrance Animatable shared by BOTH the metaball shell layer
+                                // and the foreground CompactPillView so no frame ever draws an opaque empty bar.
+                                val splitPrimaryIsAlert = primaryActivity is IslandActivity.Alert
+                                val splitSharedEntranceAlpha = remember(primaryActivity?.id) {
+                                    Animatable(if (splitPrimaryIsAlert) 0f else 1f)
+                                }
+                                LaunchedEffect(primaryActivity?.id) {
+                                    if (splitPrimaryIsAlert) {
+                                        splitSharedEntranceAlpha.snapTo(0f)
+                                        splitSharedEntranceAlpha.animateTo(
+                                            targetValue = 1f,
+                                            animationSpec = tween(durationMillis = SPLIT_ALERT_ENTRANCE_MS, easing = FastOutSlowInEasing)
+                                        )
+                                    } else {
+                                        splitSharedEntranceAlpha.snapTo(1f)
+                                    }
                                 }
                                 val metaballActive = settings.metaballRenderEffect && showCompanion && !reduceMotion
                                 val companionView: @Composable () -> Unit = {
@@ -1155,9 +1179,9 @@ fun IslandOverlayRoot(
                                         enter = if (effectiveStyle == AnimationStyle.NONE) {
                                             fadeIn(tween(0))
                                         } else {
-                                            fadeIn(MotionTokens.effectsDefault(durationScale)) + scaleIn(
-                                                animationSpec = MotionTokens.spatialFast(effectiveStyle, elasticity, durationScale),
-                                                initialScale = 0.5f
+                                            fadeIn(tween(SPLIT_ALERT_ENTRANCE_MS, easing = FastOutSlowInEasing)) + scaleIn(
+                                                animationSpec = tween(SPLIT_ALERT_ENTRANCE_MS, easing = FastOutSlowInEasing),
+                                                initialScale = SPLIT_BUBBLE_INITIAL_SCALE
                                             )
                                         },
                                         exit = if (effectiveStyle == AnimationStyle.NONE) {
@@ -1165,7 +1189,7 @@ fun IslandOverlayRoot(
                                         } else {
                                             fadeOut(MotionTokens.effectsFast(durationScale)) + scaleOut(
                                                 animationSpec = MotionTokens.collapseSpec(effectiveStyle, durationScale),
-                                                targetScale = 0.5f
+                                                targetScale = SPLIT_BUBBLE_INITIAL_SCALE
                                             )
                                         }
                                     ) {
@@ -1231,12 +1255,15 @@ fun IslandOverlayRoot(
                                         }
                                 ) {
                                     // Background-only shell layer with metaball RenderEffect (clipped inside status-bar clearance)
+                                    // Shares splitSharedEntranceAlpha with the foreground content layer so both enter in lockstep.
                                     if (metaballActive) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(splitLayout.gapDp.dp),
                                             modifier = Modifier
+                                                .widthIn(max = splitLayout.maxAllowedRowWidthDp.dp)
                                                 .clipToBounds()
+                                                .graphicsLayer { alpha = splitSharedEntranceAlpha.value }
                                                 .metaballParentLayer(true)
                                                 .testTag("split_metaball_shell_layer")
                                         ) {
@@ -1271,11 +1298,14 @@ fun IslandOverlayRoot(
                                         }
                                     }
 
-                                    // Foreground crisp content layer — ZERO RenderEffect / ZERO blur
+                                    // Foreground crisp content layer — ZERO RenderEffect / ZERO blur, clamped & clipped inside clearance
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(splitLayout.gapDp.dp),
-                                        modifier = Modifier.testTag("split_content_layer")
+                                        modifier = Modifier
+                                            .widthIn(max = splitLayout.maxAllowedRowWidthDp.dp)
+                                            .clipToBounds()
+                                            .testTag("split_content_layer")
                                     ) {
                                         if (settings.companionPosition == CompanionPosition.LEFT) {
                                             companionView()
@@ -1290,6 +1320,8 @@ fun IslandOverlayRoot(
                                             albumArt = mediaState.albumArt,
                                             effectivePillStyle = effectivePillStyle,
                                             crossWindowBlurSupported = crossWindowBlurSupported,
+                                            forcedWidthDp = if (showCompanion) splitLayout.clampedPrimaryWidthDp else null,
+                                            externalEntranceAlphaProvider = { splitSharedEntranceAlpha.value },
                                             onCopyOtp = { code ->
                                                 onRequestHaptic()
                                                 app.clipboardMonitor.copySensitiveOtp(code)
@@ -1940,6 +1972,8 @@ fun CompactPillView(
     albumArt: Bitmap? = null,
     effectivePillStyle: PillStyle = if (settings.solidFallback) PillStyle.BLACK else settings.pillStyle,
     crossWindowBlurSupported: Boolean = false,
+    forcedWidthDp: Float? = null,
+    externalEntranceAlphaProvider: (() -> Float)? = null,
     onCopyOtp: (String) -> Unit = {},
     onApproveAction: (IslandActivity.NotificationPreview, NotificationActionItem) -> Unit = { _, _ -> },
     onDenyAction: (IslandActivity.NotificationPreview, NotificationActionItem) -> Unit = { _, _ -> }
@@ -1949,7 +1983,7 @@ fun CompactPillView(
     val holeW = exclusionZone.holeWidthDp.coerceAtLeast(settings.cutoutWidthDp)
     val holeH = exclusionZone.holeHeightDp.coerceAtLeast(settings.cutoutHeightDp)
     val screenWidthDp = (exclusionZone.screenWidthPx / exclusionZone.density.coerceAtLeast(1f)).coerceAtLeast(320f)
-    val metrics = DeadZoneGeometry.resolveCompactPillMetrics(
+    val baseMetrics = DeadZoneGeometry.resolveCompactPillMetrics(
         primaryActivity = activity,
         holeWidthDp = holeW,
         holeHeightDp = holeH,
@@ -1959,6 +1993,17 @@ fun CompactPillView(
         screenWidthDp = screenWidthDp,
         exemptMusicFromCustomLength = true
     )
+    val metrics = if (forcedWidthDp != null && !baseMetrics.isVerticalLandscape) {
+        val targetW = forcedWidthDp.coerceAtMost(baseMetrics.totalWidthDp)
+        val slot = ((targetW - baseMetrics.centerSpacerDp - baseMetrics.outerPadDp * 2f) / 2f).coerceAtLeast(24f)
+        baseMetrics.copy(
+            leftSlotDp = slot,
+            rightSlotDp = slot,
+            totalWidthDp = targetW
+        )
+    } else {
+        baseMetrics
+    }
     val context = LocalContext.current
 
     val notifAppIcon: Bitmap? = remember(activity) {
@@ -2035,7 +2080,7 @@ fun CompactPillView(
         .graphicsLayer {
             scaleX = musicScaleX.value * entranceScale.value
             scaleY = entranceScale.value
-            alpha = entranceAlpha.value
+            alpha = externalEntranceAlphaProvider?.invoke() ?: entranceAlpha.value
         }
         .drawBehind {
             if (activity is IslandActivity.Charging && chargeSweepFrac.value in 0.01f..0.98f) {
@@ -2537,17 +2582,25 @@ fun CompactPillView(
                         }
                     }
                     is IslandActivity.Alert -> {
-                        // Clean white text (§1) and full text width for "Saved to Shelf" (never "Saved to S...")
+                        // §1 Show a crisp, whole short label whenever the full sentence won't fit the right slot
+                        // (e.g. "Saved" instead of an ellipsised "Saved t…"); full text lives in the inbox card.
+                        val availAlertWidthDp = (metrics.rightSlotDp - metrics.innerSafetyInsetDp - 4f).coerceAtLeast(28f)
+                        val alertLabel = resolveCompactAlertTitle(
+                            title = activity.title,
+                            availableWidthDp = availAlertWidthDp,
+                            hideTextOnLock = hideTextOnLock
+                        )
+                        val alertFontSp = if (availAlertWidthDp < 44f || alertLabel.length >= 7) 11.sp else 12.sp
                         Text(
-                            text = if (hideTextOnLock) "Alert" else activity.title,
+                            text = alertLabel,
                             color = Color.White,
-                            fontSize = 12.sp,
+                            fontSize = alertFontSp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
+                            overflow = TextOverflow.Visible,
                             modifier = Modifier
-                                .widthIn(max = metrics.notificationAppNameMaxDp.dp)
+                                .testTag("compact_alert_title")
                                 .debugCameraDeadZoneGuard(exclusionZone, "alert_title")
                         )
                     }
@@ -2729,7 +2782,7 @@ private fun CompactLeftGlyph(
 }
 
 @Composable
-private fun SplitSecondaryBubble(
+internal fun SplitSecondaryBubble(
     activity: IslandActivity,
     companionCount: Int,
     accentColor: Color,
@@ -2759,12 +2812,28 @@ private fun SplitSecondaryBubble(
             contentAlignment = Alignment.Center
         ) {
             when (activity) {
-                is IslandActivity.Timer -> Text(
-                    text = "${(activity.remainingMs / 1000L).coerceAtMost(99)}",
-                    color = accentColor,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                is IslandActivity.Timer -> {
+                    val bubbleText = formatSplitBubbleTimer(activity.remainingMs)
+                    val bubbleFontSp = when {
+                        bubbleText.length >= 5 -> 9.sp
+                        bubbleText.length >= 4 -> 10.sp
+                        else -> 11.sp
+                    }
+                    Text(
+                        text = bubbleText,
+                        style = TextStyle(
+                            color = accentColor,
+                            fontSize = bubbleFontSp,
+                            fontWeight = FontWeight.Bold,
+                            fontFeatureSettings = "tnum",
+                            letterSpacing = if (bubbleText.length >= 5) (-0.4).sp else 0.sp
+                        ),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Visible,
+                        modifier = Modifier.testTag("split_bubble_timer_text")
+                    )
+                }
                 is IslandActivity.Music -> Icon(Icons.Filled.MusicNote, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
                 is IslandActivity.Charging -> Text("${activity.levelPercent}%", color = IslandColors.AccentGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 is IslandActivity.DownloadProgress -> Icon(Icons.Filled.Download, contentDescription = null, tint = IslandColors.AccentCyan, modifier = Modifier.size(16.dp))
@@ -3530,9 +3599,9 @@ fun MediumPillView(
 
     Column(
         modifier = Modifier
+            .widthIn(min = DeadZoneGeometry.MEDIUM_MIN_WIDTH_DP.coerceAtMost(boundedMaxW).dp, max = boundedMaxW.dp)
             .fillMaxWidth()
             .padding(horizontal = if (drawOwnChrome) 12.dp else 0.dp)
-            .widthIn(min = DeadZoneGeometry.MEDIUM_MIN_WIDTH_DP.coerceAtMost(boundedMaxW).dp, max = boundedMaxW.dp)
             .heightIn(min = DeadZoneGeometry.MEDIUM_MIN_HEIGHT_DP.dp, max = DeadZoneGeometry.MEDIUM_MAX_HEIGHT_DP.dp)
             .then(chromeMod)
             .drawBehind {
@@ -5067,9 +5136,9 @@ fun ExpandedIslandCard(
 
     Column(
         modifier = Modifier
+            .widthIn(max = maxCardWidthDp.dp)
             .fillMaxWidth()
             .padding(horizontal = if (drawOwnChrome) 12.dp else 0.dp)
-            .widthIn(max = maxCardWidthDp.dp)
             .heightIn(max = DeadZoneGeometry.FULL_MAX_HEIGHT_DP.dp)
             .then(outerShellChrome)
             .drawBehind {
@@ -5204,7 +5273,7 @@ private fun ExpandedTopGlassBezel(
         modifier = Modifier
             .fillMaxWidth()
             .height((holeH + 10f).coerceAtLeast(42f).dp)
-            .padding(horizontal = 12.dp)
+            .padding(horizontal = 14.dp)
             .graphicsLayer {
                 val reveal = headerAlphaProvider()
                 alpha = reveal
@@ -5222,6 +5291,7 @@ private fun ExpandedTopGlassBezel(
         ) {
             LiquidGlassOrbButton(
                 onClick = onCollapse,
+                modifier = Modifier.testTag("expanded_collapse_orb"),
                 sizeDp = 28f,
                 accentColor = stageAccent,
                 solidDark = solidSurface,
@@ -5313,6 +5383,7 @@ private fun ExpandedTopGlassBezel(
             }
             LiquidGlassOrbButton(
                 onClick = onOpenSettings,
+                modifier = Modifier.testTag("expanded_settings_orb"),
                 sizeDp = 28f,
                 accentColor = stageAccent,
                 solidDark = solidSurface,
@@ -5828,23 +5899,39 @@ internal const val STAGE_RETURN_TO_PILL_DELAY_MS = 480
 internal const val MEDIUM_CLOCK_TICK_MS = 20_000L
 internal const val COMPACT_TIMER_DIGIT_FADE_IN_MS = 40
 internal const val COMPACT_TIMER_DIGIT_FADE_OUT_MS = 35
+internal const val SPLIT_ALERT_ENTRANCE_MS = 150
+internal const val SPLIT_BUBBLE_INITIAL_SCALE = 0.88f
+internal const val SPLIT_BADGE_OVERHANG_DP = 8f
 
 internal data class ConstrainedSplitLayout(
     val maxAllowedRowWidthDp: Float,
     val clampedPrimaryWidthDp: Float,
     val companionSizeDp: Float,
-    val gapDp: Float
-)
+    val gapDp: Float,
+    val badgeOverhangDp: Float = 0f
+) {
+    val totalRowWidthDp: Float
+        get() = clampedPrimaryWidthDp + gapDp + companionSizeDp + badgeOverhangDp
+}
 
 /**
- * §1 Constrains SPLIT collapsed bar + companion bubble + metaball blur halo inside the
- * safe status-bar clearance (STATUS_BAR_SIDE_CLEARANCE_DP = 74dp per side) so no smeared
- * blob can overlap wifi, signal, or battery icons at any queue size.
+ * §1/§3 Constrains SPLIT collapsed bar + companion bubble + optional "+N" badge overhang
+ * inside the safe status-bar clearance (`STATUS_BAR_SIDE_CLEARANCE_DP = 74 dp` per side)
+ * so neither the metaball shell nor the foreground content can overlap wifi, signal, or
+ * battery icons at any pill length or queue size.
+ *
+ * **Deterministic SPLIT live-verification trigger (§9-3):**
+ * 1. Start a live timer so the collapsed bar rests in `IslandMode.COMPACT`.
+ * 2. Trigger **Shelf Snap** (posts the `"Saved to Shelf"` live alert with a 2 s dwell).
+ * 3. Capture **burst screenshots within the 2 s dwell window**.
+ * 4. Verify the mode entered `IslandMode.SPLIT` (timer companion bubble + alert primary)
+ *    and that the alert auto-dismisses cleanly back to `IslandMode.COMPACT` after ~2 s.
  */
 internal fun computeConstrainedSplitLayout(
     screenWidthDp: Float,
     primaryWidthDp: Float,
-    showCompanion: Boolean
+    showCompanion: Boolean,
+    companionCount: Int = 0
 ): ConstrainedSplitLayout {
     val maxRow = (screenWidthDp - 2f * DeadZoneGeometry.STATUS_BAR_SIDE_CLEARANCE_DP).coerceAtLeast(180f)
     if (!showCompanion) {
@@ -5852,18 +5939,64 @@ internal fun computeConstrainedSplitLayout(
             maxAllowedRowWidthDp = maxRow,
             clampedPrimaryWidthDp = primaryWidthDp.coerceAtMost(maxRow),
             companionSizeDp = 37f,
-            gapDp = 8f
+            gapDp = 8f,
+            badgeOverhangDp = 0f
         )
     }
-    val gap = if (primaryWidthDp + 8f + 37f > maxRow) 5f else 8f
-    val bubble = if (primaryWidthDp + gap + 37f > maxRow) 33f else 37f
-    val clampedPrimary = primaryWidthDp.coerceAtMost((maxRow - bubble - gap).coerceAtLeast(120f))
+    val badgeOverhang = if (companionCount >= 1) SPLIT_BADGE_OVERHANG_DP else 0f
+    val gap = if (primaryWidthDp + 8f + 37f + badgeOverhang > maxRow) 5f else 8f
+    val bubble = if (primaryWidthDp + gap + 37f + badgeOverhang > maxRow) 33f else 37f
+    val clampedPrimary = primaryWidthDp.coerceAtMost(
+        (maxRow - bubble - gap - badgeOverhang).coerceAtLeast(112f)
+    )
     return ConstrainedSplitLayout(
         maxAllowedRowWidthDp = maxRow,
         clampedPrimaryWidthDp = clampedPrimary,
         companionSizeDp = bubble,
-        gapDp = gap
+        gapDp = gap,
+        badgeOverhangDp = badgeOverhang
     )
+}
+
+/**
+ * §1 Never render an ellipsised fragment (such as "Saved t…" or "Saved to …") in the narrow
+ * COMPACT/SPLIT right slot. Maps sentence-length live alerts to crisp whole short labels when
+ * the full title exceeds [availableWidthDp]; the full text remains in the inbox card.
+ */
+internal fun resolveCompactAlertTitle(
+    title: String,
+    availableWidthDp: Float,
+    hideTextOnLock: Boolean = false
+): String {
+    if (hideTextOnLock) return "Alert"
+    val trimmed = title.trim()
+    if (trimmed.isEmpty()) return "Alert"
+    val estimatedDp = trimmed.length * 6.8f
+    if (estimatedDp <= availableWidthDp) return trimmed
+    val lower = trimmed.lowercase(Locale.US)
+    val shortForm = when {
+        "saved to shelf" in lower || lower.startsWith("saved") -> "Saved"
+        "expired" in lower -> "Expired"
+        "timer done" in lower -> "Done"
+        "copied" in lower -> "Copied"
+        "bluetooth" in lower || "connected" in lower -> "Paired"
+        "low battery" in lower -> "Low"
+        "recording" in lower -> "REC"
+        else -> trimmed.substringBefore(' ')
+    }
+    return if (shortForm.length * 6.2f <= availableWidthDp + 4f) shortForm else "Alert"
+}
+
+/**
+ * §4 Companion-bubble timer readout: plain seconds when <= 99 s ("45"), or "M:SS" when > 99 s
+ * ("8:33" for 513 s, "99:59" cap) so long timers are never misread as 99 seconds.
+ */
+internal fun formatSplitBubbleTimer(remainingMs: Long): String {
+    val totalSec = (remainingMs.coerceAtLeast(0L) / 1000L)
+    if (totalSec <= 99L) return totalSec.toString()
+    val mins = (totalSec / 60L).coerceAtMost(99L)
+    val secs = totalSec % 60L
+    return String.format(Locale.US, "%d:%02d", mins, secs)
 }
 
 /**

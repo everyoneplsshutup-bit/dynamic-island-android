@@ -268,7 +268,7 @@ class TimerEngine(
                 subtitle = "Countdown finished"
             ),
             autoShowCompact = true,
-            autoDismissMs = 12_000L
+            autoDismissMs = LIVE_ALERT_DWELL_MS
         )
     }
 
@@ -411,6 +411,8 @@ class TimerEngine(
     companion object {
         const val FOCUS_WORK_MS = 25 * 60_000L
         const val FOCUS_BREAK_MS = 5 * 60_000L
+        /** Unified live-alert auto-dismiss dwell matching VaultManager snap/expiry alerts (2 s rule). */
+        const val LIVE_ALERT_DWELL_MS = 2_000L
 
         fun formatDuration(ms: Long): String {
             val totalSec = ((ms + 500L) / 1000L).coerceAtLeast(0L)
