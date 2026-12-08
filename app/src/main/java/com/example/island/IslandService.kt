@@ -379,6 +379,9 @@ class IslandService : AccessibilityService() {
                 app.settingsRepository.settingsFlow,
                 app.liveBackdropManager.snapshot
             ) { hosting, state, settings, snap ->
+                if (settings.liveBackdropConsentAsked && liveBackdropConsentInFlight) {
+                    liveBackdropConsentInFlight = false
+                }
                 if (!hosting || liveBackdropConsentInFlight) {
                     false
                 } else {

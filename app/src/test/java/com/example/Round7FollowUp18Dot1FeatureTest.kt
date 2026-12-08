@@ -344,7 +344,7 @@ class Round7FollowUp18Dot1FeatureTest {
     @Test
     fun `followUp18Dot1_5 Look screen exposes Grant capture action separate from Switch with exact visibility rules`() {
         assertTrue(shouldShowGrantLiveBendAction(PillStyle.BLACK, solidFallback = false, isSessionActive = false, hasBitmap = false))
-        assertTrue(shouldShowGrantLiveBendAction(PillStyle.BLACK, solidFallback = false, isSessionActive = true, hasBitmap = false))
+        assertFalse(shouldShowGrantLiveBendAction(PillStyle.BLACK, solidFallback = false, isSessionActive = true, hasBitmap = false))
         assertFalse(shouldShowGrantLiveBendAction(PillStyle.BLACK, solidFallback = false, isSessionActive = true, hasBitmap = true))
         assertTrue(shouldShowGrantLiveBendAction(PillStyle.LIQUID_GLASS, solidFallback = false, isSessionActive = false, hasBitmap = false))
         assertFalse(shouldShowGrantLiveBendAction(PillStyle.LIQUID_GLASS, solidFallback = false, isSessionActive = true, hasBitmap = true))

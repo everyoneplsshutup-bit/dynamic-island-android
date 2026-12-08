@@ -262,30 +262,33 @@ class VaultManager(
     }
 
     suspend fun processExpirations() = withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
-        val expired = vaultDao.findExpiredActive(now)
-        expired.forEach { item ->
-            val purgeAt = now + VaultConstants.TRASH_RETENTION_MILLIS
-            vaultDao.moveToTrash(item.id, now, purgeAt)
-            schedulePurgeWork(item.id, VaultConstants.TRASH_RETENTION_MILLIS)
-        }
-        if (expired.isNotEmpty()) {
-            islandController.upsertActivity(
-                IslandActivity.Alert(
-                    id = "shelf_expired_${System.currentTimeMillis()}",
-                    kind = AlertKind.VAULT_EXPIRING,
-                    title = "${expired.size} Shelf item(s) expired",
-                    subtitle = "Open Shelf Trash to restore (24h window)"
-                ),
-                autoShowCompact = true,
-                autoDismissMs = 2000L
-            )
-        }
+        ingestMutex.withLock {
+            val now = System.currentTimeMillis()
+            val expired = vaultDao.findExpiredActive(now)
+            expired.forEach { item ->
+                val purgeAt = now + VaultConstants.TRASH_RETENTION_MILLIS
+                vaultDao.moveToTrash(item.id, now, purgeAt)
+                schedulePurgeWork(item.id, VaultConstants.TRASH_RETENTION_MILLIS)
+            }
+            if (expired.isNotEmpty()) {
+                val deterministicId = "shelf_expired_${expired.map { it.id }.sorted().joinToString("_")}"
+                islandController.upsertActivity(
+                    IslandActivity.Alert(
+                        id = deterministicId,
+                        kind = AlertKind.VAULT_EXPIRING,
+                        title = "${expired.size} Shelf item(s) expired",
+                        subtitle = "Open Shelf Trash to restore (24h window)"
+                    ),
+                    autoShowCompact = true,
+                    autoDismissMs = 2000L
+                )
+            }
 
-        val readyToPurge = vaultDao.findReadyToPurge(now)
-        readyToPurge.forEach { item ->
-            runCatching { File(item.filePath).delete() }
-            vaultDao.deleteById(item.id)
+            val readyToPurge = vaultDao.findReadyToPurge(now)
+            readyToPurge.forEach { item ->
+                runCatching { File(item.filePath).delete() }
+                vaultDao.deleteById(item.id)
+            }
         }
     }
 

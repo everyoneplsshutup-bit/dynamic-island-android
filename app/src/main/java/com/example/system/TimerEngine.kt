@@ -212,7 +212,7 @@ class TimerEngine(
         islandController.removeActivity("timer_primary")
     }
 
-    fun onTimerCompletedFromAlarm() {
+    fun onTimerCompletedFromAlarm(fromTicker: Boolean = false) {
         timerJob?.cancel()
         val cur = _state.value
         if (cur.isFocusMode) {
@@ -235,9 +235,10 @@ class TimerEngine(
                 )
             }
             onTimerCompletedSound()
+            val focusCycleId = "alert_focus_cycle_${nextCycles}_${if (nextIsBreak) "break" else "focus"}"
             islandController.upsertActivity(
                 IslandActivity.Alert(
-                    id = "alert_focus_cycle_${System.currentTimeMillis()}",
+                    id = focusCycleId,
                     kind = AlertKind.FOCUS_CYCLE_DONE,
                     title = if (nextIsBreak) "Focus Done · 5m Break" else "Break Over · Focus",
                     subtitle = "Cycle #$nextCycles"
@@ -250,6 +251,10 @@ class TimerEngine(
             startTicker(label = nextLabel)
             return
         }
+        // §3.2a: Ticker already completed this run — skip duplicate alert and duplicate sound.
+        if (cur.isDone) return
+
+        val completedRunToken = timerEndWallMs
         _state.update {
             it.copy(
                 remainingMs = 0L,
@@ -259,10 +264,18 @@ class TimerEngine(
             )
         }
         islandController.removeActivity("timer_primary")
+
+        // §3.2c: Cross-restart guard (timerEndWallMs is in-memory only) — skip alarm re-emit if
+        // an identical TIMER_DONE ("Timer Done") card is already in the inbox.
+        val duplicateInHistory = !fromTicker && islandController.state.value.alertsHistory.any {
+            it.kind == AlertKind.TIMER_DONE && it.title == "Timer Done"
+        }
+        if (duplicateInHistory) return
+
         onTimerCompletedSound()
         islandController.upsertActivity(
             IslandActivity.Alert(
-                id = "alert_timer_done_${System.currentTimeMillis()}",
+                id = "alert_timer_done_${completedRunToken}",
                 kind = AlertKind.TIMER_DONE,
                 title = "Timer Done",
                 subtitle = "Countdown finished"
@@ -304,7 +317,7 @@ class TimerEngine(
                 _state.update { it.copy(remainingMs = left) }
                 pushTimerToIsland(label)
                 if (left <= 0L) {
-                    onTimerCompletedFromAlarm()
+                    onTimerCompletedFromAlarm(fromTicker = true)
                     break
                 }
                 delay(100L)

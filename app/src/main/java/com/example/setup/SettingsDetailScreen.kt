@@ -2167,16 +2167,16 @@ internal fun resolveLiveBendStatusText(
 }
 
 /**
- * Follow-up #18.1 §1b: Shows the manual "Grant capture" action on the Look screen only when
- * live bend is NOT active, style is LIQUID_GLASS or BLACK, and solidFallback is off.
+ * Follow-up #18.1 §1b / #18.2 §4.1: Shows the manual "Grant capture" action on the Look screen
+ * only when no projection session is active, style is LIQUID_GLASS or BLACK, and solidFallback is off.
  */
 internal fun shouldShowGrantLiveBendAction(
     pillStyle: PillStyle,
     solidFallback: Boolean,
     isSessionActive: Boolean,
-    hasBitmap: Boolean
+    @Suppress("UNUSED_PARAMETER") hasBitmap: Boolean
 ): Boolean = !solidFallback &&
     (pillStyle == PillStyle.LIQUID_GLASS || pillStyle == PillStyle.BLACK) &&
-    !(isSessionActive && hasBitmap)
+    !isSessionActive
 
 

@@ -117,15 +117,22 @@ class Round7FollowUp13FeatureTest {
         assertTrue(start >= 0)
         val end = src.indexOf("liveBackdropJob?.cancel()", start).takeIf { it > start } ?: (start + 2500).coerceAtMost(src.length)
         val block = src.substring(start, end)
+        val helperStart = src.indexOf("private suspend fun acquireAndPublishLiveFrame(")
+        val helperBlock = if (block.contains("acquireAndPublishLiveFrame(") && helperStart >= 0) {
+            val helperEnd = src.indexOf("private fun startLiveBackdropCapture(", helperStart)
+            src.substring(helperStart, helperEnd)
+        } else {
+            block
+        }
         assertTrue(
-            "Pre-morph capture handler must call runGuardedCapturePassOrNull",
-            block.contains("runGuardedCapturePassOrNull")
+            "Pre-morph capture handler must call runGuardedCapturePassOrNull (directly or via shared acquireAndPublishLiveFrame)",
+            helperBlock.contains("runGuardedCapturePassOrNull")
         )
         assertFalse(
             "Pre-morph capture must never hardcode capturedWhileIdle = true",
-            block.contains("capturedWhileIdle = true")
+            block.contains("capturedWhileIdle = true") || helperBlock.contains("capturedWhileIdle = true")
         )
-        assertTrue(block.contains("capturedWhileIdle = stillIdle"))
+        assertTrue(helperBlock.contains("capturedWhileIdle = stillIdle"))
     }
 
     @Test

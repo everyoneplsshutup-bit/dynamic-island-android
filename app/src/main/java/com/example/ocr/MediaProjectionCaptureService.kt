@@ -24,7 +24,9 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.MediaStore
+import android.util.Log
 import android.view.WindowManager
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
@@ -50,8 +52,10 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Handles both:
@@ -66,32 +70,46 @@ class MediaProjectionCaptureService : Service() {
         const val ACTION_STOP_RECORDING = "com.example.action.STOP_SCREEN_RECORDING"
         const val ACTION_STOP_LIVE_BACKDROP = "com.example.action.STOP_LIVE_BACKDROP"
         private const val NOTIF_ID = 3042
+        const val LIVE_BACKDROP_LOOP_TAG = "LiveBackdropLoop"
         const val IDLE_WAIT_TIMEOUT_MS = 8_000L
         const val SINGLE_FRAME_TIMEOUT_MS = 3_000L
         const val BACKDROP_TEARDOWN_TIMEOUT_MS = 1_000L
+        /** Bounded event-driven wait for a post-hide live frame (>= 1000 ms, replaces 83 ms polling window). */
+        const val LIVE_FRAME_WAIT_TIMEOUT_MS = 1_000L
+        /** Minimum post-hide settle floor (>= 3 vsyncs) before accepting a frame as pill-free. */
+        const val LIVE_FRAME_POST_HIDE_MIN_SETTLE_MS = 55L
         const val SCREENSHOT_FAILED_BANNER = "Screenshot failed, try again"
 
         private val _isActivelyCapturingBackdrop = MutableStateFlow(false)
         val isActivelyCapturingBackdrop: StateFlow<Boolean> = _isActivelyCapturingBackdrop.asStateFlow()
 
         /**
+         * Returns the FIRST failed [isSafeIdleCaptureState] condition name for diagnostics, or
+         * null when pure-IDLE capture is safe.
+         */
+        fun firstUnsafeIdleCaptureReason(state: IslandState, settings: IslandSettings): String? = when {
+            state.mode != IslandMode.IDLE -> "mode=${state.mode}"
+            state.isDeviceLocked -> "deviceLocked"
+            state.isLandscapeHidden -> "landscapeHidden"
+            state.isFlashlightCardOpen -> "flashlightCardOpen"
+            state.approvalPrompt != null -> "approvalPrompt"
+            state.ocrSelection != null -> "ocrSelection"
+            state.isCalibrationPreview -> "calibrationPreview"
+            !settings.islandEnabled -> "islandDisabled"
+            settings.solidFallback -> "solidFallback"
+            settings.reduceGlass -> "reduceGlass"
+            settings.pillStyle != PillStyle.LIQUID_GLASS && settings.pillStyle != PillStyle.BLACK ->
+                "pillStyle=${settings.pillStyle}"
+            else -> null
+        }
+
+        /**
          * Live MediaProjection backdrop capture may run ONLY when the island is purely IDLE
          * (small pill only, no expanded/medium/line/compact panel, card, or prompt open).
          * When any panel opens, capture must stop immediately so the panel never self-captures.
          */
-        fun isSafeIdleCaptureState(state: IslandState, settings: IslandSettings): Boolean {
-            return state.mode == IslandMode.IDLE &&
-                !state.isDeviceLocked &&
-                !state.isLandscapeHidden &&
-                !state.isFlashlightCardOpen &&
-                state.approvalPrompt == null &&
-                state.ocrSelection == null &&
-                !state.isCalibrationPreview &&
-                settings.islandEnabled &&
-                !settings.solidFallback &&
-                !settings.reduceGlass &&
-                (settings.pillStyle == PillStyle.LIQUID_GLASS || settings.pillStyle == PillStyle.BLACK)
-        }
+        fun isSafeIdleCaptureState(state: IslandState, settings: IslandSettings): Boolean =
+            firstUnsafeIdleCaptureReason(state, settings) == null
 
         /** Continuous pure-IDLE debounce before auto-prompting for live-backdrop consent once. */
         const val LIVE_BACKDROP_CONSENT_IDLE_DEBOUNCE_MS = 3_000L
@@ -148,11 +166,26 @@ class MediaProjectionCaptureService : Service() {
     private var outputUri: Uri? = null
     private var outputPfd: ParcelFileDescriptor? = null
 
+    // Follow-up #18.2 §1b: Event-driven listener generation tracking (listener records arrivals; loop acquires).
+    private val liveFrameGeneration = AtomicLong(0L)
+    @Volatile
+    private var liveFrameAvailableAtMs: Long = 0L
+    private val liveFrameSignal = MutableStateFlow(0L)
+    private val firstLiveFrameAcquired = AtomicBoolean(false)
+    private val liveFramesPublishedCount = AtomicLong(0L)
+
+    // Follow-up #18.2 §2: Most recent proven MediaProjection grant (in-memory only) for snap auto-resume.
+    private var storedGrantResultCode: Int = Activity.RESULT_CANCELED
+    private var storedGrantData: Intent? = null
+
     @VisibleForTesting
     internal var singleFrameTimeoutMsForTest: Long = SINGLE_FRAME_TIMEOUT_MS
 
     @VisibleForTesting
     internal var singleFrameStartDelayMsForTest: Long = 180L
+
+    @VisibleForTesting
+    internal var liveFrameWaitTimeoutMsForTest: Long = LIVE_FRAME_WAIT_TIMEOUT_MS
 
     @VisibleForTesting
     internal var allowNullVirtualDisplayForTimeoutTest: Boolean = false
@@ -165,6 +198,42 @@ class MediaProjectionCaptureService : Service() {
 
     @VisibleForTesting
     internal var backdropResumeCallbackForTest: (() -> Unit)? = null
+
+    @VisibleForTesting
+    internal var liveBackdropResumeStarterForTest: ((Int, Intent) -> Boolean)? = null
+
+    @VisibleForTesting
+    internal fun setStoredProjectionGrantForTest(resultCode: Int, data: Intent) {
+        storedGrantResultCode = resultCode
+        storedGrantData = Intent(data)
+    }
+
+    @VisibleForTesting
+    internal fun notifyLiveFrameAvailableForTest(atMs: Long = SystemClock.elapsedRealtime()) {
+        liveFrameAvailableAtMs = atMs
+        val gen = liveFrameGeneration.incrementAndGet()
+        liveFrameSignal.value = gen
+    }
+
+    @VisibleForTesting
+    internal suspend fun awaitAndCopyPostHideFrameForTest(
+        manager: LiveBackdropManager,
+        timeoutMs: Long = liveFrameWaitTimeoutMsForTest,
+        minSettleMs: Long = LIVE_FRAME_POST_HIDE_MIN_SETTLE_MS,
+        clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+        isStillSafeIdle: () -> Boolean = { true },
+        onAcquireFrame: suspend () -> Bitmap?
+    ): Bitmap? = manager.runGuardedCapturePassOrNull {
+        awaitGenerationAndAcquire(
+            timeoutMs = timeoutMs,
+            minSettleMs = minSettleMs,
+            source = "test",
+            clockMs = clockMs,
+            isStillSafeIdle = isStillSafeIdle,
+            unsafeReason = { "test-unsafe" },
+            acquireAndCopy = onAcquireFrame
+        )
+    }
 
     @VisibleForTesting
     internal fun activeModeForTest(): String = activeMode
@@ -264,14 +333,20 @@ class MediaProjectionCaptureService : Service() {
         mode: String,
         bounds: Rect?,
         tapX: Int,
-        tapY: Int
-    ) {
+        tapY: Int,
+        stopOnNullProjection: Boolean = true
+    ): Boolean {
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         val mp = mgr?.getMediaProjection(resultCode, data)
         if (mp == null) {
-            cleanupAndStop()
-            return
+            if (stopOnNullProjection) {
+                cleanupAndStop()
+            }
+            return false
         }
+        // §2-1: Store the freshest proven-working grant in memory for auto-resume after Shelf Snap.
+        storedGrantResultCode = resultCode
+        storedGrantData = Intent(data)
         projection = mp
 
         when (mode) {
@@ -279,6 +354,7 @@ class MediaProjectionCaptureService : Service() {
             MediaProjectionPromptActivity.MODE_LIVE_BACKDROP -> startLiveBackdropCapture(mp)
             else -> captureSingleFrame(mp, mode, bounds, tapX, tapY)
         }
+        return true
     }
 
     private fun hasMinimumRecordingSpace(): Boolean {
@@ -528,11 +604,83 @@ class MediaProjectionCaptureService : Service() {
         runCatching { mp?.stop() }
     }
 
-    private fun notifyBackdropResumableIfInterrupted() {
-        if (!backdropInterruptedBySingleFrame) return
+    /**
+     * Follow-up #18.2 §2: If a single-frame snap interrupted an active live-backdrop session,
+     * releases the snap's resources and restarts [MediaProjectionPromptActivity.MODE_LIVE_BACKDROP]
+     * using the most recent in-memory MediaProjection grant without showing a new consent prompt.
+     *
+     * @return true if the live session resumed (caller MUST NOT call [cleanupAndStop] / stopSelf),
+     *   false if no resume occurred or restart failed (caller should proceed with [cleanupAndStop]).
+     */
+    private fun notifyBackdropResumableIfInterrupted(): Boolean {
+        if (!backdropInterruptedBySingleFrame) return false
         backdropInterruptedBySingleFrame = false
-        (applicationContext as? DynamicIslandApp)?.liveBackdropManager?.onPanelClosed()
+        val app = applicationContext as? DynamicIslandApp
+        app?.liveBackdropManager?.onPanelClosed()
         backdropResumeCallbackForTest?.invoke()
+
+        val declined = app?.settingsRepository?.settingsState?.value?.liveBackdropDeclined == true
+        if (declined) {
+            Log.d(LIVE_BACKDROP_LOOP_TAG, "live-resume-failed reason=consent-declined")
+            return false
+        }
+        val grantCode = storedGrantResultCode
+        val grantData = storedGrantData
+        if (grantCode != Activity.RESULT_OK || grantData == null) {
+            Log.d(LIVE_BACKDROP_LOOP_TAG, "live-resume-failed reason=no-stored-grant")
+            return false
+        }
+
+        // Load-bearing ordering: tear down snap VirtualDisplay/ImageReader/projection BEFORE restarting live.
+        releaseSingleFrameResources()
+        releaseCurrentProjectionOnly()
+        activeMode = MediaProjectionPromptActivity.MODE_LIVE_BACKDROP
+
+        val testStarter = liveBackdropResumeStarterForTest
+        val resumed = if (testStarter != null) {
+            testStarter.invoke(grantCode, grantData)
+        } else {
+            runCatching {
+                val liveNotif = buildNotification(isRecording = false, isLiveBackdrop = true)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIF_ID,
+                        liveNotif,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    )
+                } else {
+                    startForeground(NOTIF_ID, liveNotif)
+                }
+            }
+            startProjectionForMode(
+                resultCode = grantCode,
+                data = grantData,
+                mode = MediaProjectionPromptActivity.MODE_LIVE_BACKDROP,
+                bounds = null,
+                tapX = -1,
+                tapY = -1,
+                stopOnNullProjection = false
+            )
+        }
+
+        return if (resumed) {
+            Log.d(LIVE_BACKDROP_LOOP_TAG, "live-resume status=started mode=${MediaProjectionPromptActivity.MODE_LIVE_BACKDROP}")
+            true
+        } else {
+            activeMode = ""
+            app?.liveBackdropManager?.onProjectionSessionStopped(
+                "Blur-only fallback active (switched to single-frame capture)"
+            )
+            Log.d(LIVE_BACKDROP_LOOP_TAG, "live-resume-failed reason=getMediaProjection-returned-null")
+            false
+        }
+    }
+
+    private fun finishSingleFrameOrResumeBackdrop() {
+        if (!notifyBackdropResumableIfInterrupted()) {
+            cleanupAndStop()
+        }
     }
 
     private fun captureSingleFrame(
@@ -558,8 +706,7 @@ class MediaProjectionCaptureService : Service() {
         val callback = object : MediaProjection.Callback() {
             override fun onStop() {
                 if (completed.compareAndSet(false, true)) {
-                    notifyBackdropResumableIfInterrupted()
-                    cleanupAndStop()
+                    finishSingleFrameOrResumeBackdrop()
                 }
             }
         }
@@ -575,8 +722,7 @@ class MediaProjectionCaptureService : Service() {
                 val app = applicationContext as? DynamicIslandApp
                 app?.soundManager?.playError()
                 app?.islandController?.showTransientBanner(SCREENSHOT_FAILED_BANNER)
-                notifyBackdropResumableIfInterrupted()
-                cleanupAndStop()
+                finishSingleFrameOrResumeBackdrop()
             }
         }
 
@@ -603,8 +749,7 @@ class MediaProjectionCaptureService : Service() {
                     val app = applicationContext as? DynamicIslandApp
                     app?.soundManager?.playError()
                     app?.islandController?.showTransientBanner(SCREENSHOT_FAILED_BANNER)
-                    notifyBackdropResumableIfInterrupted()
-                    cleanupAndStop()
+                    finishSingleFrameOrResumeBackdrop()
                 }
                 return@Runnable
             }
@@ -634,8 +779,7 @@ class MediaProjectionCaptureService : Service() {
                         val app = applicationContext as? DynamicIslandApp
                         app?.soundManager?.playError()
                         app?.islandController?.showTransientBanner(SCREENSHOT_FAILED_BANNER)
-                        notifyBackdropResumableIfInterrupted()
-                        cleanupAndStop()
+                        finishSingleFrameOrResumeBackdrop()
                     }
                 }
             }, bgHandler)
@@ -678,9 +822,188 @@ class MediaProjectionCaptureService : Service() {
                     if (!frame.isRecycled) frame.recycle()
                 }
             } finally {
-                notifyBackdropResumableIfInterrupted()
-                cleanupAndStop()
+                finishSingleFrameOrResumeBackdrop()
             }
+        }
+    }
+
+    /**
+     * Follow-up #18.2 §1b: Waits for [liveFrameGeneration] to advance after the overlay is hidden,
+     * keeping [minSettleMs] (55 ms) as a minimum floor and [timeoutMs] (1000 ms) as the ceiling.
+     * Frames arriving earlier than [minSettleMs] after hide are skipped without polling/draining.
+     */
+    private suspend fun awaitGenerationAndAcquire(
+        timeoutMs: Long,
+        minSettleMs: Long,
+        source: String,
+        clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+        isStillSafeIdle: () -> Boolean,
+        unsafeReason: () -> String,
+        acquireAndCopy: suspend () -> Bitmap?
+    ): Bitmap? {
+        val hideStartedAtMs = clockMs()
+        var lastSeenGen = liveFrameGeneration.get()
+        val deadlineMs = hideStartedAtMs + timeoutMs.coerceAtLeast(1L)
+
+        while (true) {
+            val remainingMs = deadlineMs - clockMs()
+            if (remainingMs <= 0L) {
+                val waitedMs = (clockMs() - hideStartedAtMs).coerceAtLeast(0L)
+                Log.d(
+                    LIVE_BACKDROP_LOOP_TAG,
+                    "no-frame-timeout waitMs=$waitedMs timeoutMs=$timeoutMs source=$source"
+                )
+                Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=no-frame-in-window source=$source")
+                return null
+            }
+
+            val arrivedGen = withTimeoutOrNull(remainingMs) {
+                liveFrameSignal.first { it > lastSeenGen }
+            }
+            if (arrivedGen == null) {
+                val waitedMs = (clockMs() - hideStartedAtMs).coerceAtLeast(0L)
+                Log.d(
+                    LIVE_BACKDROP_LOOP_TAG,
+                    "no-frame-timeout waitMs=$waitedMs timeoutMs=$timeoutMs source=$source"
+                )
+                Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=no-frame-in-window source=$source")
+                return null
+            }
+
+            if (!isStillSafeIdle()) {
+                Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=gate-closed:${unsafeReason()} source=$source")
+                return null
+            }
+
+            val frameAtMs = liveFrameAvailableAtMs.takeIf { it > 0L } ?: clockMs()
+            val sinceHideMs = (frameAtMs - hideStartedAtMs).coerceAtLeast(0L)
+            if (sinceHideMs < minSettleMs) {
+                // Early frame before >=3 vsyncs post-hide settle floor: ignore and keep waiting.
+                lastSeenGen = arrivedGen
+                continue
+            }
+
+            if (firstLiveFrameAcquired.compareAndSet(false, true)) {
+                Log.d(
+                    LIVE_BACKDROP_LOOP_TAG,
+                    "first-frame-acquired waitMs=$sinceHideMs gen=$arrivedGen source=$source"
+                )
+            }
+            return acquireAndCopy()
+        }
+    }
+
+    /**
+     * Shared guarded acquisition primitive used by BOTH the live loop and the pre-morph handler.
+     * Hides overlay -> waits for post-hide generation bump -> acquires latest image -> copies off
+     * main thread -> restores overlay in finally -> publishes if still purely IDLE.
+     */
+    private suspend fun acquireAndPublishLiveFrame(
+        app: DynamicIslandApp,
+        reader: ImageReader,
+        downW: Int,
+        downH: Int,
+        screenW: Int,
+        screenH: Int,
+        source: String
+    ): Boolean {
+        if (app.liveBackdropManager.isWithinPostCloseGrace()) {
+            Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=grace-active source=$source")
+            return false
+        }
+
+        val frameBmp = app.liveBackdropManager.runGuardedCapturePassOrNull {
+            awaitGenerationAndAcquire(
+                timeoutMs = liveFrameWaitTimeoutMsForTest,
+                minSettleMs = LIVE_FRAME_POST_HIDE_MIN_SETTLE_MS,
+                source = source,
+                isStillSafeIdle = {
+                    isSafeIdleCaptureState(
+                        app.islandController.state.value,
+                        app.settingsRepository.settingsState.value
+                    )
+                },
+                unsafeReason = {
+                    firstUnsafeIdleCaptureReason(
+                        app.islandController.state.value,
+                        app.settingsRepository.settingsState.value
+                    ) ?: "unknown"
+                },
+                acquireAndCopy = {
+                    val image = runCatching { reader.acquireLatestImage() }.getOrNull()
+                    if (image == null) {
+                        Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=no-frame-in-window source=$source")
+                        null
+                    } else {
+                        try {
+                            val t0 = SystemClock.elapsedRealtime()
+                            val copyResult = runCatching {
+                                withContext(Dispatchers.Default) {
+                                    copyImageToBitmap(image, downW, downH)
+                                }
+                            }
+                            val elapsed = SystemClock.elapsedRealtime() - t0
+                            app.liveBackdropManager.recordFrameCopyDurationMs(elapsed)
+                            val copied = copyResult.getOrNull()
+                            if (copied != null) {
+                                Log.d(
+                                    LIVE_BACKDROP_LOOP_TAG,
+                                    "copy-ok size=${copied.width}x${copied.height} copyMs=$elapsed source=$source"
+                                )
+                            } else {
+                                val errName = copyResult.exceptionOrNull()?.javaClass?.simpleName ?: "null-bitmap"
+                                Log.d(
+                                    LIVE_BACKDROP_LOOP_TAG,
+                                    "copy-failed:$errName copyMs=$elapsed source=$source"
+                                )
+                            }
+                            copied
+                        } finally {
+                            runCatching { image.close() }
+                        }
+                    }
+                }
+            )
+        }
+
+        if (frameBmp != null) {
+            val stillIdle = isSafeIdleCaptureState(
+                app.islandController.state.value,
+                app.settingsRepository.settingsState.value
+            )
+            val wasFrozen = app.liveBackdropManager.snapshot.value.isFrozenForOpenPanel
+            if (!stillIdle) {
+                Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=non-idle-at-publish source=$source")
+            }
+            val published = app.liveBackdropManager.publishCapturedFrame(
+                bitmap = frameBmp,
+                screenWidthPx = screenW,
+                screenHeightPx = screenH,
+                capturedWhileIdle = stillIdle
+            )
+            val postSnap = app.liveBackdropManager.snapshot.value
+            when {
+                published && !postSnap.isUniformBlack && postSnap.bitmap != null -> {
+                    val count = liveFramesPublishedCount.incrementAndGet()
+                    Log.d(
+                        LIVE_BACKDROP_LOOP_TAG,
+                        "frame-published count=$count size=${postSnap.downscaleWidthPx}x${postSnap.downscaleHeightPx} hash=${postSnap.sparseHash} source=$source"
+                    )
+                }
+                postSnap.isUniformBlack -> {
+                    Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=uniform-black source=$source")
+                }
+                stillIdle && wasFrozen -> {
+                    Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=frozen source=$source")
+                }
+            }
+            if (!stillIdle) {
+                app.liveBackdropManager.onPanelOpened()
+            }
+            return published
+        } else {
+            app.liveBackdropManager.evaluateStaleness()
+            return false
         }
     }
 
@@ -709,10 +1032,16 @@ class MediaProjectionCaptureService : Service() {
         val downH = (screenH / adaptiveScale).toInt().coerceAtLeast(2)
         val densityDpi = dm.densityDpi
 
+        liveFrameGeneration.set(0L)
+        liveFrameAvailableAtMs = 0L
+        liveFrameSignal.value = 0L
+        firstLiveFrameAcquired.set(false)
+        liveFramesPublishedCount.set(0L)
+
         val reader = ImageReader.newInstance(downW, downH, PixelFormat.RGBA_8888, 2)
         imageReader = reader
 
-        val mainHandler = Handler(Looper.getMainLooper())
+        val bgHandler = ensureCaptureHandler()
         val callback = object : MediaProjection.Callback() {
             override fun onStop() {
                 stopLiveBackdropCapture("Blur-only fallback active (capture stopped by system/lock)")
@@ -730,7 +1059,7 @@ class MediaProjectionCaptureService : Service() {
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 reader.surface,
                 null,
-                mainHandler
+                bgHandler
             )
         }.getOrNull()
 
@@ -740,44 +1069,43 @@ class MediaProjectionCaptureService : Service() {
             return
         }
 
+        Log.d(
+            LIVE_BACKDROP_LOOP_TAG,
+            "virtual-display-created size=${downW}x${downH} densityDpi=$densityDpi"
+        )
+
+        // §1b-1/2: Register listener once on background capture handler; records generation bumps only (never acquires).
+        reader.setOnImageAvailableListener({
+            liveFrameAvailableAtMs = SystemClock.elapsedRealtime()
+            val gen = liveFrameGeneration.incrementAndGet()
+            liveFrameSignal.value = gen
+        }, bgHandler)
+
         app.liveBackdropManager.onProjectionSessionStarted()
+        Log.d(
+            LIVE_BACKDROP_LOOP_TAG,
+            "session-started size=${downW}x${downH} screen=${screenW}x${screenH} densityDpi=$densityDpi"
+        )
+
         app.liveBackdropManager.registerPreMorphCaptureHandler {
             val activeReader = imageReader ?: return@registerPreMorphCaptureHandler
             val currentSettings = app.settingsRepository.settingsState.value
             val initialIslandState = app.islandController.state.value
-            if (!isSafeIdleCaptureState(initialIslandState, currentSettings)) return@registerPreMorphCaptureHandler
+            val unsafe = firstUnsafeIdleCaptureReason(initialIslandState, currentSettings)
+            if (unsafe != null) {
+                Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=gate-closed:$unsafe source=pre-morph")
+                return@registerPreMorphCaptureHandler
+            }
             scope.launch {
-                val frameBmp = app.liveBackdropManager.runGuardedCapturePassOrNull {
-                    runCatching { activeReader.acquireLatestImage()?.close() }
-                    delay(55L)
-                    if (!isSafeIdleCaptureState(app.islandController.state.value, app.settingsRepository.settingsState.value)) {
-                        return@runGuardedCapturePassOrNull null
-                    }
-                    val latest = runCatching { activeReader.acquireLatestImage() }.getOrNull()
-                        ?: return@runGuardedCapturePassOrNull null
-                    try {
-                        val t0 = android.os.SystemClock.elapsedRealtime()
-                        val copied = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                            copyImageToBitmap(latest, downW, downH)
-                        }
-                        app.liveBackdropManager.recordFrameCopyDurationMs(android.os.SystemClock.elapsedRealtime() - t0)
-                        copied
-                    } finally {
-                        runCatching { latest.close() }
-                    }
-                }
-                if (frameBmp != null) {
-                    val stillIdle = isSafeIdleCaptureState(
-                        app.islandController.state.value,
-                        app.settingsRepository.settingsState.value
-                    )
-                    app.liveBackdropManager.publishCapturedFrame(
-                        bitmap = frameBmp,
-                        screenWidthPx = screenW,
-                        screenHeightPx = screenH,
-                        capturedWhileIdle = stillIdle
-                    )
-                }
+                acquireAndPublishLiveFrame(
+                    app = app,
+                    reader = activeReader,
+                    downW = downW,
+                    downH = downH,
+                    screenW = screenW,
+                    screenH = screenH,
+                    source = "pre-morph"
+                )
             }
         }
         liveBackdropJob?.cancel()
@@ -791,9 +1119,10 @@ class MediaProjectionCaptureService : Service() {
             try {
                 while (isActive && projection === mp) {
                     val islandState = app.islandController.state.value
-                    val shouldCaptureIdle = isSafeIdleCaptureState(islandState, latestSettings)
+                    val unsafeReason = firstUnsafeIdleCaptureReason(islandState, latestSettings)
 
-                    if (!shouldCaptureIdle) {
+                    if (unsafeReason != null) {
+                        Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=gate-closed:$unsafeReason source=loop")
                         _isActivelyCapturingBackdrop.value = false
                         wasCapturing = false
                         val hasOpenPanel = islandState.mode == IslandMode.LINE ||
@@ -808,8 +1137,7 @@ class MediaProjectionCaptureService : Service() {
                             hasOpenPanel -> app.liveBackdropManager.onPanelOpened()
                             isCompactOrSplit -> app.liveBackdropManager.onCompactEntered()
                         }
-                        // Stop capturing completely while any panel is open; bounded wait until IDLE
-                        runCatching { reader.acquireLatestImage()?.close() }
+                        // Stop capturing completely while any panel is open; bounded wait until IDLE (no drain).
                         val becameIdle = withTimeoutOrNull(IDLE_WAIT_TIMEOUT_MS) {
                             combine(
                                 app.islandController.state,
@@ -825,12 +1153,12 @@ class MediaProjectionCaptureService : Service() {
                         returningFromOpen = true
                         app.liveBackdropManager.onPanelClosed()
                         // Allow panel collapse animation + deferred relayout to finish before any idle capture
-                        android.util.Log.d(
+                        Log.d(
                             "IslandCloseFlash",
                             "postCloseGraceStart delayMs=${LiveBackdropManager.POST_CLOSE_CAPTURE_GRACE_MS} style=${latestSettings.pillStyle}"
                         )
                         delay(LiveBackdropManager.POST_CLOSE_CAPTURE_GRACE_MS)
-                        android.util.Log.d(
+                        Log.d(
                             "IslandCloseFlash",
                             "postCloseGraceEnd resumingIdleCapture style=${latestSettings.pillStyle}"
                         )
@@ -842,57 +1170,21 @@ class MediaProjectionCaptureService : Service() {
                         _isActivelyCapturingBackdrop.value = true
                         if (returningFromOpen) {
                             returningFromOpen = false
-                            android.util.Log.d("IslandCloseFlash", "postCloseFirstIdleCapturePass")
+                            Log.d("IslandCloseFlash", "postCloseFirstIdleCapturePass")
                         }
                     } else {
                         app.liveBackdropManager.evaluateStaleness()
                     }
 
-                    val frameBmp = app.liveBackdropManager.runGuardedCapturePassOrNull {
-                        // Drain queued pre-hide frame, wait >=3 vsyncs after content alpha=0 so pill is never captured
-                        runCatching { reader.acquireLatestImage()?.close() }
-                        delay(55L)
-                        if (!isSafeIdleCaptureState(app.islandController.state.value, latestSettings)) {
-                            return@runGuardedCapturePassOrNull null
-                        }
-                        var image = runCatching { reader.acquireLatestImage() }.getOrNull()
-                        if (image == null) {
-                            delay(28L)
-                            if (isSafeIdleCaptureState(app.islandController.state.value, latestSettings)) {
-                                image = runCatching { reader.acquireLatestImage() }.getOrNull()
-                            }
-                        }
-                        if (image != null) {
-                            try {
-                                val t0 = android.os.SystemClock.elapsedRealtime()
-                                val copied = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                                    copyImageToBitmap(image, downW, downH)
-                                }
-                                val elapsed = android.os.SystemClock.elapsedRealtime() - t0
-                                app.liveBackdropManager.recordFrameCopyDurationMs(elapsed)
-                                copied
-                            } finally {
-                                runCatching { image.close() }
-                            }
-                        } else {
-                            null
-                        }
-                    }
-
-                    if (frameBmp != null) {
-                        val stillIdle = isSafeIdleCaptureState(app.islandController.state.value, latestSettings)
-                        app.liveBackdropManager.publishCapturedFrame(
-                            bitmap = frameBmp,
-                            screenWidthPx = screenW,
-                            screenHeightPx = screenH,
-                            capturedWhileIdle = stillIdle
-                        )
-                        if (!stillIdle) {
-                            app.liveBackdropManager.onPanelOpened()
-                        }
-                    } else {
-                        app.liveBackdropManager.evaluateStaleness()
-                    }
+                    acquireAndPublishLiveFrame(
+                        app = app,
+                        reader = reader,
+                        downW = downW,
+                        downH = downH,
+                        screenW = screenW,
+                        screenH = screenH,
+                        source = "loop"
+                    )
 
                     delay(380L)
                 }
