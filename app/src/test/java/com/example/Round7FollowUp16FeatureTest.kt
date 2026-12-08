@@ -228,9 +228,14 @@ class Round7FollowUp16FeatureTest {
             val drawnGapDp = (bubbleLeftPx - primaryRightPx) / density
             val rightmostPx = maxOf(rowRightPx, bubbleRightPx)
 
+            // Follow-up #17 §2: 858 px retired (assumed 360 dp @ 3.0 with 74 dp clearance).
+            // With SPLIT_CLEARANCE_SAFETY_INSET_DP = 2f (76 dp effective clearance), the
+            // 360 dp @ 3.0 line is (360 - 76) * 3 = 852 px. See Round7FollowUp17FeatureTest
+            // for density-correct coverage of 392.73 dp @ 2.75 and 411.43 dp @ 2.625.
+            val maxRightPx = (screenWidthDp - 76f) * density // 852 px on 360 dp @ 3.0
             assertTrue(
-                "At len=$len: rightmost drawn pixel ($rightmostPx px) must be <= 858.5 px",
-                rightmostPx <= 858.5f
+                "At len=$len: rightmost drawn pixel ($rightmostPx px) must be <= $maxRightPx px (76 dp line)",
+                rightmostPx <= maxRightPx + 0.5f
             )
             assertTrue(
                 "At len=$len: drawn primary width ($drawnPrimaryDp dp) must be <= clamped (${layout.clampedPrimaryWidthDp} dp)",
@@ -256,14 +261,16 @@ class Round7FollowUp16FeatureTest {
             companionCount = 1,
             anchorCenterXDp = 184f
         )
+        // Follow-up #17 §1/§2: effective clearance is 74 + 2 = 76 dp -> 200 dp off-center (+4 dp),
+        // 208 dp centered on the synthetic 360 dp config.
         assertTrue(
-            "Off-center (+4dp) maxAllowedRowWidthDp (${offCenter.maxAllowedRowWidthDp}) must be <= 204dp",
-            offCenter.maxAllowedRowWidthDp <= 204.01f
+            "Off-center (+4dp) maxAllowedRowWidthDp (${offCenter.maxAllowedRowWidthDp}) must be <= 200dp",
+            offCenter.maxAllowedRowWidthDp <= 200.01f
         )
-        assertEquals(204f, offCenter.maxAllowedRowWidthDp, 0.01f)
+        assertEquals(200f, offCenter.maxAllowedRowWidthDp, 0.01f)
         assertTrue(
-            "Off-center totalRowWidthDp (${offCenter.totalRowWidthDp}) must be <= 204dp",
-            offCenter.totalRowWidthDp <= 204.01f
+            "Off-center totalRowWidthDp (${offCenter.totalRowWidthDp}) must be <= 200dp",
+            offCenter.totalRowWidthDp <= 200.01f
         )
 
         val centered = computeConstrainedSplitLayout(
@@ -273,8 +280,8 @@ class Round7FollowUp16FeatureTest {
             companionCount = 1,
             anchorCenterXDp = 180f
         )
-        assertEquals(212f, centered.maxAllowedRowWidthDp, 0.01f)
-        assertTrue(centered.totalRowWidthDp <= 212.01f)
+        assertEquals(208f, centered.maxAllowedRowWidthDp, 0.01f)
+        assertTrue(centered.totalRowWidthDp <= 208.01f)
 
         composeRule.setContent {
             SplitSecondaryBubble(
@@ -395,7 +402,10 @@ class Round7FollowUp16FeatureTest {
         val density = 3f
         val screenWidthDp = 360f
         val zone = offCenterZone360(4f)
-        val maxRow = 204f
+        // Follow-up #17 §1/§2: 76 dp effective clearance on 360 dp @ 3.0 (+4 dp anchor offset)
+        // gives maxRow = 200 dp and right edge <= (360 - 76) * 3 = 852 px (retiring 858/859 px).
+        val maxRow = 200f
+        val maxRightPx = ((screenWidthDp - 76f) * density).toInt() // 852 px
 
         val music = IslandActivity.Music(
             packageName = "com.example.music",
@@ -463,8 +473,8 @@ class Round7FollowUp16FeatureTest {
                     widthDp >= expectedSplit.totalRowWidthDp - 0.5f
                 )
                 assertTrue(
-                    "$label SPLIT len=$len: rect.right (${rect.right} px) must be <= 858 px",
-                    rect.right <= 859
+                    "$label SPLIT len=$len: rect.right (${rect.right} px) must be <= $maxRightPx px (76 dp line)",
+                    rect.right <= maxRightPx + 1
                 )
             }
         }

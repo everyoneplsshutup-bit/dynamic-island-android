@@ -2823,6 +2823,9 @@ internal fun SplitSecondaryBubble(
     sizeDp: Float = 37f,
     onClick: () -> Unit
 ) {
+    val hasBadge = companionCount >= 1
+    val badgeSizeDp = if (sizeDp <= 33f) 11f else 13f
+    val badgeFontSp = if (sizeDp <= 33f) 7.5.sp else 8.5.sp
     Box(modifier = Modifier.clickable(onClick = onClick).testTag("split_companion_bubble")) {
         Box(
             modifier = Modifier
@@ -2843,24 +2846,35 @@ internal fun SplitSecondaryBubble(
                 is IslandActivity.Timer -> {
                     val bubbleText = formatSplitBubbleTimer(activity.remainingMs)
                     val bubbleFontSp = when {
+                        sizeDp <= 33f && bubbleText.length >= 4 -> 8.5.sp
                         bubbleText.length >= 5 -> 9.sp
                         bubbleText.length >= 4 -> 10.sp
                         else -> 11.sp
                     }
-                    Text(
-                        text = bubbleText,
-                        style = TextStyle(
-                            color = accentColor,
-                            fontSize = bubbleFontSp,
-                            fontWeight = FontWeight.Bold,
-                            fontFeatureSettings = "tnum",
-                            letterSpacing = if (bubbleText.length >= 5) (-0.4).sp else 0.sp
-                        ),
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Visible,
-                        modifier = Modifier.testTag("split_bubble_timer_text")
-                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(
+                                if (hasBadge) Modifier.padding(top = badgeSizeDp.dp, bottom = 2.dp) else Modifier
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = bubbleText,
+                            style = TextStyle(
+                                color = accentColor,
+                                fontSize = bubbleFontSp,
+                                lineHeight = bubbleFontSp,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum",
+                                letterSpacing = if (bubbleText.length >= 5) (-0.4).sp else 0.sp
+                            ),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Visible,
+                            modifier = Modifier.testTag("split_bubble_timer_text")
+                        )
+                    }
                 }
                 is IslandActivity.Music -> Icon(Icons.Filled.MusicNote, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
                 is IslandActivity.Charging -> Text("${activity.levelPercent}%", color = IslandColors.AccentGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
@@ -2881,11 +2895,11 @@ internal fun SplitSecondaryBubble(
                 else -> Icon(Icons.Filled.Notifications, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
             }
         }
-        if (companionCount >= 1) {
+        if (hasBadge) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .size(16.dp)
+                    .size(badgeSizeDp.dp)
                     .clip(CircleShape)
                     .background(accentColor)
                     .testTag("split_companion_badge"),
@@ -2894,8 +2908,11 @@ internal fun SplitSecondaryBubble(
                 Text(
                     text = "+$companionCount",
                     color = Color.Black,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold
+                    fontSize = badgeFontSp,
+                    lineHeight = badgeFontSp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
@@ -5940,6 +5957,12 @@ internal const val SPLIT_BUBBLE_INITIAL_SCALE = 0.88f
  * the bubble's own Box, so it adds 0 dp of drawn overhang beyond the bubble's right edge.
  */
 internal const val SPLIT_BADGE_OVERHANG_DP = 0f
+/**
+ * 2 dp safety inset added on top of [DeadZoneGeometry.STATUS_BAR_SIDE_CLEARANCE_DP] (74 dp)
+ * so the drawn SPLIT row sits strictly inside the 74 dp status-bar clearance line (effective
+ * **76 dp** per side) instead of landing on it with sub-pixel rounding.
+ */
+internal const val SPLIT_CLEARANCE_SAFETY_INSET_DP = 2f
 internal const val MEDIUM_HEADER_BADGE_TEXT_MAX_DP = 84f
 internal const val EXPANDED_HEADER_LIVE_CHIP_TEXT_MAX_DP = 88f
 
@@ -5955,18 +5978,36 @@ internal data class ConstrainedSplitLayout(
 }
 
 /**
- * §1/§3 Anchor-aware clamp constraining the SPLIT collapsed bar + companion bubble inside
- * the safe status-bar clearance (`STATUS_BAR_SIDE_CLEARANCE_DP = 74 dp` per side) relative
- * to the actual cutout anchor center [anchorCenterXDp] (defaulting to screen center when
- * omitted). Because the "+N" badge is drawn *inside* [SplitSecondaryBubble], no phantom
- * badge overhang is reserved or allowed to mask an off-center cutout.
+ * Anchor-aware clamp constraining the SPLIT collapsed bar + companion bubble strictly inside
+ * the device-independent status-bar side clearance rule in **dp**:
+ * `rightEdgeDp <= screenWidthDp - (74 dp + 2 dp safety inset)` (equivalently
+ * `totalRowWidthDp <= 2 * min(anchorCenterXDp - 76, screenWidthDp - 76 - anchorCenterXDp)`).
  *
- * **Deterministic SPLIT live-verification trigger (§9-3):**
+ * The former **858 px** rule is **retired** — it assumed density `3.0` on a `360 dp` viewport,
+ * which matches neither the emulator nor Alex's phone. Always express the rule in **dp** and
+ * convert to px with the session's actual `DisplayMetrics.density` (also printed in dp by
+ * `SplitBounds` logcat):
+ * - **Alex's Redmi Note 10 Pro**: `1080×2400`, 440 dpi, density `2.75`, viewport `392.73×872.73 dp`
+ *   (~`393×873 dp`), centred cutout `196.36 dp` (`540 px / 2.75`), hole `74×93 px ≈ 26.9×33.8 dp`,
+ *   74 dp line `876.5 px`, 76 dp line `871.0 px`, `maxRow = 240.73 dp`.
+ * - **Revyl emulator (#16 session)**: `1080×2400`, density `2.625`, viewport `411.43 dp`,
+ *   anchor `210.29 dp` (`552 px / 2.625`), 74 dp line `885.75 px`, 76 dp line `880.5 px`,
+ *   `maxRow = 250.29 dp`. (Note: Revyl session density can vary across runs — read density from
+ *   the device at the start of every session. COMPACT bar widths are `142 / 204 / 237 dp`;
+ *   chevron/clock insets are `13.5 / 14.9 dp` @ 2.75 and `14.1 / 15.6 dp` @ 2.625, both `>= 12 dp`.)
+ * - **Generic 360 dp @ 3.0** (synthetic test config only): anchor `184 dp` (+4 dp offset),
+ *   74 dp line `858 px`, 76 dp line `852 px`, `maxRow = 200 dp` (centred `180 dp` → `208 dp`).
+ *
+ * Because the "+N" badge is drawn *inside* [SplitSecondaryBubble] (`SPLIT_BADGE_OVERHANG_DP = 0f`),
+ * no phantom badge overhang is reserved or allowed to mask an off-center cutout.
+ *
+ * **Deterministic SPLIT live-verification trigger:**
  * 1. Start a live timer so the collapsed bar rests in `IslandMode.COMPACT`.
  * 2. Trigger **Shelf Snap** (posts the `"Saved to Shelf"` live alert with a 2 s dwell).
  * 3. Capture **burst screenshots within the 2 s dwell window**.
- * 4. Verify the mode entered `IslandMode.SPLIT` (timer companion bubble + alert primary)
- *    and that the alert auto-dismisses cleanly back to `IslandMode.COMPACT` after ~2 s.
+ * 4. Verify the mode entered `IslandMode.SPLIT` (timer companion bubble + alert primary),
+ *    read `SplitBounds` logcat in **dp**, and verify the alert auto-dismisses back to
+ *    `IslandMode.COMPACT` after ~2 s.
  */
 internal fun computeConstrainedSplitLayout(
     screenWidthDp: Float,
@@ -5976,8 +6017,10 @@ internal fun computeConstrainedSplitLayout(
     anchorCenterXDp: Float? = null
 ): ConstrainedSplitLayout {
     val effectiveAnchorX = anchorCenterXDp ?: (screenWidthDp / 2f)
-    val leftClear = effectiveAnchorX - DeadZoneGeometry.STATUS_BAR_SIDE_CLEARANCE_DP
-    val rightClear = screenWidthDp - DeadZoneGeometry.STATUS_BAR_SIDE_CLEARANCE_DP - effectiveAnchorX
+    val effectiveClearanceDp =
+        DeadZoneGeometry.STATUS_BAR_SIDE_CLEARANCE_DP + SPLIT_CLEARANCE_SAFETY_INSET_DP
+    val leftClear = effectiveAnchorX - effectiveClearanceDp
+    val rightClear = screenWidthDp - effectiveClearanceDp - effectiveAnchorX
     val maxRow = (2f * minOf(leftClear, rightClear)).coerceAtLeast(180f)
     if (!showCompanion) {
         return ConstrainedSplitLayout(
