@@ -109,9 +109,11 @@ class Round7FollowUp18Dot2FeatureTest {
         val primitiveIdx = src.indexOf("private suspend fun acquireAndPublishLiveFrame(")
         assertTrue("Shared acquireAndPublishLiveFrame primitive must exist", primitiveIdx > 0)
         val primitiveBody = src.substring(primitiveIdx, liveStartIdx)
+        val beforeHideIdx = primitiveBody.indexOf("runGuardedCapturePassOrNull")
+        assertTrue("runGuardedCapturePassOrNull must exist in acquireAndPublishLiveFrame", beforeHideIdx > 0)
         assertFalse(
-            "Shared primitive must NOT contain acquireLatestImage()?.close() drain",
-            primitiveBody.contains("acquireLatestImage()?.close()")
+            "Shared primitive must NOT contain a blind pass-start acquireLatestImage()?.close() drain before hide",
+            primitiveBody.substring(0, beforeHideIdx).contains("acquireLatestImage()?.close()")
         )
 
         // Both pre-morph handler and live loop must share acquireAndPublishLiveFrame
@@ -153,7 +155,7 @@ class Round7FollowUp18Dot2FeatureTest {
             src.contains("LIVE_FRAME_POST_HIDE_MIN_SETTLE_MS")
         )
         assertTrue(src.contains("private suspend fun awaitGenerationAndAcquire("))
-        assertTrue(src.contains("liveFrameSignal.first { it > lastSeenGen }"))
+        assertTrue(src.contains("liveFrameSignal.first { it > baselineGen }"))
 
         // Behavioural test at 120 Hz (floor 25 ms, grace 17 ms, deadline 42 ms):
         // frame 1 at 20 ms is held (< 25 ms), frame 2 at 30 ms supersedes it inside the grace window.
@@ -259,8 +261,8 @@ class Round7FollowUp18Dot2FeatureTest {
             "skip-reason=frozen",
             "copy-ok",
             "copy-failed:",
-            "live-resume",
-            "live-resume-failed"
+            "live-vd-dead",
+            "get-media-projection-failed"
         )
         requiredTokens.forEach { token ->
             assertTrue("Missing required LiveBackdropLoop log token: $token", src.contains(token))
@@ -291,34 +293,29 @@ class Round7FollowUp18Dot2FeatureTest {
 
     @Test
     fun `followUp18Dot2_4 single-frame snap auto-resumes live backdrop without new consent prompt`() {
-        // Source assertions: grant stored & resume called inside notifyBackdropResumableIfInterrupted
+        // Superseded in #18.5 §1c: instead of tearing down and resuming via stored grant (SecurityException
+        // on Android 14+), single-frame snaps use separate fields so the live session stays alive untouched.
         val src = mainSourceFile("java/com/example/ocr/MediaProjectionCaptureService.kt").readText()
-        val resumeIdx = src.indexOf("private fun notifyBackdropResumableIfInterrupted(): Boolean")
-        assertTrue("notifyBackdropResumableIfInterrupted must return Boolean", resumeIdx > 0)
-        val resumeEndIdx = src.indexOf("private fun captureSingleFrame(", resumeIdx)
-        val resumeBlock = src.substring(resumeIdx, resumeEndIdx)
-        assertTrue("Resume must release single-frame resources first", resumeBlock.contains("releaseSingleFrameResources()"))
-        assertTrue("Resume must release current projection before restart", resumeBlock.contains("releaseCurrentProjectionOnly()"))
-        assertTrue("Resume must restart MODE_LIVE_BACKDROP", resumeBlock.contains("mode = MediaProjectionPromptActivity.MODE_LIVE_BACKDROP"))
-        assertTrue("Resume must NOT call cleanupAndStop when resumed", resumeBlock.contains("if (!notifyBackdropResumableIfInterrupted())"))
+        val cleanupIdx = src.indexOf("private fun finishSingleFrameCleanup()")
+        assertTrue("finishSingleFrameCleanup must exist", cleanupIdx > 0)
+        val cleanupEndIdx = src.indexOf("private fun captureSingleFrame(", cleanupIdx)
+        val cleanupBlock = src.substring(cleanupIdx, cleanupEndIdx)
+        assertTrue("Snap cleanup must release single-frame resources", cleanupBlock.contains("releaseSingleFrameResources()"))
+        assertTrue("Snap cleanup must release snap projection only", cleanupBlock.contains("releaseSnapProjectionOnly()"))
+        assertTrue("Snap cleanup must keep live session running without stopSelf", cleanupBlock.contains("if (hadLiveSession)"))
 
-        // Behavioural verification via existing beginSingleFrameCaptureForTest seam
         val controller = Robolectric.buildService(MediaProjectionCaptureService::class.java).create()
         val service = controller.get()
         service.singleFrameTimeoutMsForTest = 50L
         service.singleFrameStartDelayMsForTest = 0L
         service.allowNullVirtualDisplayForTimeoutTest = true
 
-        val dummyGrant = Intent("com.example.TEST_MEDIA_PROJECTION_GRANT")
-        service.setStoredProjectionGrantForTest(Activity.RESULT_OK, dummyGrant)
+        val liveMp = org.robolectric.shadow.api.Shadow.newInstanceOf(android.media.projection.MediaProjection::class.java)
+        val liveReader = android.media.ImageReader.newInstance(16, 16, android.graphics.PixelFormat.RGBA_8888, 2)
+        service.attachLiveSessionForTest(liveMp, null, liveReader)
 
-        var resumedWithCode = -999
-        var resumedCount = 0
-        service.liveBackdropResumeStarterForTest = { code, _ ->
-            resumedWithCode = code
-            resumedCount++
-            true
-        }
+        var resumedSignalCount = 0
+        service.backdropResumeCallbackForTest = { resumedSignalCount++ }
 
         service.beginSingleFrameCaptureForTest(
             mp = null,
@@ -328,23 +325,24 @@ class Round7FollowUp18Dot2FeatureTest {
 
         val mainLooper = Shadows.shadowOf(Looper.getMainLooper())
         repeat(12) {
-            if (resumedCount > 0) return@repeat
+            if (resumedSignalCount > 0) return@repeat
             mainLooper.idleFor(Duration.ofMillis(20L))
         }
         mainLooper.idle()
 
-        assertEquals("Live backdrop must auto-resume once after snap finishes", 1, resumedCount)
-        assertEquals("Stored RESULT_OK grant must be reused", Activity.RESULT_OK, resumedWithCode)
+        assertEquals("Live backdrop must be notified once after snap finishes", 1, resumedSignalCount)
         assertEquals(
-            "activeMode must switch back to MODE_LIVE_BACKDROP without stopping the service",
+            "activeMode must remain MODE_LIVE_BACKDROP without stopping the service",
             MediaProjectionPromptActivity.MODE_LIVE_BACKDROP,
             service.activeModeForTest()
         )
+        assertTrue("Live projection must remain attached", service.liveProjectionForTest() === liveMp)
         assertFalse(
-            "Service must NOT call stopSelf() when live session resumed",
+            "Service must NOT call stopSelf() while live session is active",
             Shadows.shadowOf(service).isStoppedBySelf
         )
 
+        liveReader.close()
         controller.destroy()
     }
 

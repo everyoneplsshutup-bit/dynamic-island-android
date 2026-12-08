@@ -494,6 +494,7 @@ class IslandController(
             dismissNotificationById(target.id)
         } else if (current.alertsHistory.isNotEmpty()) {
             _state.update { it.copy(alertsHistory = it.alertsHistory.drop(1)) }
+            persistInboxHistory()
             onSoundEvent(IslandSoundEvent.COLLAPSE)
         }
     }
@@ -516,6 +517,7 @@ class IslandController(
                 activityQueue = remainingQueue
             )
         }
+        persistInboxHistory()
         onSoundEvent(IslandSoundEvent.COLLAPSE)
     }
 
@@ -530,6 +532,7 @@ class IslandController(
                 activityQueue = remainingQueue
             )
         }
+        persistInboxHistory()
         onSoundEvent(IslandSoundEvent.COLLAPSE)
     }
 
@@ -563,6 +566,7 @@ class IslandController(
                 undoableClearedInbox = if (snapshot.first.isEmpty() && snapshot.second.isEmpty()) null else snapshot
             )
         }
+        persistInboxHistory()
         undoClearJob?.cancel()
         undoClearJob = scope.launch {
             delay(5000L)
@@ -585,6 +589,7 @@ class IslandController(
                 undoableClearedInbox = null
             )
         }
+        persistInboxHistory()
         onSoundEvent(IslandSoundEvent.TAP)
     }
 

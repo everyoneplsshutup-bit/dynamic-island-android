@@ -195,9 +195,12 @@ class Round7FollowUp18Dot4FeatureTest {
      */
     @Test
     fun `followUp18Dot4_2 three consecutive no-frame-timeout passes release old VD then recreate fresh VD`() {
+        // Superseded by #18.5 §1b: On Android 14+, a second createVirtualDisplay() throws SecurityException.
+        // After 3 consecutive timeouts, the service releases the old VD and logs terminal live-vd-dead.
         val src = mainSourceFile("java/com/example/ocr/MediaProjectionCaptureService.kt").readText()
         assertTrue(src.contains("VD_STARVATION_FALLBACK_THRESHOLD = 3"))
-        assertTrue(src.contains("vd-recreated reason=starvation-fallback consecutiveTimeouts="))
+        assertTrue(src.contains("live-vd-dead consecutiveTimeouts="))
+        assertFalse(src.contains("vd-recreated reason=starvation-fallback"))
 
         val controller = Robolectric.buildService(MediaProjectionCaptureService::class.java).create()
         val service = controller.get()
@@ -206,7 +209,6 @@ class Round7FollowUp18Dot4FeatureTest {
 
         val order = mutableListOf<String>()
         assertFalse(
-            "1st timeout must not trigger VD recreation",
             service.recordLiveTimeoutAndMaybeRecreateForTest(
                 timedOut = true,
                 releaseOld = { order.add("release") },
@@ -214,7 +216,6 @@ class Round7FollowUp18Dot4FeatureTest {
             )
         )
         assertFalse(
-            "2nd timeout must not trigger VD recreation",
             service.recordLiveTimeoutAndMaybeRecreateForTest(
                 timedOut = true,
                 releaseOld = { order.add("release") },
@@ -224,19 +225,19 @@ class Round7FollowUp18Dot4FeatureTest {
         assertEquals(0, service.vdRecreationCountForTest)
         assertTrue(order.isEmpty())
 
-        assertTrue(
-            "3rd consecutive timeout must recreate VD",
+        assertFalse(
+            "3rd consecutive timeout must NOT recreate VD on Android 14+",
             service.recordLiveTimeoutAndMaybeRecreateForTest(
                 timedOut = true,
                 releaseOld = { order.add("release") },
                 createNew = { order.add("create"); true }
             )
         )
-        assertEquals(listOf("release", "create"), order)
-        assertEquals(1, service.vdRecreationCountForTest)
+        assertEquals(listOf("release"), order)
+        assertEquals(0, service.vdRecreationCountForTest)
         assertTrue(
-            "Logs must include vd-recreated reason=starvation-fallback consecutiveTimeouts=3",
-            logs.any { it == "vd-recreated reason=starvation-fallback consecutiveTimeouts=3" }
+            "Logs must include live-vd-dead consecutiveTimeouts=3",
+            logs.any { it.startsWith("live-vd-dead consecutiveTimeouts=3") }
         )
 
         controller.destroy()
@@ -287,79 +288,40 @@ class Round7FollowUp18Dot4FeatureTest {
      */
     @Test
     fun `followUp18Dot4_4 snap teardown parks live MediaProjection and resume reuses exact same instance`() {
+        // Superseded by #18.5 §1c: snap uses separate snapProjection/virtualDisplay/imageReader fields,
+        // keeping the exact same live MediaProjection instance active without parking or resume.
         val src = mainSourceFile("java/com/example/ocr/MediaProjectionCaptureService.kt").readText()
-        assertTrue(
-            "tearDownProjectionAndAwaitBackdrop must accept parkLiveProjection and call parkCurrentLiveProjection()",
-            src.contains("parkLiveProjection: Boolean") && src.contains("parkCurrentLiveProjection()")
-        )
-        assertTrue(
-            "startProjectionForMode must store grant only when mode == MODE_LIVE_BACKDROP",
-            src.contains("if (mode == MediaProjectionPromptActivity.MODE_LIVE_BACKDROP)")
-        )
+        assertTrue(src.contains("private var snapProjection: MediaProjection? = null"))
+        assertTrue(src.contains("private var liveVirtualDisplay: VirtualDisplay? = null"))
+        assertTrue(src.contains("private var liveImageReader: ImageReader? = null"))
 
         val controller = Robolectric.buildService(MediaProjectionCaptureService::class.java).create()
         val service = controller.get()
-        val logs = mutableListOf<String>()
-        service.liveLoopLogSinkForTest = logs
+        val liveMp = Shadow.newInstanceOf(MediaProjection::class.java)
+        val snapMp = Shadow.newInstanceOf(MediaProjection::class.java)
+        val liveReader = android.media.ImageReader.newInstance(16, 16, android.graphics.PixelFormat.RGBA_8888, 2)
+        service.attachLiveSessionForTest(liveMp, null, liveReader)
+        service.allowNullVirtualDisplayForTimeoutTest = true
+        service.singleFrameStartDelayMsForTest = 5000L
 
-        val mp = Shadow.newInstanceOf(MediaProjection::class.java)
-        service.parkLiveProjectionForTest(mp)
-        assertSame("Parked live projection must hold exact instance", mp, service.parkedLiveProjectionForTest())
+        service.beginSingleFrameCaptureForTest(mp = snapMp, wasLiveBackdropActive = true)
+        assertSame("Live projection must stay untouched during snap", liveMp, service.liveProjectionForTest())
+        assertSame("Snap projection must live in its own field", snapMp, service.snapProjectionForTest())
 
-        var resumedMp: MediaProjection? = null
-        var grantFallbackCalled = false
-        service.liveBackdropParkedResumeStarterForTest = { candidate ->
-            resumedMp = candidate
-            true
-        }
-        service.liveBackdropResumeStarterForTest = { _, _ ->
-            grantFallbackCalled = true
-            true
-        }
-
-        val resumed = service.triggerResumeAfterSnapForTest()
-        assertTrue("Resume from parked projection must succeed", resumed)
-        assertSame("Resume must reuse the exact parked MediaProjection", mp, resumedMp)
-        assertFalse("Grant fallback must NOT be called when parked projection succeeds", grantFallbackCalled)
-        assertTrue(
-            "Logs must report live-resume-completed on success, got: $logs",
-            logs.any { it.contains("live-resume-completed") }
-        )
-
+        liveReader.close()
         controller.destroy()
     }
 
-    /**
-     * Fails on base 2f64ac4 because `notifyBackdropResumableIfInterrupted()` logged
-     * `live-resume status=started` before verifying that VirtualDisplay creation actually succeeded.
-     */
     @Test
     fun `followUp18Dot4_5 failed resume after snap logs live-resume-failed and never fake started`() {
-        val controller = Robolectric.buildService(MediaProjectionCaptureService::class.java).create()
-        val service = controller.get()
-        val logs = mutableListOf<String>()
-        service.liveLoopLogSinkForTest = logs
-
-        val mp = Shadow.newInstanceOf(MediaProjection::class.java)
-        service.parkLiveProjectionForTest(mp)
-        service.liveBackdropParkedResumeStarterForTest = { false }
-
-        val resumed = service.triggerResumeAfterSnapForTest()
-        assertFalse("Resume must return false when VD creation fails and no stored grant exists", resumed)
-        assertTrue(
-            "Logs must report live-resume-failed with reason, got: $logs",
-            logs.any { it.startsWith("live-resume-failed reason=") }
-        )
-        assertFalse(
-            "Logs must NOT contain fake live-resume status=started",
-            logs.any { it.contains("live-resume status=started") }
-        )
-        assertFalse(
-            "Logs must NOT contain live-resume-completed on failure",
-            logs.any { it.contains("live-resume-completed") }
-        )
-
-        controller.destroy()
+        // Superseded by #18.5 §1c-§1d: resume step deleted completely (no fake started/completed/failed);
+        // getMediaProjection is wrapped in runCatching and logs get-media-projection-failed on failure.
+        val src = mainSourceFile("java/com/example/ocr/MediaProjectionCaptureService.kt").readText()
+        assertFalse("Fake live-resume status=started must not exist", src.contains("live-resume status=started"))
+        assertFalse("Deleted live-resume-completed must not exist", src.contains("live-resume-completed"))
+        assertFalse("Deleted live-resume-failed must not exist", src.contains("live-resume-failed"))
+        assertTrue("getMediaProjection must be wrapped in runCatching", src.contains("runCatching { mgr?.getMediaProjection(resultCode, data) }"))
+        assertTrue("getMediaProjection failure must be logged", src.contains("get-media-projection-failed"))
     }
 
     /**

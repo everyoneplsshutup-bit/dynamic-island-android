@@ -52,6 +52,9 @@ import kotlinx.coroutines.launch
 class IslandService : AccessibilityService() {
 
     companion object {
+        const val LIFECYCLE_LOG_TAG = "IslandServiceLifecycle"
+        private val serviceStartCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
         @Volatile
         private var activeInstance: IslandService? = null
 
@@ -133,8 +136,18 @@ class IslandService : AccessibilityService() {
         }
     }
 
+    private fun logLifecycle(message: String) {
+        android.util.Log.i(LIFECYCLE_LOG_TAG, message)
+        lifecycleLogSinkForTest?.add(message)
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal var lifecycleLogSinkForTest: MutableList<String>? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
+        val startCount = serviceStartCounter.incrementAndGet()
+        logLifecycle("onServiceConnected startCount=$startCount")
         activeInstance = this
         _isRunning.value = true
 
@@ -337,7 +350,17 @@ class IslandService : AccessibilityService() {
         }
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        logLifecycle("onUnbind action=${intent?.action ?: "none"}")
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
+        val deathCount = (applicationContext as? DynamicIslandApp)
+            ?.runtimeStateStore
+            ?.incrementServiceDeathCount()
+            ?: 0
+        logLifecycle("onDestroy deathCount=$deathCount")
         if (activeInstance === this) activeInstance = null
         _isRunning.value = false
         _isHostingOverlay.value = false

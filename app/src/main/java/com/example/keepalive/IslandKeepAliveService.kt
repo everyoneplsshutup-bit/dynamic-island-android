@@ -274,12 +274,21 @@ class IslandKeepAliveService : Service() {
         }
     }
 
+    @androidx.annotation.VisibleForTesting
+    internal fun pollMonitorHeartbeatOnceForTest(
+        app: DynamicIslandApp,
+        elapsedMs: Long = android.os.SystemClock.elapsedRealtime()
+    ) {
+        app.runtimeStateStore.recordHeartbeat(elapsedMs)
+    }
+
     private fun startMonitor() {
         monitorJob?.cancel()
         monitorJob = scope.launch {
             val app = applicationContext as? DynamicIslandApp ?: return@launch
             var alerted = false
             while (isActive) {
+                pollMonitorHeartbeatOnceForTest(app)
                 val active = IslandService.isRunning.value
                 val settings = app.settingsRepository.settingsFlow.first()
                 latestSettings = settings

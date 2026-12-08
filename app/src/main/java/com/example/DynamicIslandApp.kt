@@ -98,7 +98,8 @@ class DynamicIslandApp : Application() {
                 APP_LOG_TAG,
                 "app-start-unclean lastCrashType=${startReport.lastCrashType ?: "none"} " +
                     "stackHash=${startReport.lastCrashStackHash ?: "none"} " +
-                    "crashAtMs=${startReport.lastCrashAtMs}"
+                    "crashAtMs=${startReport.lastCrashAtMs} " +
+                    "lastHeartbeatMs=${startReport.lastHeartbeatMs}"
             )
         }
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
@@ -201,6 +202,9 @@ class DynamicIslandApp : Application() {
                 }
             }
         }
+        // Follow-up #18.5 §1f-1: Best-effort keep-alive start on process start so monitor,
+        // heartbeat, and fallback overlay recover even when no Activity is launched.
+        com.example.keepalive.IslandKeepAliveService.start(this)
     }
 
     private fun createNotificationChannels() {

@@ -19,7 +19,8 @@ data class UncleanStartReport(
     val wasUnclean: Boolean,
     val lastCrashType: String?,
     val lastCrashStackHash: String?,
-    val lastCrashAtMs: Long
+    val lastCrashAtMs: Long,
+    val lastHeartbeatMs: Long = 0L
 )
 
 /**
@@ -51,6 +52,8 @@ class RuntimeStateStore(
         private const val KEY_LAST_CRASH_TYPE = "last_crash_type"
         private const val KEY_LAST_CRASH_STACK_HASH = "last_crash_stack_hash"
         private const val KEY_LAST_CRASH_AT_MS = "last_crash_at_ms"
+        private const val KEY_LAST_HEARTBEAT_MS = "last_heartbeat_ms"
+        private const val KEY_SERVICE_DEATH_COUNT = "accessibility_service_death_count"
         const val MAX_ALERTS = 25
         const val MAX_NOTIFS = 40
 
@@ -218,11 +221,26 @@ class RuntimeStateStore(
             wasUnclean = !wasClean,
             lastCrashType = prefs.getString(KEY_LAST_CRASH_TYPE, null),
             lastCrashStackHash = prefs.getString(KEY_LAST_CRASH_STACK_HASH, null),
-            lastCrashAtMs = prefs.getLong(KEY_LAST_CRASH_AT_MS, 0L)
+            lastCrashAtMs = prefs.getLong(KEY_LAST_CRASH_AT_MS, 0L),
+            lastHeartbeatMs = prefs.getLong(KEY_LAST_HEARTBEAT_MS, 0L)
         )
         prefs.edit().putBoolean(KEY_CLEAN_SHUTDOWN, false).commit()
         return report
     }
+
+    fun recordHeartbeat(elapsedMs: Long = android.os.SystemClock.elapsedRealtime()) {
+        prefs.edit().putLong(KEY_LAST_HEARTBEAT_MS, elapsedMs).apply()
+    }
+
+    fun getLastHeartbeatMs(): Long = prefs.getLong(KEY_LAST_HEARTBEAT_MS, 0L)
+
+    fun incrementServiceDeathCount(): Int {
+        val next = prefs.getInt(KEY_SERVICE_DEATH_COUNT, 0) + 1
+        prefs.edit().putInt(KEY_SERVICE_DEATH_COUNT, next).commit()
+        return next
+    }
+
+    fun getServiceDeathCount(): Int = prefs.getInt(KEY_SERVICE_DEATH_COUNT, 0)
 
     fun markCleanShutdown() {
         prefs.edit()

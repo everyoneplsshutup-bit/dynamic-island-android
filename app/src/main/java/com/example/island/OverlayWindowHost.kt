@@ -885,6 +885,15 @@ class OverlayWindowHost(
         var flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
 
+        // Follow-up #18.5 §1g: When collapsed (IDLE/COMPACT/SPLIT), the full-screen drawing window
+        // intentionally keeps FLAG_NOT_TOUCHABLE so outside touches pass through; pill taps are
+        // handled by the companion `touchView` window (sized to the pill rect, without
+        // FLAG_NOT_TOUCHABLE) for BOTH Accessibility and keep-alive fallback hosts. When
+        // Accessibility is down and IslandKeepAliveService hosts TYPE_APPLICATION_OVERLAY, Android's
+        // WindowManager z-orders TYPE_APPLICATION_OVERLAY *below* TYPE_STATUS_BAR (unlike
+        // TYPE_ACCESSIBILITY_OVERLAY), so the system status bar intercepts taps in the top status
+        // bar band regardless of window flags. Re-enabling Accessibility is required for status-bar
+        // band tap delivery on stock Android 12+.
         if (isInteractive) {
             flags = flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
         } else {
