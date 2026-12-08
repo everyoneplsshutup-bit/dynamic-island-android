@@ -134,24 +134,32 @@ class Round7FollowUp18Dot2FeatureTest {
     }
 
     @Test
-    fun `followUp18Dot2_2 late frame arriving 200ms after hide is acquired and published not dropped`() {
-        // Source & constant assertions (would fail on b7de884 where 83 ms polling window existed)
+    fun `followUp18Dot2_2 early frame held then superseded by post-hide frame arriving 30ms after hide`() {
+        // Source & constant assertions (updated for #18.3 vsync-aware floor + hold-and-decide)
         assertTrue(
             "LIVE_FRAME_WAIT_TIMEOUT_MS must be >= 500 ms (spec >= 1000 ms)",
             MediaProjectionCaptureService.LIVE_FRAME_WAIT_TIMEOUT_MS >= 1_000L
         )
-        assertEquals(
-            "Post-hide minimum settle floor stays 55 ms",
-            55L,
-            MediaProjectionCaptureService.LIVE_FRAME_POST_HIDE_MIN_SETTLE_MS
-        )
+        assertEquals(50L, MediaProjectionCaptureService.postHideSettleFloorMs(60f))
+        assertEquals(33L, MediaProjectionCaptureService.postHideSettleFloorMs(90f))
+        assertEquals(25L, MediaProjectionCaptureService.postHideSettleFloorMs(120f))
+        assertEquals(21L, MediaProjectionCaptureService.postHideSettleFloorMs(144f))
+        assertEquals(33L, MediaProjectionCaptureService.postHideSettleGraceMs(60f))
+        assertEquals(17L, MediaProjectionCaptureService.postHideSettleGraceMs(120f))
+
         val src = mainSourceFile("java/com/example/ocr/MediaProjectionCaptureService.kt").readText()
+        assertFalse(
+            "Retired hardcoded LIVE_FRAME_POST_HIDE_MIN_SETTLE_MS constant must be deleted",
+            src.contains("LIVE_FRAME_POST_HIDE_MIN_SETTLE_MS")
+        )
         assertTrue(src.contains("private suspend fun awaitGenerationAndAcquire("))
         assertTrue(src.contains("liveFrameSignal.first { it > lastSeenGen }"))
 
-        // Behavioural test: early frame at 20 ms is ignored (< 55 ms floor), late frame at 200 ms is acquired & published
+        // Behavioural test at 120 Hz (floor 25 ms, grace 17 ms, deadline 42 ms):
+        // frame 1 at 20 ms is held (< 25 ms), frame 2 at 30 ms supersedes it inside the grace window.
         val controller = Robolectric.buildService(MediaProjectionCaptureService::class.java).create()
         val service = controller.get()
+        service.displayRefreshRateHzForTest = 120f
         var nowMs = 10_000L
         val mgr = LiveBackdropManager(clockMs = { nowMs })
         mgr.onProjectionSessionStarted()
@@ -161,24 +169,25 @@ class Round7FollowUp18Dot2FeatureTest {
 
         val testBitmap = brightTestBitmap(64, 64)
         var acquireCalls = 0
+        var acquireNowMs = 0L
 
         val acquired: Bitmap? = runBlocking {
             val emitter = launch(Dispatchers.Default) {
                 delay(20L)
-                nowMs = 10_020L // < 55 ms settle floor -> must be skipped
+                nowMs = 10_020L // < 25 ms floor at 120 Hz -> held
                 service.notifyLiveFrameAvailableForTest(atMs = nowMs)
-                delay(180L)
-                nowMs = 10_200L // 200 ms post-hide (well past old 83 ms window!) -> must be acquired
+                delay(10L)
+                nowMs = 10_030L // inside 42 ms grace deadline (12 ms margin) -> supersedes frame 1
                 service.notifyLiveFrameAvailableForTest(atMs = nowMs)
             }
             val result = service.awaitAndCopyPostHideFrameForTest(
                 manager = mgr,
                 timeoutMs = MediaProjectionCaptureService.LIVE_FRAME_WAIT_TIMEOUT_MS,
-                minSettleMs = MediaProjectionCaptureService.LIVE_FRAME_POST_HIDE_MIN_SETTLE_MS,
                 clockMs = { nowMs },
                 isStillSafeIdle = { true },
                 onAcquireFrame = {
                     acquireCalls++
+                    acquireNowMs = nowMs
                     testBitmap
                 }
             )
@@ -186,8 +195,12 @@ class Round7FollowUp18Dot2FeatureTest {
             result
         }
 
-        assertNotNull("Frame arriving 200 ms after hide must be acquired, not dropped", acquired)
-        assertEquals("Only the post-settle frame should be acquired", 1, acquireCalls)
+        assertNotNull("Superseding post-hide frame arriving 30 ms after hide must be acquired", acquired)
+        assertEquals("Only the superseding frame should be acquired", 1, acquireCalls)
+        assertTrue(
+            "Expected second frame (>= 10_030 ms) to be acquired, got $acquireNowMs",
+            acquireNowMs >= 10_030L
+        )
         assertEquals("Overlay must hide before capture and restore in finally", listOf(true, false), hideEvents)
 
         val published = mgr.publishCapturedFrame(

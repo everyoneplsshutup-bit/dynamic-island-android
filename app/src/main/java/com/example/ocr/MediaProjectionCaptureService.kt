@@ -27,6 +27,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
+import android.view.Display
 import android.view.WindowManager
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
@@ -56,6 +57,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToLong
 
 /**
  * Handles both:
@@ -76,9 +78,40 @@ class MediaProjectionCaptureService : Service() {
         const val BACKDROP_TEARDOWN_TIMEOUT_MS = 1_000L
         /** Bounded event-driven wait for a post-hide live frame (>= 1000 ms, replaces 83 ms polling window). */
         const val LIVE_FRAME_WAIT_TIMEOUT_MS = 1_000L
-        /** Minimum post-hide settle floor (>= 3 vsyncs) before accepting a frame as pill-free. */
-        const val LIVE_FRAME_POST_HIDE_MIN_SETTLE_MS = 55L
+        private const val DEFAULT_REFRESH_RATE_HZ = 60f
+        private const val MIN_REFRESH_RATE_HZ = 30f
+        private const val MAX_REFRESH_RATE_HZ = 240f
         const val SCREENSHOT_FAILED_BANNER = "Screenshot failed, try again"
+
+        /**
+         * Follow-up #18.3 §1a: Vsync-aware post-hide settle floor (3 vsyncs at actual display Hz).
+         * Invalid rates (<= 0, NaN, infinite) fall back to 60 Hz; clamped to 30–240 Hz.
+         * Values: 60 Hz -> 50 ms, 90 Hz -> 33 ms, 120 Hz -> 25 ms, 144 Hz -> 21 ms.
+         */
+        fun postHideSettleFloorMs(refreshRateHz: Float): Long {
+            val validHz = refreshRateHz.takeIf { it.isFinite() && it > 0f } ?: DEFAULT_REFRESH_RATE_HZ
+            return (3000f / validHz.coerceIn(MIN_REFRESH_RATE_HZ, MAX_REFRESH_RATE_HZ))
+                .roundToLong()
+                .coerceAtLeast(1L)
+        }
+
+        /**
+         * Follow-up #18.3 §1a: Vsync-aware hold-and-decide grace window (2 extra vsyncs after floor).
+         * Values: 60 Hz -> 33 ms, 90 Hz -> 22 ms, 120 Hz -> 17 ms, 144 Hz -> 14 ms.
+         */
+        fun postHideSettleGraceMs(refreshRateHz: Float): Long {
+            val validHz = refreshRateHz.takeIf { it.isFinite() && it > 0f } ?: DEFAULT_REFRESH_RATE_HZ
+            return (2000f / validHz.coerceIn(MIN_REFRESH_RATE_HZ, MAX_REFRESH_RATE_HZ))
+                .roundToLong()
+                .coerceAtLeast(1L)
+        }
+
+        /** Reads the default display's active refresh rate in Hz (fallback 60 Hz). */
+        fun displayRefreshRateHz(context: Context): Float = runCatching {
+            (context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
+                ?.getDisplay(Display.DEFAULT_DISPLAY)
+                ?.refreshRate
+        }.getOrNull()?.takeIf { it.isFinite() && it > 0f } ?: DEFAULT_REFRESH_RATE_HZ
 
         private val _isActivelyCapturingBackdrop = MutableStateFlow(false)
         val isActivelyCapturingBackdrop: StateFlow<Boolean> = _isActivelyCapturingBackdrop.asStateFlow()
@@ -188,6 +221,9 @@ class MediaProjectionCaptureService : Service() {
     internal var liveFrameWaitTimeoutMsForTest: Long = LIVE_FRAME_WAIT_TIMEOUT_MS
 
     @VisibleForTesting
+    internal var displayRefreshRateHzForTest: Float? = null
+
+    @VisibleForTesting
     internal var allowNullVirtualDisplayForTimeoutTest: Boolean = false
 
     @VisibleForTesting
@@ -219,14 +255,16 @@ class MediaProjectionCaptureService : Service() {
     internal suspend fun awaitAndCopyPostHideFrameForTest(
         manager: LiveBackdropManager,
         timeoutMs: Long = liveFrameWaitTimeoutMsForTest,
-        minSettleMs: Long = LIVE_FRAME_POST_HIDE_MIN_SETTLE_MS,
+        settleFloorMs: Long = postHideSettleFloorMs(displayRefreshRateHzForTest ?: displayRefreshRateHz(this)),
+        settleGraceMs: Long = postHideSettleGraceMs(displayRefreshRateHzForTest ?: displayRefreshRateHz(this)),
         clockMs: () -> Long = { SystemClock.elapsedRealtime() },
         isStillSafeIdle: () -> Boolean = { true },
         onAcquireFrame: suspend () -> Bitmap?
     ): Bitmap? = manager.runGuardedCapturePassOrNull {
         awaitGenerationAndAcquire(
             timeoutMs = timeoutMs,
-            minSettleMs = minSettleMs,
+            settleFloorMs = settleFloorMs,
+            settleGraceMs = settleGraceMs,
             source = "test",
             clockMs = clockMs,
             isStillSafeIdle = isStillSafeIdle,
@@ -828,13 +866,20 @@ class MediaProjectionCaptureService : Service() {
     }
 
     /**
-     * Follow-up #18.2 §1b: Waits for [liveFrameGeneration] to advance after the overlay is hidden,
-     * keeping [minSettleMs] (55 ms) as a minimum floor and [timeoutMs] (1000 ms) as the ceiling.
-     * Frames arriving earlier than [minSettleMs] after hide are skipped without polling/draining.
+     * Follow-up #18.3 §1b: Waits for [liveFrameGeneration] to advance after the overlay is hidden,
+     * using vsync-aware hold-and-decide semantics ([settleFloorMs] = 3 vsyncs, [settleGraceMs] = 2
+     * extra vsyncs, bounded overall by [timeoutMs] = 1,000 ms).
+     *
+     * - Fast path: first bump arrives >= [settleFloorMs] after hide -> acquire immediately.
+     * - Hold path: first bump arrives < [settleFloorMs] after hide -> hold until
+     *   hide + [settleFloorMs] + [settleGraceMs] for a second bump:
+     *   - Second bump arrives -> acquire latest (second frame supersedes early in-flight frame).
+     *   - No second bump by grace deadline -> acquire first frame (it was the hide's redraw).
      */
     private suspend fun awaitGenerationAndAcquire(
         timeoutMs: Long,
-        minSettleMs: Long,
+        settleFloorMs: Long,
+        settleGraceMs: Long,
         source: String,
         clockMs: () -> Long = { SystemClock.elapsedRealtime() },
         isStillSafeIdle: () -> Boolean,
@@ -842,47 +887,43 @@ class MediaProjectionCaptureService : Service() {
         acquireAndCopy: suspend () -> Bitmap?
     ): Bitmap? {
         val hideStartedAtMs = clockMs()
-        var lastSeenGen = liveFrameGeneration.get()
-        val deadlineMs = hideStartedAtMs + timeoutMs.coerceAtLeast(1L)
+        val lastSeenGen = liveFrameGeneration.get()
+        val overallDeadlineMs = hideStartedAtMs + timeoutMs.coerceAtLeast(1L)
 
-        while (true) {
-            val remainingMs = deadlineMs - clockMs()
-            if (remainingMs <= 0L) {
-                val waitedMs = (clockMs() - hideStartedAtMs).coerceAtLeast(0L)
-                Log.d(
-                    LIVE_BACKDROP_LOOP_TAG,
-                    "no-frame-timeout waitMs=$waitedMs timeoutMs=$timeoutMs source=$source"
-                )
-                Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=no-frame-in-window source=$source")
-                return null
-            }
+        val remainingMs = overallDeadlineMs - clockMs()
+        if (remainingMs <= 0L) {
+            val waitedMs = (clockMs() - hideStartedAtMs).coerceAtLeast(0L)
+            Log.d(
+                LIVE_BACKDROP_LOOP_TAG,
+                "no-frame-timeout waitMs=$waitedMs timeoutMs=$timeoutMs source=$source"
+            )
+            Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=no-frame-in-window source=$source")
+            return null
+        }
 
-            val arrivedGen = withTimeoutOrNull(remainingMs) {
-                liveFrameSignal.first { it > lastSeenGen }
-            }
-            if (arrivedGen == null) {
-                val waitedMs = (clockMs() - hideStartedAtMs).coerceAtLeast(0L)
-                Log.d(
-                    LIVE_BACKDROP_LOOP_TAG,
-                    "no-frame-timeout waitMs=$waitedMs timeoutMs=$timeoutMs source=$source"
-                )
-                Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=no-frame-in-window source=$source")
-                return null
-            }
+        val arrivedGen = withTimeoutOrNull(remainingMs) {
+            liveFrameSignal.first { it > lastSeenGen }
+        }
+        if (arrivedGen == null) {
+            val waitedMs = (clockMs() - hideStartedAtMs).coerceAtLeast(0L)
+            Log.d(
+                LIVE_BACKDROP_LOOP_TAG,
+                "no-frame-timeout waitMs=$waitedMs timeoutMs=$timeoutMs source=$source"
+            )
+            Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=no-frame-in-window source=$source")
+            return null
+        }
 
-            if (!isStillSafeIdle()) {
-                Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=gate-closed:${unsafeReason()} source=$source")
-                return null
-            }
+        if (!isStillSafeIdle()) {
+            Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=gate-closed:${unsafeReason()} source=$source")
+            return null
+        }
 
-            val frameAtMs = liveFrameAvailableAtMs.takeIf { it > 0L } ?: clockMs()
-            val sinceHideMs = (frameAtMs - hideStartedAtMs).coerceAtLeast(0L)
-            if (sinceHideMs < minSettleMs) {
-                // Early frame before >=3 vsyncs post-hide settle floor: ignore and keep waiting.
-                lastSeenGen = arrivedGen
-                continue
-            }
+        val frameAtMs = liveFrameAvailableAtMs.takeIf { it > 0L } ?: clockMs()
+        val sinceHideMs = (frameAtMs - hideStartedAtMs).coerceAtLeast(0L)
 
+        if (sinceHideMs >= settleFloorMs) {
+            // Fast path: arrived at or after 3-vsync floor -> post-hide frame.
             if (firstLiveFrameAcquired.compareAndSet(false, true)) {
                 Log.d(
                     LIVE_BACKDROP_LOOP_TAG,
@@ -891,12 +932,77 @@ class MediaProjectionCaptureService : Service() {
             }
             return acquireAndCopy()
         }
+
+        // Hold path: arrived under the 3-vsync floor; wait until hide + floor + grace (5 vsyncs) for a second bump.
+        Log.d(
+            LIVE_BACKDROP_LOOP_TAG,
+            "early-frame-held waitMs=$sinceHideMs floorMs=$settleFloorMs source=$source"
+        )
+        val graceDeadlineMs = hideStartedAtMs + settleFloorMs.coerceAtLeast(0L) + settleGraceMs.coerceAtLeast(0L)
+        val waitUntilMs = minOf(graceDeadlineMs, overallDeadlineMs)
+        val graceWaitMs = (waitUntilMs - clockMs()).coerceAtLeast(0L)
+
+        val secondGen = if (graceWaitMs > 0L) {
+            withTimeoutOrNull(graceWaitMs) {
+                liveFrameSignal.first { it > arrivedGen }
+            }
+        } else {
+            null
+        }
+
+        if (secondGen != null) {
+            if (!isStillSafeIdle()) {
+                Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=gate-closed:${unsafeReason()} source=$source")
+                return null
+            }
+            val secondAtMs = liveFrameAvailableAtMs.takeIf { it > 0L } ?: clockMs()
+            val secondSinceHideMs = (secondAtMs - hideStartedAtMs).coerceAtLeast(0L)
+            Log.d(
+                LIVE_BACKDROP_LOOP_TAG,
+                "early-frame-superseded waitMs=$secondSinceHideMs source=$source"
+            )
+            if (firstLiveFrameAcquired.compareAndSet(false, true)) {
+                Log.d(
+                    LIVE_BACKDROP_LOOP_TAG,
+                    "first-frame-acquired waitMs=$secondSinceHideMs gen=$secondGen source=$source"
+                )
+            }
+            return acquireAndCopy()
+        }
+
+        // Overall 1,000 ms timeout caps everything: if grace would have exceeded it, time out.
+        if (graceDeadlineMs > overallDeadlineMs) {
+            val waitedMs = (clockMs() - hideStartedAtMs).coerceAtLeast(0L)
+            Log.d(
+                LIVE_BACKDROP_LOOP_TAG,
+                "no-frame-timeout waitMs=$waitedMs timeoutMs=$timeoutMs source=$source"
+            )
+            Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=no-frame-in-window source=$source")
+            return null
+        }
+
+        if (!isStillSafeIdle()) {
+            Log.d(LIVE_BACKDROP_LOOP_TAG, "skip-reason=gate-closed:${unsafeReason()} source=$source")
+            return null
+        }
+        Log.d(
+            LIVE_BACKDROP_LOOP_TAG,
+            "early-frame-accepted-after-grace waitMs=$sinceHideMs floorMs=$settleFloorMs source=$source"
+        )
+        if (firstLiveFrameAcquired.compareAndSet(false, true)) {
+            Log.d(
+                LIVE_BACKDROP_LOOP_TAG,
+                "first-frame-acquired waitMs=$sinceHideMs gen=$arrivedGen source=$source"
+            )
+        }
+        return acquireAndCopy()
     }
 
     /**
      * Shared guarded acquisition primitive used by BOTH the live loop and the pre-morph handler.
-     * Hides overlay -> waits for post-hide generation bump -> acquires latest image -> copies off
-     * main thread -> restores overlay in finally -> publishes if still purely IDLE.
+     * Hides overlay -> waits for post-hide generation bump (vsync-aware floor + hold-and-decide) ->
+     * acquires latest image -> copies off main thread -> restores overlay in finally -> publishes
+     * if still purely IDLE.
      */
     private suspend fun acquireAndPublishLiveFrame(
         app: DynamicIslandApp,
@@ -912,10 +1018,16 @@ class MediaProjectionCaptureService : Service() {
             return false
         }
 
+        // §1a: Compute vsync-aware floor/grace per pass so adaptive refresh rate switches (60<->120 Hz) apply immediately.
+        val hz = displayRefreshRateHzForTest ?: displayRefreshRateHz(this)
+        val floorMs = postHideSettleFloorMs(hz)
+        val graceMs = postHideSettleGraceMs(hz)
+
         val frameBmp = app.liveBackdropManager.runGuardedCapturePassOrNull {
             awaitGenerationAndAcquire(
                 timeoutMs = liveFrameWaitTimeoutMsForTest,
-                minSettleMs = LIVE_FRAME_POST_HIDE_MIN_SETTLE_MS,
+                settleFloorMs = floorMs,
+                settleGraceMs = graceMs,
                 source = source,
                 isStillSafeIdle = {
                     isSafeIdleCaptureState(
