@@ -17,6 +17,7 @@ import android.view.accessibility.AccessibilityEvent
 import androidx.compose.runtime.mutableFloatStateOf
 import com.example.DynamicIslandApp
 import com.example.keepalive.IslandKeepAliveService
+import com.example.ocr.MediaProjectionCaptureService
 import com.example.ocr.MediaProjectionPromptActivity
 import com.example.ocr.OcrBitmapHolder
 import com.example.ocr.OcrPrivacyGate
@@ -40,6 +41,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -173,6 +175,7 @@ class IslandService : AccessibilityService() {
             app.islandController.setDeviceLocked(km?.isKeyguardLocked == true)
             updateTiltMonitorGuards(app)
             observeStateAndSettings(app)
+            observeLiveBackdropConsentTrigger(app)
         }
     }
 
@@ -339,6 +342,9 @@ class IslandService : AccessibilityService() {
         _isRunning.value = false
         _isHostingOverlay.value = false
         landscapeDebounceJob?.cancel()
+        liveBackdropConsentJob?.cancel()
+        liveBackdropConsentJob = null
+        liveBackdropConsentInFlight = false
         unregisterDisplayListener()
         unregisterKeyguardStateListener()
         unregisterLockReceiver()
@@ -353,6 +359,64 @@ class IslandService : AccessibilityService() {
         val zone = DeadZoneGeometry.measureLive(this, latestSettings)
         _liveExclusionZone.value = zone
         _detectedCutout.value = zone.cutoutRectPx
+    }
+
+    private var liveBackdropConsentJob: Job? = null
+    private var liveBackdropConsentInFlight: Boolean = false
+
+    /**
+     * Follow-up #18.1 §1a: Auto-requests live-backdrop MediaProjection consent ONCE after the
+     * overlay is attached and the island stays continuously pure-IDLE for
+     * [MediaProjectionCaptureService.LIVE_BACKDROP_CONSENT_IDLE_DEBOUNCE_MS] (>= 3 s).
+     * Never re-prompts after grant or decline (manual recovery lives on the Look screen).
+     */
+    private fun observeLiveBackdropConsentTrigger(app: DynamicIslandApp) {
+        liveBackdropConsentJob?.cancel()
+        liveBackdropConsentJob = serviceScope.launch {
+            combine(
+                _isHostingOverlay,
+                app.islandController.state,
+                app.settingsRepository.settingsFlow,
+                app.liveBackdropManager.snapshot
+            ) { hosting, state, settings, snap ->
+                if (!hosting || liveBackdropConsentInFlight) {
+                    false
+                } else {
+                    MediaProjectionCaptureService.shouldRequestLiveBackdropConsent(
+                        state = state,
+                        settings = settings,
+                        isSessionActive = snap.isProjectionSessionActive
+                    )
+                }
+            }.collectLatest { eligible ->
+                if (!eligible) return@collectLatest
+                delay(MediaProjectionCaptureService.LIVE_BACKDROP_CONSENT_IDLE_DEBOUNCE_MS)
+                val curState = app.islandController.state.value
+                val curSettings = app.settingsRepository.settingsState.value
+                val curSnap = app.liveBackdropManager.snapshot.value
+                if (
+                    _isHostingOverlay.value &&
+                    !liveBackdropConsentInFlight &&
+                    MediaProjectionCaptureService.shouldRequestLiveBackdropConsent(
+                        state = curState,
+                        settings = curSettings,
+                        isSessionActive = curSnap.isProjectionSessionActive
+                    )
+                ) {
+                    liveBackdropConsentInFlight = true
+                    android.util.Log.d(
+                        "LiveBackdropTrigger",
+                        "auto-launching live-backdrop consent prompt style=${curSettings.pillStyle}"
+                    )
+                    runCatching {
+                        MediaProjectionPromptActivity.launchForLiveBackdrop(this@IslandService)
+                    }.onFailure { err ->
+                        liveBackdropConsentInFlight = false
+                        android.util.Log.w("LiveBackdropTrigger", "consent prompt launch failed", err)
+                    }
+                }
+            }
+        }
     }
 
     private fun observeStateAndSettings(app: DynamicIslandApp) {

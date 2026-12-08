@@ -93,6 +93,24 @@ class MediaProjectionCaptureService : Service() {
                 (settings.pillStyle == PillStyle.LIQUID_GLASS || settings.pillStyle == PillStyle.BLACK)
         }
 
+        /** Continuous pure-IDLE debounce before auto-prompting for live-backdrop consent once. */
+        const val LIVE_BACKDROP_CONSENT_IDLE_DEBOUNCE_MS = 3_000L
+
+        /**
+         * Follow-up #18.1 §1a: Pure auto-trigger gate for requesting live-backdrop MediaProjection
+         * consent ONCE. Reuses [isSafeIdleCaptureState] so the #9 self-capture rule is preserved
+         * by construction, never fires off-idle, never fires when already live, and never
+         * re-prompts after the first grant or decline.
+         */
+        fun shouldRequestLiveBackdropConsent(
+            state: IslandState,
+            settings: IslandSettings,
+            isSessionActive: Boolean
+        ): Boolean = isSafeIdleCaptureState(state, settings) &&
+            !settings.liveBackdropConsentAsked &&
+            !settings.liveBackdropDeclined &&
+            !isSessionActive
+
         fun formatScreenRecordingFilename(
             date: java.util.Date = java.util.Date(),
             existingNames: Set<String> = emptySet()

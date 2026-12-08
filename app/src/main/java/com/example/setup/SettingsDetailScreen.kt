@@ -318,8 +318,40 @@ fun SettingsGroupDetailScreen(
                                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
-                                    if (settings.pillStyle != PillStyle.LIQUID_GLASS && !settings.solidFallback) {
+                                    if (
+                                        shouldShowGrantLiveBendAction(
+                                            pillStyle = settings.pillStyle,
+                                            solidFallback = settings.solidFallback,
+                                            isSessionActive = liveSnap.isProjectionSessionActive,
+                                            hasBitmap = liveSnap.bitmap != null
+                                        )
+                                    ) {
                                         Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = "Grant capture",
+                                            color = Color.Black,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(lookAccent)
+                                                .clickable {
+                                                    app.soundManager.playTap()
+                                                    val currentState = app.islandController.state.value
+                                                    if (!com.example.ocr.MediaProjectionCaptureService.isSafeIdleCaptureState(currentState, settings)) {
+                                                        val msg = "Close the island panel first, then grant capture"
+                                                        app.islandController.showTransientBanner(msg)
+                                                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                                                    } else {
+                                                        com.example.ocr.MediaProjectionPromptActivity.launchForLiveBackdrop(context)
+                                                    }
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                                .testTag("look_grant_live_bend")
+                                        )
+                                    }
+                                    if (settings.pillStyle != PillStyle.LIQUID_GLASS && !settings.solidFallback) {
+                                        Spacer(Modifier.width(6.dp))
                                         Text(
                                             text = "Switch",
                                             color = lookAccent,
@@ -2133,4 +2165,18 @@ internal fun resolveLiveBendStatusText(
     }
     else -> "Real optical bend runs on Liquid Glass or Dark."
 }
+
+/**
+ * Follow-up #18.1 §1b: Shows the manual "Grant capture" action on the Look screen only when
+ * live bend is NOT active, style is LIQUID_GLASS or BLACK, and solidFallback is off.
+ */
+internal fun shouldShowGrantLiveBendAction(
+    pillStyle: PillStyle,
+    solidFallback: Boolean,
+    isSessionActive: Boolean,
+    hasBitmap: Boolean
+): Boolean = !solidFallback &&
+    (pillStyle == PillStyle.LIQUID_GLASS || pillStyle == PillStyle.BLACK) &&
+    !(isSessionActive && hasBitmap)
+
 
