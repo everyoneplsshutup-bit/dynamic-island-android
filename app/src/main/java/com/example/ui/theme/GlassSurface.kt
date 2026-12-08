@@ -64,6 +64,23 @@ internal const val LIQUID_REFRACT_PILL_PX = 18f
 internal const val LIQUID_BEND_SCALE = -140f
 internal const val LIQUID_CHROMA = 8.0f
 internal const val DARK_STYLE_TOP_SHEEN_ALPHA = 0.09f
+/** Follow-up #18 §3: smoked dark tint drawn OVER the refracted live backdrop in Dark style. */
+internal const val DARK_STYLE_BEND_TINT_ALPHA = 0.72f
+
+/**
+ * Single source of truth for whether the AGSL [LIQUID_EDGE_AGSL] rim-bend path should compose
+ * for a given style and flags. Enabled for both [PillStyle.LIQUID_GLASS] and [PillStyle.BLACK]
+ * (Dark applies [DARK_STYLE_BEND_TINT_ALPHA] over the refracted backdrop so text stays legible).
+ */
+internal fun shouldComposeAgslBend(
+    pillStyle: PillStyle,
+    reduceGlass: Boolean,
+    solidFallback: Boolean,
+    hasUsableSnapshot: Boolean
+): Boolean = !solidFallback &&
+    !reduceGlass &&
+    hasUsableSnapshot &&
+    (pillStyle == PillStyle.LIQUID_GLASS || pillStyle == PillStyle.BLACK)
 
 /**
  * Generates a luminous horizontal wallpaper bitmap wrapped in a [LiveBackdropSnapshot]
@@ -318,17 +335,61 @@ fun Modifier.islandGlassChrome(
 ): Modifier = composed {
     val effectiveStyle = if (solidFallback) PillStyle.BLACK else pillStyle
     if (effectiveStyle == PillStyle.BLACK) {
-        // §3-6: Solid dark identity with subtle top sheen & specular rim (Apple dark island depth)
+        val activeLiveSnapshot = liveBackdrop ?: LocalLiveBackdropSnapshot.current
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        val snapshotUsable = activeLiveSnapshot != null &&
+            if (isCompactDwell) activeLiveSnapshot.isUsableForCompactAt(nowElapsed) else activeLiveSnapshot.isUsableAt(nowElapsed)
+        val hasDarkBend = shouldComposeAgslBend(
+            pillStyle = pillStyle,
+            reduceGlass = reduceGlass,
+            solidFallback = solidFallback,
+            hasUsableSnapshot = snapshotUsable
+        )
+        val darkOriginRef = remember { floatArrayOf(0f, 0f) }
+        val darkPainter = remember {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) ReusableLiquidRefractionPainter() else null
+        }
+        val darkBendMod = if (hasDarkBend && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Modifier
+                .onGloballyPositioned { coords ->
+                    val p = coords.positionInWindow()
+                    darkOriginRef[0] = p.x
+                    darkOriginRef[1] = p.y
+                }
+                .drawBehind {
+                    val snap = activeLiveSnapshot ?: return@drawBehind
+                    val radiusPx = if (shape == CircleShape) {
+                        minOf(size.width, size.height) * 0.5f
+                    } else {
+                        minOf(size.width, size.height) * 0.24f
+                    }
+                    val brush = darkPainter?.createBrush(
+                        snapshot = snap,
+                        originInScreenPx = Offset(darkOriginRef[0], darkOriginRef[1]),
+                        widthPx = size.width,
+                        heightPx = size.height,
+                        cornerRadiusPx = radiusPx
+                    )
+                    if (brush != null) {
+                        drawRect(brush = brush)
+                    }
+                }
+        } else {
+            Modifier
+        }
+        // Dark identity: smoked tint over refracted live wallpaper when available, opaque PillBlack otherwise
+        val tintAlpha = if (hasDarkBend) DARK_STYLE_BEND_TINT_ALPHA else 1.0f
         val darkSheenBrush = Brush.verticalGradient(
             colorStops = arrayOf(
-                0.0f to Color.White.copy(alpha = 0.09f),
-                0.28f to Color.White.copy(alpha = 0.025f),
+                0.0f to Color.White.copy(alpha = if (hasDarkBend) 0.14f else DARK_STYLE_TOP_SHEEN_ALPHA),
+                0.28f to Color.White.copy(alpha = 0.03f),
                 1.0f to Color.Transparent
             )
         )
         val base = this
             .clip(shape)
-            .background(IslandColors.PillBlack)
+            .then(darkBendMod)
+            .background(IslandColors.PillBlack.copy(alpha = tintAlpha))
             .background(darkSheenBrush)
         if (!allowDarkBorder && !isHighlighted) return@composed base
         val darkRimBrush = Brush.verticalGradient(
@@ -340,9 +401,9 @@ fun Modifier.islandGlassChrome(
                 )
             } else {
                 listOf(
-                    Color.White.copy(alpha = 0.24f),
-                    Color.White.copy(alpha = 0.09f),
-                    Color.White.copy(alpha = 0.04f)
+                    Color.White.copy(alpha = if (hasDarkBend) 0.34f else 0.24f),
+                    Color.White.copy(alpha = if (hasDarkBend) 0.13f else 0.09f),
+                    Color.White.copy(alpha = 0.05f)
                 )
             }
         )

@@ -1890,14 +1890,17 @@ class Round7FollowUp4FeatureTest {
 
     @Test
     fun `followUp12_2 lock screen quick tile placed in first row without take6 truncation`() {
+        // Superseded by follow-up #18 §1 (Alex phone test): LOCK_SCREEN is excluded from the
+        // island Tools grid so default toggles form 6 aligned tiles (2 rows of 3, no scroll).
+        // The lock action remains reachable from the app Tools tab bento tile and Settings toggle.
         val defaults = IslandSettings().includedQuickToggles
         val resolvedOn = com.example.island.resolveToolsGridToggles(defaults, lockScreenActionEnabled = true)
-        val lockIdx = resolvedOn.indexOf(com.example.system.QuickToggleType.LOCK_SCREEN)
-        assertTrue("LOCK_SCREEN must be in first row (0..2), was $lockIdx", lockIdx in 0..2)
-        assertTrue("All 7 enabled primary toggles must remain reachable", resolvedOn.size >= 7)
+        assertFalse("LOCK_SCREEN must be excluded from island grid (#18 §1)", com.example.system.QuickToggleType.LOCK_SCREEN in resolvedOn)
+        assertEquals("Default island Tools grid must have 6 tiles (2 rows of 3)", 6, resolvedOn.size)
 
         val resolvedOff = com.example.island.resolveToolsGridToggles(defaults, lockScreenActionEnabled = false)
         assertFalse("LOCK_SCREEN must be excluded when disabled", com.example.system.QuickToggleType.LOCK_SCREEN in resolvedOff)
+        assertEquals(6, resolvedOff.size)
     }
 
     @Test

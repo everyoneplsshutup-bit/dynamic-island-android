@@ -223,12 +223,265 @@ fun HomeHubScreen(
                 // Unobstructed Crimson Horizon Planet Hero Zone (~148 dp matching youtubers742-home-hub.png)
                 Spacer(modifier = Modifier.height(148.dp))
 
+                // Follow-up #18 §5: Live Interactive Island Sandbox restored to the top of the home scroll
+                val sandboxScope = rememberCoroutineScope()
+                val sandboxDragX = remember { Animatable(0f) }
+                val sandboxDragY = remember { Animatable(0f) }
+                val sandboxHold = remember { Animatable(0f) }
+                val sandboxDensity = LocalDensity.current.density
+                val sandboxSlop = LocalViewConfiguration.current.touchSlop
+                val sandboxHaptic = LocalHapticFeedback.current
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = DeadZoneGeometry.FULL_MAX_WIDTH_DP.dp)
+                        .heightIn(max = DeadZoneGeometry.FULL_MAX_HEIGHT_DP.dp)
+                        .align(Alignment.CenterHorizontally)
+                        .pointerInput(settings.animationSpeed) {
+                            val snapSpec = MotionTokens.appleRubberSnapBackSpec<Float>(settings.animationSpeed)
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                var totalDx = 0f
+                                var totalDy = 0f
+                                var dragging = false
+                                val holdJob = sandboxScope.launch {
+                                    kotlinx.coroutines.delay(MotionTokens.HOLD_BLOOM_DELAY_MS)
+                                    val steps = 20
+                                    for (i in 1..steps) {
+                                        if (dragging) break
+                                        val lin = i.toFloat() / steps.toFloat()
+                                        sandboxHold.snapTo(1f - (1f - lin) * (1f - lin) * (1f - lin))
+                                        kotlinx.coroutines.delay(8L)
+                                    }
+                                    if (!dragging) {
+                                        sandboxHaptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                    }
+                                }
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val ch = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                                    if (ch == null || !ch.pressed) break
+                                    if (ch.isConsumed) {
+                                        holdJob.cancel()
+                                        continue
+                                    }
+                                    val d = ch.positionChange()
+                                    totalDx += d.x
+                                    totalDy += d.y
+                                    val dist = kotlin.math.hypot(totalDx, totalDy)
+                                    if (!dragging && dist > sandboxSlop && kotlin.math.abs(totalDy) >= kotlin.math.abs(totalDx)) {
+                                        dragging = true
+                                        holdJob.cancel()
+                                        if (sandboxHold.value > 0f) {
+                                            sandboxScope.launch { sandboxHold.animateTo(0f, snapSpec) }
+                                        }
+                                    }
+                                    if (dragging) {
+                                        val dxDp = totalDx / sandboxDensity
+                                        val dyDp = totalDy / sandboxDensity
+                                        sandboxScope.launch {
+                                            sandboxDragX.snapTo(MotionTokens.rubberBandDrag(dxDp, 14f))
+                                            sandboxDragY.snapTo(MotionTokens.rubberBandDrag(dyDp, 22f))
+                                        }
+                                        ch.consume()
+                                    }
+                                }
+                                holdJob.cancel()
+                                sandboxScope.launch {
+                                    if (sandboxDragX.value != 0f) sandboxScope.launch { sandboxDragX.animateTo(0f, snapSpec) }
+                                    if (sandboxDragY.value != 0f) sandboxScope.launch { sandboxDragY.animateTo(0f, snapSpec) }
+                                    if (sandboxHold.value != 0f) sandboxScope.launch {
+                                        sandboxHold.animateTo(0f, MotionTokens.appleHoldBloomSpec(settings.animationSpeed))
+                                    }
+                                }
+                            }
+                        }
+                        .graphicsLayer {
+                            val holdScale = 1f + sandboxHold.value * 0.035f
+                            val dy = sandboxDragY.value
+                            val downFrac = (dy.coerceAtLeast(0f) / 22f).coerceIn(0f, 1f)
+                            transformOrigin = TransformOrigin(0.5f, 0f)
+                            scaleX = holdScale - downFrac * 0.01f
+                            scaleY = holdScale + downFrac * 0.025f
+                            translationX = sandboxDragX.value * sandboxDensity
+                            translationY = dy * sandboxDensity * 0.5f
+                        }
+                        .islandGlassChrome(
+                            shape = outerShape,
+                            pillStyle = effectivePillStyle,
+                            glassDensity = settings.glassDensity,
+                            reduceGlass = settings.reduceGlass,
+                            solidFallback = settings.solidFallback,
+                            accentColor = accentColor,
+                            isHighlighted = sandboxHold.value > 0.12f,
+                            backdrop = LocalAppBackdrop.current
+                        )
+                        .testTag("home_live_sandbox")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp, bottom = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF24262E))
+                                        .border(1.dp, accentColor, CircleShape)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Live Island · ${islandState.activeTab.title}",
+                                    color = IslandColors.TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            val dotPulse = if (overlayActive) 1.0f else 0.72f
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background((if (overlayActive) IslandColors.AccentGreen else accentColor).copy(alpha = 0.16f))
+                                    .padding(horizontal = 9.dp, vertical = 3.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .graphicsLayer { alpha = dotPulse }
+                                        .clip(CircleShape)
+                                        .background(if (overlayActive) IslandColors.AccentGreen else accentColor)
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = if (overlayActive) "Overlay ON" else "Preview",
+                                    color = if (overlayActive) IslandColors.AccentGreen else accentColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(4.dp))
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false)
+                                .heightIn(min = 150.dp, max = 188.dp)
+                        ) {
+                            AnimatedContent(
+                                targetState = islandState.activeTab,
+                                transitionSpec = {
+                                    MotionTokens.tabSwitchEnterTransition(effectiveStyle) togetherWith
+                                        MotionTokens.tabSwitchExitTransition(effectiveStyle)
+                                },
+                                label = "sandbox_tab"
+                            ) { tab ->
+                                when (tab) {
+                                    IslandTab.MUSIC -> MusicExpandedView(
+                                        state = mediaState,
+                                        accentColor = musicAccent,
+                                        rotateAlbumArt = settings.rotateAlbumArt,
+                                        expandedMarqueeEnabled = settings.expandedLyricsMarquee,
+                                        lyricsOffsetMs = settings.lyricsOffsetMs,
+                                        onTogglePlayPause = {
+                                            if (mediaState.isPlaying) app.soundManager.playMusicPause() else app.soundManager.playMusicPlay()
+                                            app.mediaHub.togglePlayPause()
+                                        },
+                                        onPrevious = {
+                                            app.soundManager.playMusicNext()
+                                            app.mediaHub.skipPrevious()
+                                        },
+                                        onNext = {
+                                            app.soundManager.playMusicNext()
+                                            app.mediaHub.skipNext()
+                                        },
+                                        onSeekTo = { app.mediaHub.seekTo(it) },
+                                        onToggleShuffle = {
+                                            app.soundManager.playToggle(!mediaState.isShuffled)
+                                            app.mediaHub.sendShuffleCommand()
+                                        },
+                                        onCycleRepeat = {
+                                            app.soundManager.playTap()
+                                            app.mediaHub.sendRepeatCommand()
+                                        },
+                                        onToggleLike = {
+                                            app.soundManager.playToggle(!mediaState.isLiked)
+                                            app.mediaHub.sendLikeCommand()
+                                        },
+                                        onOpenPlayer = {
+                                            app.soundManager.playTap()
+                                            app.mediaHub.openPlayerApp()
+                                        },
+                                        onOpenLyricsSettings = onOpenSettings
+                                    )
+                                    IslandTab.TIMER -> TimerStopwatchPanel(
+                                        state = timerState,
+                                        accentColor = accentColor,
+                                        onPickerChanged = { h, m, s -> app.timerEngine.setPickerDuration(h, m, s) },
+                                        onStartTimer = { app.timerEngine.startTimer() },
+                                        onPauseTimer = { app.timerEngine.pauseTimer() },
+                                        onResumeTimer = { app.timerEngine.resumeTimer() },
+                                        onCancelTimer = { app.timerEngine.cancelTimer() },
+                                        onStartStopwatch = { app.timerEngine.startStopwatch() },
+                                        onPauseStopwatch = { app.timerEngine.pauseStopwatch() },
+                                        onResetStopwatch = { app.timerEngine.resetStopwatch() },
+                                        onLapStopwatch = { app.timerEngine.lapStopwatch() },
+                                        onTimerSetSound = { app.soundManager.playTimerSet() },
+                                        onStartSleepTimer = { durationMs -> app.timerEngine.startSleepTimer(durationMs) },
+                                        onAddTime = { deltaMs -> app.timerEngine.addTime(deltaMs) }
+                                    )
+                                    IslandTab.SEARCH -> SearchIslandPanel(app = app, accentColor = accentColor, onCollapse = {})
+                                    IslandTab.TOOLS -> ToolsIslandPanel(
+                                        app = app,
+                                        settings = settings,
+                                        accentColor = accentColor,
+                                        isScreenRecording = islandState.activityQueue.any { it is com.example.island.IslandActivity.ScreenRecording },
+                                        onHaptic = {},
+                                        onCollapse = {}
+                                    )
+                                    IslandTab.VAULT -> VaultIslandPanel(app = app, accentColor = accentColor, onCollapse = {})
+                                    IslandTab.CLIPS -> ClipsIslandPanel(app = app, accentColor = accentColor)
+                                    IslandTab.NOTES -> NotesIslandPanel(app = app, accentColor = accentColor)
+                                    IslandTab.MEMO -> MemoIslandPanel(app = app, accentColor = accentColor)
+                                    IslandTab.ALERTS -> AlertsIslandPanel(app = app, state = islandState, accentColor = accentColor)
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(2.dp))
+
+                        BottomChooserBar(
+                            settings = settings,
+                            activeTab = islandState.activeTab,
+                            isMoreOpen = islandState.isMoreRowOpen,
+                            accentColor = accentColor,
+                            useLightGlass = useGlass,
+                            onSelectTab = { app.islandController.selectTab(it) },
+                            onToggleMore = { app.islandController.toggleMoreRow() }
+                        )
+                    }
+                }
+
                 // Active / Inactive Overlay Status Banner Card matching youtubers742-home-hub.png
                 ObsidianGlassCard(
                     highlighted = !overlayActive,
                     cornerRadius = 20.dp,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                    onClick = onOpenWizard
+                    onClick = onOpenWizard,
+                    modifier = Modifier.testTag("home_overlay_status_banner")
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Box(
@@ -594,258 +847,6 @@ fun HomeHubScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                }
-
-                // Live Interactive Island Sandbox placed cleanly at bottom so top reveals Crimson Horizon Planet Hero
-                val sandboxScope = rememberCoroutineScope()
-                val sandboxDragX = remember { Animatable(0f) }
-                val sandboxDragY = remember { Animatable(0f) }
-                val sandboxHold = remember { Animatable(0f) }
-                val sandboxDensity = LocalDensity.current.density
-                val sandboxSlop = LocalViewConfiguration.current.touchSlop
-                val sandboxHaptic = LocalHapticFeedback.current
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .widthIn(max = DeadZoneGeometry.FULL_MAX_WIDTH_DP.dp)
-                        .heightIn(max = DeadZoneGeometry.FULL_MAX_HEIGHT_DP.dp)
-                        .align(Alignment.CenterHorizontally)
-                        .pointerInput(settings.animationSpeed) {
-                            val snapSpec = MotionTokens.appleRubberSnapBackSpec<Float>(settings.animationSpeed)
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                var totalDx = 0f
-                                var totalDy = 0f
-                                var dragging = false
-                                val holdJob = sandboxScope.launch {
-                                    kotlinx.coroutines.delay(MotionTokens.HOLD_BLOOM_DELAY_MS)
-                                    val steps = 20
-                                    for (i in 1..steps) {
-                                        if (dragging) break
-                                        val lin = i.toFloat() / steps.toFloat()
-                                        sandboxHold.snapTo(1f - (1f - lin) * (1f - lin) * (1f - lin))
-                                        kotlinx.coroutines.delay(8L)
-                                    }
-                                    if (!dragging) {
-                                        sandboxHaptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                                    }
-                                }
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val ch = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
-                                    if (ch == null || !ch.pressed) break
-                                    if (ch.isConsumed) {
-                                        holdJob.cancel()
-                                        continue
-                                    }
-                                    val d = ch.positionChange()
-                                    totalDx += d.x
-                                    totalDy += d.y
-                                    val dist = kotlin.math.hypot(totalDx, totalDy)
-                                    if (!dragging && dist > sandboxSlop && kotlin.math.abs(totalDy) >= kotlin.math.abs(totalDx)) {
-                                        dragging = true
-                                        holdJob.cancel()
-                                        if (sandboxHold.value > 0f) {
-                                            sandboxScope.launch { sandboxHold.animateTo(0f, snapSpec) }
-                                        }
-                                    }
-                                    if (dragging) {
-                                        val dxDp = totalDx / sandboxDensity
-                                        val dyDp = totalDy / sandboxDensity
-                                        sandboxScope.launch {
-                                            sandboxDragX.snapTo(MotionTokens.rubberBandDrag(dxDp, 14f))
-                                            sandboxDragY.snapTo(MotionTokens.rubberBandDrag(dyDp, 22f))
-                                        }
-                                        ch.consume()
-                                    }
-                                }
-                                holdJob.cancel()
-                                sandboxScope.launch {
-                                    if (sandboxDragX.value != 0f) sandboxScope.launch { sandboxDragX.animateTo(0f, snapSpec) }
-                                    if (sandboxDragY.value != 0f) sandboxScope.launch { sandboxDragY.animateTo(0f, snapSpec) }
-                                    if (sandboxHold.value != 0f) sandboxScope.launch {
-                                        sandboxHold.animateTo(0f, MotionTokens.appleHoldBloomSpec(settings.animationSpeed))
-                                    }
-                                }
-                            }
-                        }
-                        .graphicsLayer {
-                            val holdScale = 1f + sandboxHold.value * 0.035f
-                            val dy = sandboxDragY.value
-                            val downFrac = (dy.coerceAtLeast(0f) / 22f).coerceIn(0f, 1f)
-                            transformOrigin = TransformOrigin(0.5f, 0f)
-                            scaleX = holdScale - downFrac * 0.01f
-                            scaleY = holdScale + downFrac * 0.025f
-                            translationX = sandboxDragX.value * sandboxDensity
-                            translationY = dy * sandboxDensity * 0.5f
-                        }
-                        .islandGlassChrome(
-                            shape = outerShape,
-                            pillStyle = effectivePillStyle,
-                            glassDensity = settings.glassDensity,
-                            reduceGlass = settings.reduceGlass,
-                            solidFallback = settings.solidFallback,
-                            accentColor = accentColor,
-                            isHighlighted = sandboxHold.value > 0.12f,
-                            backdrop = LocalAppBackdrop.current
-                        )
-                        .testTag("home_live_sandbox")
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 6.dp, bottom = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(16.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFF24262E))
-                                        .border(1.dp, accentColor, CircleShape)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = "Live Island · ${islandState.activeTab.title}",
-                                    color = IslandColors.TextPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                            val dotPulse = if (overlayActive) 1.0f else 0.72f
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background((if (overlayActive) IslandColors.AccentGreen else accentColor).copy(alpha = 0.16f))
-                                    .padding(horizontal = 9.dp, vertical = 3.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .graphicsLayer { alpha = dotPulse }
-                                        .clip(CircleShape)
-                                        .background(if (overlayActive) IslandColors.AccentGreen else accentColor)
-                                )
-                                Spacer(Modifier.width(5.dp))
-                                Text(
-                                    text = if (overlayActive) "Overlay ON" else "Preview",
-                                    color = if (overlayActive) IslandColors.AccentGreen else accentColor,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(4.dp))
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f, fill = false)
-                                .heightIn(min = 150.dp, max = 188.dp)
-                        ) {
-                            AnimatedContent(
-                                targetState = islandState.activeTab,
-                                transitionSpec = {
-                                    MotionTokens.tabSwitchEnterTransition(effectiveStyle) togetherWith
-                                        MotionTokens.tabSwitchExitTransition(effectiveStyle)
-                                },
-                                label = "sandbox_tab"
-                            ) { tab ->
-                                when (tab) {
-                                    IslandTab.MUSIC -> MusicExpandedView(
-                                        state = mediaState,
-                                        accentColor = musicAccent,
-                                        rotateAlbumArt = settings.rotateAlbumArt,
-                                        expandedMarqueeEnabled = settings.expandedLyricsMarquee,
-                                        lyricsOffsetMs = settings.lyricsOffsetMs,
-                                        onTogglePlayPause = {
-                                            if (mediaState.isPlaying) app.soundManager.playMusicPause() else app.soundManager.playMusicPlay()
-                                            app.mediaHub.togglePlayPause()
-                                        },
-                                        onPrevious = {
-                                            app.soundManager.playMusicNext()
-                                            app.mediaHub.skipPrevious()
-                                        },
-                                        onNext = {
-                                            app.soundManager.playMusicNext()
-                                            app.mediaHub.skipNext()
-                                        },
-                                        onSeekTo = { app.mediaHub.seekTo(it) },
-                                        onToggleShuffle = {
-                                            app.soundManager.playToggle(!mediaState.isShuffled)
-                                            app.mediaHub.sendShuffleCommand()
-                                        },
-                                        onCycleRepeat = {
-                                            app.soundManager.playTap()
-                                            app.mediaHub.sendRepeatCommand()
-                                        },
-                                        onToggleLike = {
-                                            app.soundManager.playToggle(!mediaState.isLiked)
-                                            app.mediaHub.sendLikeCommand()
-                                        },
-                                        onOpenPlayer = {
-                                            app.soundManager.playTap()
-                                            app.mediaHub.openPlayerApp()
-                                        },
-                                        onOpenLyricsSettings = onOpenSettings
-                                    )
-                                    IslandTab.TIMER -> TimerStopwatchPanel(
-                                        state = timerState,
-                                        accentColor = accentColor,
-                                        onPickerChanged = { h, m, s -> app.timerEngine.setPickerDuration(h, m, s) },
-                                        onStartTimer = { app.timerEngine.startTimer() },
-                                        onPauseTimer = { app.timerEngine.pauseTimer() },
-                                        onResumeTimer = { app.timerEngine.resumeTimer() },
-                                        onCancelTimer = { app.timerEngine.cancelTimer() },
-                                        onStartStopwatch = { app.timerEngine.startStopwatch() },
-                                        onPauseStopwatch = { app.timerEngine.pauseStopwatch() },
-                                        onResetStopwatch = { app.timerEngine.resetStopwatch() },
-                                        onLapStopwatch = { app.timerEngine.lapStopwatch() },
-                                        onTimerSetSound = { app.soundManager.playTimerSet() },
-                                        onStartSleepTimer = { durationMs -> app.timerEngine.startSleepTimer(durationMs) },
-                                        onAddTime = { deltaMs -> app.timerEngine.addTime(deltaMs) }
-                                    )
-                                    IslandTab.SEARCH -> SearchIslandPanel(app = app, accentColor = accentColor, onCollapse = {})
-                                    IslandTab.TOOLS -> ToolsIslandPanel(
-                                        app = app,
-                                        settings = settings,
-                                        accentColor = accentColor,
-                                        isScreenRecording = islandState.activityQueue.any { it is com.example.island.IslandActivity.ScreenRecording },
-                                        onHaptic = {},
-                                        onCollapse = {}
-                                    )
-                                    IslandTab.VAULT -> VaultIslandPanel(app = app, accentColor = accentColor, onCollapse = {})
-                                    IslandTab.CLIPS -> ClipsIslandPanel(app = app, accentColor = accentColor)
-                                    IslandTab.NOTES -> NotesIslandPanel(app = app, accentColor = accentColor)
-                                    IslandTab.MEMO -> MemoIslandPanel(app = app, accentColor = accentColor)
-                                    IslandTab.ALERTS -> AlertsIslandPanel(app = app, state = islandState, accentColor = accentColor)
-                                }
-                            }
-                        }
-
-                        Spacer(Modifier.height(2.dp))
-
-                        BottomChooserBar(
-                            settings = settings,
-                            activeTab = islandState.activeTab,
-                            isMoreOpen = islandState.isMoreRowOpen,
-                            accentColor = accentColor,
-                            useLightGlass = useGlass,
-                            onSelectTab = { app.islandController.selectTab(it) },
-                            onToggleMore = { app.islandController.toggleMoreRow() }
-                        )
-                    }
                 }
             }
         }

@@ -334,9 +334,20 @@ fun SearchIslandPanel(
         if (recentPackageHistory.size > 6) recentPackageHistory.removeAt(recentPackageHistory.lastIndex)
     }
 
+    var isFloatingSidebarOpen by remember { mutableStateOf(false) }
+    val floatingPkgs = settings.floatingAppPackages
+    val floatingSet = remember(floatingPkgs) { floatingPkgs.toSet() }
+    val onToggleFloatingApp: (String) -> Unit = { pkg ->
+        coroutineScope.launch {
+            app.settingsRepository.update { current ->
+                current.copy(floatingAppPackages = toggleFloatingAppPackage(current.floatingAppPackages, pkg))
+            }
+        }
+    }
+
     val executeLaunch: (LaunchableApp, Boolean) -> Unit = { target, forceFloating ->
         recordLaunchedPkg(target.packageName)
-        if (forceFloating || (settings.floatingEnabled && target.packageName in settings.floatingAppPackages)) {
+        if (shouldLaunchAppFloating(target.packageName, settings, forceFloating)) {
             app.soundManager.playExpand()
             val launchResult = app.floatingWindowManager.launchAppInFloatingWindow(target.packageName)
             app.islandController.showTransientBanner("Floating: ${launchResult.pathUsed.title}")
@@ -503,7 +514,7 @@ fun SearchIslandPanel(
             }
         }
 
-        if (pinnedApps.isNotEmpty() || recentApps.isNotEmpty()) {
+        if (settings.floatingEnabled || pinnedApps.isNotEmpty() || recentApps.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -514,6 +525,29 @@ fun SearchIslandPanel(
                     .horizontalScroll(rememberScrollState())
                     .testTag("search_pinned_section")
             ) {
+                if (settings.floatingEnabled) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(
+                                if (isFloatingSidebarOpen) accentColor else accentColor.copy(alpha = 0.22f)
+                            )
+                            .clickable {
+                                app.soundManager.playTap()
+                                isFloatingSidebarOpen = !isFloatingSidebarOpen
+                            }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                            .testTag("search_floating_sidebar_toggle")
+                    ) {
+                        val badge = if (floatingPkgs.isNotEmpty()) " ${floatingPkgs.size}" else ""
+                        Text(
+                            text = "FLOAT$badge",
+                            color = if (isFloatingSidebarOpen) Color.Black else accentColor,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
                 if (pinnedApps.isNotEmpty()) {
                     Box(
                         modifier = Modifier
@@ -566,40 +600,53 @@ fun SearchIslandPanel(
 
         Spacer(Modifier.height(4.dp))
 
-        SpotlightBodyDeck(
-            modifier = Modifier.fillMaxWidth().weight(1f),
-            isQueryActive = isQueryActive,
-            query = searchQuery,
-            searchResults = searchResults,
-            indexedRows = indexedRows,
-            indexPositions = indexPositions,
-            indexLetters = indexLetters,
-            pinnedSet = pinnedSet,
-            floatingEnabled = settings.floatingEnabled,
-            accentColor = accentColor,
-            useGlass = useGlass,
-            listState = scrollState,
-            activeIndexLetter = scrubbedIndexLetter,
-            onScrubLetterChanged = { letter ->
-                scrubbedIndexLetter = letter
-                if (letter != null) {
-                    val targetRow = indexPositions[letter] ?: 0
-                    coroutineScope.launch { scrollState.scrollToItem(targetRow) }
+        if (isFloatingSidebarOpen && settings.floatingEnabled) {
+            FloatingAppsPickerSidebar(
+                apps = installedApps,
+                floatingPackages = floatingPkgs,
+                floatingSet = floatingSet,
+                accentColor = accentColor,
+                onTogglePackage = onToggleFloatingApp,
+                onLaunchFloating = { target -> executeLaunch(target, false) },
+                onClose = { isFloatingSidebarOpen = false },
+                modifier = Modifier.fillMaxWidth().weight(1f)
+            )
+        } else {
+            SpotlightBodyDeck(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                isQueryActive = isQueryActive,
+                query = searchQuery,
+                searchResults = searchResults,
+                indexedRows = indexedRows,
+                indexPositions = indexPositions,
+                indexLetters = indexLetters,
+                pinnedSet = pinnedSet,
+                floatingEnabled = settings.floatingEnabled,
+                accentColor = accentColor,
+                useGlass = useGlass,
+                listState = scrollState,
+                activeIndexLetter = scrubbedIndexLetter,
+                onScrubLetterChanged = { letter ->
+                    scrubbedIndexLetter = letter
+                    if (letter != null) {
+                        val targetRow = indexPositions[letter] ?: 0
+                        coroutineScope.launch { scrollState.scrollToItem(targetRow) }
+                    }
+                },
+                onLaunchWebSearch = {
+                    app.soundManager.playSearchOpen()
+                    app.searchEngine.launchWebSearch(searchQuery, preferFloating = false)
+                    onCollapse()
+                },
+                onLaunchApp = { target, forceFloat -> executeLaunch(target, forceFloat) },
+                onTogglePin = onTogglePin,
+                onCopyNote = { note ->
+                    app.soundManager.playTap()
+                    app.clipboardMonitor.copyToClipboard(note.content)
+                    app.islandController.showTransientBanner("Copied note")
                 }
-            },
-            onLaunchWebSearch = {
-                app.soundManager.playSearchOpen()
-                app.searchEngine.launchWebSearch(searchQuery, preferFloating = false)
-                onCollapse()
-            },
-            onLaunchApp = { target, forceFloat -> executeLaunch(target, forceFloat) },
-            onTogglePin = onTogglePin,
-            onCopyNote = { note ->
-                app.soundManager.playTap()
-                app.clipboardMonitor.copyToClipboard(note.content)
-                app.islandController.showTransientBanner("Copied note")
-            }
-        )
+            )
+        }
 
         Spacer(Modifier.height(3.dp))
 
@@ -4068,27 +4115,177 @@ fun AlertsIslandPanel(
 }
 
 /**
- * Resolves the island Tools panel quick-toggle grid without truncating via .take(6).
- * When [lockScreenActionEnabled] is true, [QuickToggleType.LOCK_SCREEN] is placed in
- * the first row (index <= 2) while preserving all other enabled toggles in order.
+ * Follow-up #18 §1: Resolves the island Tools panel quick-toggle grid.
+ * Always excludes [QuickToggleType.SELECT_OCR], [QuickToggleType.VAULT_CAPTURE], and
+ * [QuickToggleType.LOCK_SCREEN] regardless of [lockScreenActionEnabled] so the default grid is
+ * 6 tiles (2 aligned rows of 3, content height 170 dp <= 220 dp cap, zero scroll).
+ * The lock action remains reachable from the app's Tools-tab "Lock Screen" bento tile and Settings toggle.
  */
 internal fun resolveToolsGridToggles(
     includedQuickToggles: List<QuickToggleType>,
     lockScreenActionEnabled: Boolean
 ): List<QuickToggleType> {
-    val primary = includedQuickToggles.filter {
+    @Suppress("UNUSED_EXPRESSION")
+    lockScreenActionEnabled
+    return includedQuickToggles.filter {
         it != QuickToggleType.SELECT_OCR &&
             it != QuickToggleType.VAULT_CAPTURE &&
-            (it != QuickToggleType.LOCK_SCREEN || lockScreenActionEnabled)
+            it != QuickToggleType.LOCK_SCREEN
     }
-    val base = if (primary.isNotEmpty()) primary.toMutableList() else includedQuickToggles.toMutableList()
-    if (lockScreenActionEnabled) {
-        base.remove(QuickToggleType.LOCK_SCREEN)
-        val insertIndex = 2.coerceAtMost(base.size)
-        base.add(insertIndex, QuickToggleType.LOCK_SCREEN)
-    } else {
-        base.remove(QuickToggleType.LOCK_SCREEN)
-    }
-    return base
 }
+
+/**
+ * Follow-up #18 §4b: Pure helper toggling [packageName] in the saved floating-window apps list.
+ */
+internal fun toggleFloatingAppPackage(
+    current: List<String>,
+    packageName: String
+): List<String> = if (packageName in current) {
+    current.filterNot { it == packageName }
+} else {
+    current + packageName
+}
+
+/**
+ * Follow-up #18 §4b: Returns true when tapping [packageName] should launch in a floating window.
+ */
+internal fun shouldLaunchAppFloating(
+    packageName: String,
+    settings: IslandSettings,
+    forceFloating: Boolean = false
+): Boolean = forceFloating || (settings.floatingEnabled && packageName in settings.floatingAppPackages)
+
+/**
+ * Follow-up #18 §4b: MIUI-style in-island floating-window apps sidebar & picker.
+ * Lives behind the Search/Apps panel "FLOAT" chip (does not add a tile to the 6-tile Tools grid).
+ */
+@Composable
+internal fun FloatingAppsPickerSidebar(
+    apps: List<LaunchableApp>,
+    floatingPackages: List<String>,
+    floatingSet: Set<String>,
+    accentColor: Color,
+    onTogglePackage: (String) -> Unit,
+    onLaunchFloating: (LaunchableApp) -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val pickedApps = remember(apps, floatingPackages) {
+        val map = apps.associateBy { it.packageName }
+        floatingPackages.mapNotNull { map[it] }
+    }
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.White.copy(alpha = 0.06f))
+            .border(0.8.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .testTag("floating_apps_picker_sheet")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Floating Apps (${floatingPackages.size})",
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Done",
+                color = accentColor,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onClose)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                    .testTag("floating_apps_picker_done")
+            )
+        }
+        if (pickedApps.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .testTag("floating_apps_launch_strip")
+            ) {
+                pickedApps.forEach { target ->
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(accentColor.copy(alpha = 0.24f))
+                            .border(0.8.dp, accentColor.copy(alpha = 0.6f), CircleShape)
+                            .clickable { onLaunchFloating(target) }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                            .testTag("floating_launch_chip_${target.packageName}")
+                    ) {
+                        Text(
+                            text = target.label,
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Column(
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+        ) {
+            if (apps.isEmpty()) {
+                Text(
+                    text = "Loading installed apps…",
+                    color = IslandColors.TextSecondary,
+                    fontSize = 10.sp
+                )
+            } else {
+                apps.forEach { item ->
+                    val selected = item.packageName in floatingSet
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (selected) accentColor.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.03f)
+                            )
+                            .clickable { onTogglePackage(item.packageName) }
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                            .testTag("floating_pick_row_${item.packageName}")
+                    ) {
+                        Text(
+                            text = item.label,
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = if (selected) "FLOAT ON" else "ADD",
+                            color = if (selected) accentColor else IslandColors.TextSecondary,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 

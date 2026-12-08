@@ -90,7 +90,7 @@ class MediaProjectionCaptureService : Service() {
                 settings.islandEnabled &&
                 !settings.solidFallback &&
                 !settings.reduceGlass &&
-                settings.pillStyle == PillStyle.LIQUID_GLASS
+                (settings.pillStyle == PillStyle.LIQUID_GLASS || settings.pillStyle == PillStyle.BLACK)
         }
 
         fun formatScreenRecordingFilename(
@@ -806,8 +806,16 @@ class MediaProjectionCaptureService : Service() {
                         }
                         returningFromOpen = true
                         app.liveBackdropManager.onPanelClosed()
-                        // Allow panel collapse animation + blur release to finish before any idle capture
+                        // Allow panel collapse animation + deferred relayout to finish before any idle capture
+                        android.util.Log.d(
+                            "IslandCloseFlash",
+                            "postCloseGraceStart delayMs=${LiveBackdropManager.POST_CLOSE_CAPTURE_GRACE_MS} style=${latestSettings.pillStyle}"
+                        )
                         delay(LiveBackdropManager.POST_CLOSE_CAPTURE_GRACE_MS)
+                        android.util.Log.d(
+                            "IslandCloseFlash",
+                            "postCloseGraceEnd resumingIdleCapture style=${latestSettings.pillStyle}"
+                        )
                         continue
                     }
 
@@ -816,6 +824,7 @@ class MediaProjectionCaptureService : Service() {
                         _isActivelyCapturingBackdrop.value = true
                         if (returningFromOpen) {
                             returningFromOpen = false
+                            android.util.Log.d("IslandCloseFlash", "postCloseFirstIdleCapturePass")
                         }
                     } else {
                         app.liveBackdropManager.evaluateStaleness()

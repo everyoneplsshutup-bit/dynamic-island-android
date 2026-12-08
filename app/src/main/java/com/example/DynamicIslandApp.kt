@@ -156,11 +156,14 @@ class DynamicIslandApp : Application() {
                 calendarMonitor.setEnabled(
                     s.calendarEventsEnabled && s.eventConfig(com.example.system.EventKind.CALENDAR).enabled
                 )
-                val liquidAllowed = s.pillStyle == com.example.system.PillStyle.LIQUID_GLASS &&
+                val liquidAllowed = (
+                    s.pillStyle == com.example.system.PillStyle.LIQUID_GLASS ||
+                        s.pillStyle == com.example.system.PillStyle.BLACK
+                    ) &&
                     !s.reduceGlass &&
                     !s.solidFallback
                 if (!liquidAllowed) {
-                    liveBackdropManager.onProjectionSessionStopped("Liquid Glass disabled")
+                    liveBackdropManager.onProjectionSessionStopped("Live bend disabled")
                     runCatching {
                         stopService(android.content.Intent(this@DynamicIslandApp, com.example.ocr.MediaProjectionCaptureService::class.java))
                     }

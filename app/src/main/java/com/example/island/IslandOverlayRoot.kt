@@ -267,18 +267,40 @@ private fun DrawScope.drawMorphCapsuleChrome(
     val g = glassAlpha.coerceIn(0f, 1f)
 
     if (effectiveStyle == PillStyle.BLACK) {
+        val darkLiveUsable = com.example.ui.theme.shouldComposeAgslBend(
+            pillStyle = pillStyle,
+            reduceGlass = reduceGlass,
+            solidFallback = solidFallback,
+            hasUsableSnapshot = liveBackdrop?.isUsableAt(android.os.SystemClock.elapsedRealtime()) == true
+        )
+        if (darkLiveUsable && g > 0.01f) {
+            drawLiveMorphBackdrop(
+                painter = livePainter,
+                snapshot = liveBackdrop,
+                originInScreenPx = originInScreenPx,
+                left = left,
+                widthPx = w,
+                heightPx = h,
+                cornerRadius = corner
+            )
+        }
+        val darkTintAlpha = if (darkLiveUsable && g > 0.01f) {
+            1.0f * (1f - g) + com.example.ui.theme.DARK_STYLE_BEND_TINT_ALPHA * g
+        } else {
+            1.0f
+        }
         drawRoundRect(
-            color = IslandColors.PillBlack,
+            color = IslandColors.PillBlack.copy(alpha = darkTintAlpha),
             topLeft = Offset(left, 0f),
             size = Size(w, h),
             cornerRadius = corner
         )
-        // §3-6: Subtle top sheen + vertical specular rim so Dark style has Apple dark-island depth
+        // Subtle top sheen + vertical specular rim so Dark style keeps deep Apple dark-island identity
         drawRoundRect(
             brush = Brush.verticalGradient(
                 colorStops = arrayOf(
-                    0.0f to Color.White.copy(alpha = 0.09f),
-                    0.26f to Color.White.copy(alpha = 0.025f),
+                    0.0f to Color.White.copy(alpha = if (darkLiveUsable) 0.14f else 0.09f),
+                    0.26f to Color.White.copy(alpha = 0.03f),
                     1.0f to Color.Transparent
                 ),
                 startY = 0f,
@@ -293,7 +315,11 @@ private fun DrawScope.drawMorphCapsuleChrome(
                 colors = if (isHighlighted) {
                     listOf(Color.White.copy(alpha = 0.42f), accentColor.copy(alpha = 0.72f), Color.White.copy(alpha = 0.14f))
                 } else {
-                    listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.09f), Color.White.copy(alpha = 0.04f))
+                    listOf(
+                        Color.White.copy(alpha = if (darkLiveUsable) 0.34f else 0.24f),
+                        Color.White.copy(alpha = if (darkLiveUsable) 0.13f else 0.09f),
+                        Color.White.copy(alpha = 0.05f)
+                    )
                 },
                 startY = 0f,
                 endY = h
@@ -708,30 +734,57 @@ fun IslandOverlayRoot(
         (morphHeightDpState.value / targetContainerHeightDp.coerceAtLeast(1f)) >= MotionTokens.HANDOVER_FRACTION_THRESHOLD ||
         (morphWidthDpState.value / targetContainerWidthDp.coerceAtLeast(1f)) >= MotionTokens.HANDOVER_FRACTION_THRESHOLD
 
+    // Follow-up #18 §4a A1: staggered panel reveal gates (header 0ms -> body 70ms -> chooser 140ms)
+    // Follow-up #18 §2: close content fade coupled to close-spring settle duration (single clock)
+    val closeContentFadeMs = MotionTokens.closeContentFadeDurationMs(effectiveStyle, durationScale)
+    var headerRevealGate by remember { mutableStateOf(false) }
+    var bodyRevealGate by remember { mutableStateOf(false) }
+    var chooserRevealGate by remember { mutableStateOf(false) }
+    LaunchedEffect(isOpenContainerTarget, state.mode, handoverReached, effectiveStyle, durationScale) {
+        if (!isOpenContainerTarget || !handoverReached) {
+            headerRevealGate = false
+            bodyRevealGate = false
+            chooserRevealGate = false
+            return@LaunchedEffect
+        }
+        val bodyDelay = MotionTokens.scaledRevealDelayMs(MotionTokens.BODY_REVEAL_DELAY_MS, effectiveStyle, durationScale)
+        val chooserDelay = MotionTokens.scaledRevealDelayMs(MotionTokens.CHOOSER_REVEAL_DELAY_MS, effectiveStyle, durationScale)
+        headerRevealGate = true
+        if (bodyDelay > 0L) kotlinx.coroutines.delay(bodyDelay)
+        bodyRevealGate = true
+        if (state.mode == IslandMode.EXPANDED) {
+            val delta = (chooserDelay - bodyDelay).coerceAtLeast(0L)
+            if (delta > 0L) kotlinx.coroutines.delay(delta)
+            chooserRevealGate = true
+        } else {
+            chooserRevealGate = false
+        }
+    }
+
     val headerRevealState = animateFloatAsState(
-        targetValue = if (isOpenContainerTarget && handoverReached) 1f else 0f,
+        targetValue = if (headerRevealGate) 1f else 0f,
         animationSpec = when {
             effectiveStyle == AnimationStyle.NONE -> snap()
             isOpenContainerTarget -> MotionTokens.round7HandoverSpec(effectiveStyle, durationScale)
-            else -> tween(durationMillis = MotionTokens.CLOSE_CONTENT_FADE_MS, easing = FastOutLinearInEasing)
+            else -> tween(durationMillis = closeContentFadeMs, easing = FastOutLinearInEasing)
         },
         label = "header_reveal"
     )
     val bodyRevealState = animateFloatAsState(
-        targetValue = if (isOpenContainerTarget && handoverReached) 1f else 0f,
+        targetValue = if (bodyRevealGate) 1f else 0f,
         animationSpec = when {
             effectiveStyle == AnimationStyle.NONE -> snap()
             isOpenContainerTarget -> MotionTokens.round7HandoverSpec(effectiveStyle, durationScale)
-            else -> tween(durationMillis = MotionTokens.CLOSE_CONTENT_FADE_MS, easing = FastOutLinearInEasing)
+            else -> tween(durationMillis = closeContentFadeMs, easing = FastOutLinearInEasing)
         },
         label = "body_reveal"
     )
     val chooserRevealState = animateFloatAsState(
-        targetValue = if (state.mode == IslandMode.EXPANDED && handoverReached) 1f else 0f,
+        targetValue = if (chooserRevealGate && state.mode == IslandMode.EXPANDED) 1f else 0f,
         animationSpec = when {
             effectiveStyle == AnimationStyle.NONE -> snap()
             state.mode == IslandMode.EXPANDED -> MotionTokens.round7HandoverSpec(effectiveStyle, durationScale)
-            else -> tween(durationMillis = MotionTokens.CLOSE_CONTENT_FADE_MS, easing = FastOutLinearInEasing)
+            else -> tween(durationMillis = closeContentFadeMs, easing = FastOutLinearInEasing)
         },
         label = "chooser_reveal"
     )
@@ -942,12 +995,13 @@ fun IslandOverlayRoot(
                 AnimatedContent(
                     targetState = stageKey,
                     transitionSpec = {
-                        // S6 + Item #1: Delay stage swap back to pill until close morph settles so the
-                        // closing capsule never flashes or crossfades mid-shrink on 120Hz displays.
+                        // Follow-up #18 §2: Couple stage swap directly to the close spring's settle time
+                        // so morph, content fade, and stage swap finish on ONE clock across all speeds.
                         val isReturningToPill = (initialState in 1..3) && (targetState == 0 || targetState == 4 || targetState == 5)
+                        val closeStageMs = MotionTokens.closeStageSwapDurationMs(effectiveStyle, durationScale)
                         when {
                             effectiveStyle == AnimationStyle.NONE -> fadeIn(tween(0)) togetherWith fadeOut(tween(0))
-                            isReturningToPill -> fadeIn(tween(110, delayMillis = STAGE_RETURN_TO_PILL_DELAY_MS)) togetherWith fadeOut(tween(STAGE_RETURN_TO_PILL_DELAY_MS))
+                            isReturningToPill -> fadeIn(tween(90, delayMillis = closeStageMs)) togetherWith fadeOut(tween(closeStageMs))
                             else -> fadeIn(tween(140)) togetherWith fadeOut(tween(100))
                         }
                     },

@@ -74,11 +74,58 @@ object MotionTokens {
     const val ROUND7_OPEN_DAMPING = 0.74f
     const val ROUND7_OPEN_STIFFNESS = 247f
     const val ROUND7_CLOSE_DAMPING = Spring.DampingRatioNoBouncy // 1.0f
-    const val ROUND7_CLOSE_STIFFNESS = 341f
+    // Follow-up #18 §4a A2: raise close stiffness to documented collapse target (~240ms settle at 1.0x)
+    const val ROUND7_CLOSE_STIFFNESS = COLLAPSE_STIFFNESS // 950f
     const val ROUND7_HANDOVER_DAMPING = Spring.DampingRatioNoBouncy // 1.0f
     const val ROUND7_HANDOVER_STIFFNESS = 438f
     const val HANDOVER_FRACTION_THRESHOLD = 0.85f
+    // Follow-up #18 §4a A1: staggered panel reveal delays so header -> body -> chooser cascade smoothly
+    const val HEADER_REVEAL_DELAY_MS = 0
+    const val BODY_REVEAL_DELAY_MS = 70
+    const val CHOOSER_REVEAL_DELAY_MS = 140
+    // Retained for legacy reference; live close fades use closeContentFadeDurationMs() (coupled single clock)
     const val CLOSE_CONTENT_FADE_MS = 300
+
+    /**
+     * Follow-up #18 §2: Computes critically-damped close-spring settle duration (ms) from
+     * [ROUND7_CLOSE_STIFFNESS] scaled by [durationScale] so content fade, stage swap, and
+     * deferred window relayout all run on ONE coupled clock (~240 ms at 1.0x).
+     * For zeta = 1.0, residual displacement drops below ~1% around t ≈ 7.4 / sqrt(k) s.
+     */
+    fun closeSettleDurationMs(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): Int {
+        if (style == AnimationStyle.NONE) return 0
+        val effectiveStiffness = ROUND7_CLOSE_STIFFNESS * durationScale.coerceIn(0.5f, 1.8f)
+        val settleMs = (7400.0 / kotlin.math.sqrt(effectiveStiffness.toDouble())).toInt()
+        return settleMs.coerceIn(140, 420)
+    }
+
+    /** Coupled content-fade duration during close (~75% of close-spring settle, never drifting). */
+    fun closeContentFadeDurationMs(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): Int {
+        if (style == AnimationStyle.NONE) return 0
+        return (closeSettleDurationMs(style, durationScale) * 0.75f).toInt().coerceAtLeast(100)
+    }
+
+    /** Coupled AnimatedContent stage-swap duration during close (matches close-spring settle). */
+    fun closeStageSwapDurationMs(
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): Int = closeSettleDurationMs(style, durationScale)
+
+    /** Scales a reveal stagger delay inversely with [durationScale] (0 ms when AnimationStyle.NONE). */
+    fun scaledRevealDelayMs(
+        baseDelayMs: Int,
+        style: AnimationStyle = AnimationStyle.FRUIT,
+        durationScale: Float = 1.0f
+    ): Long {
+        if (style == AnimationStyle.NONE || baseDelayMs <= 0) return 0L
+        return (baseDelayMs / durationScale.coerceIn(0.5f, 1.8f)).toLong().coerceAtLeast(1L)
+    }
 
     fun <T> round7OpenSpec(
         style: AnimationStyle = AnimationStyle.FRUIT,
@@ -415,14 +462,15 @@ object MotionTokens {
                 )
         }
 
+    // Follow-up #18 §4a A3: match exit duration & easing to enter (180 ms) to eliminate 80 ms gap
     fun tabSwitchExitTransition(style: AnimationStyle): ExitTransition =
         if (style == AnimationStyle.NONE) {
             fadeOut(tween(0))
         } else {
-            fadeOut(tween(durationMillis = 100)) +
+            fadeOut(tween(durationMillis = GLASS_FADE_MS, easing = ContentCrossfadeEasing)) +
                 androidx.compose.animation.scaleOut(
                     targetScale = 1.02f,
-                    animationSpec = tween(durationMillis = 100)
+                    animationSpec = tween(durationMillis = GLASS_FADE_MS, easing = ContentCrossfadeEasing)
                 )
         }
 

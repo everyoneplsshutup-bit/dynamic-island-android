@@ -127,6 +127,9 @@ class OverlayWindowHost(
     private var blurReleaseJob: Job? = null
     private var isHoldingBlurForClose: Boolean = false
     private var lastActiveBlurRadius: Int = 0
+    private var interactiveReleaseJob: Job? = null
+    private var wasDrawingInteractive: Boolean = false
+    private var isHoldingInteractiveForClose: Boolean = false
     private val liveCaptureHideHandler: (Boolean) -> Unit = { hidden ->
         setOverlayVisualHiddenForCapture(hidden)
     }
@@ -709,6 +712,10 @@ class OverlayWindowHost(
         snapBackJob?.cancel()
         blurReleaseJob?.cancel()
         blurReleaseJob = null
+        interactiveReleaseJob?.cancel()
+        interactiveReleaseJob = null
+        isHoldingInteractiveForClose = false
+        wasDrawingInteractive = false
         isHoldingBlurForClose = false
         lastActiveBlurRadius = 0
         isContentHiddenForCaptureState.value = false
@@ -764,13 +771,50 @@ class OverlayWindowHost(
         val view = drawingComposeView ?: return
         val params = drawingParams ?: return
 
-        val isInteractive = state.mode == IslandMode.EXPANDED ||
+        val targetInteractive = state.mode == IslandMode.EXPANDED ||
             state.mode == IslandMode.MEDIUM ||
             state.mode == IslandMode.LINE ||
             state.ocrSelection != null ||
             state.isFlashlightCardOpen ||
             state.approvalPrompt != null
-        val needsIme = isInteractive && state.needsKeyboardFocus
+
+        // Follow-up #18 §2: Never fire synchronous updateViewLayout for interactive -> non-interactive
+        // mid-morph (causes a 1-frame window blank/flash on 120 Hz MIUI). Hold the interactive flag
+        // until the close spring settles, then commit the non-interactive flag cleanly.
+        val deferDrop = shouldDeferInteractiveRelayout(
+            wasInteractive = wasDrawingInteractive,
+            targetInteractive = targetInteractive,
+            animationStyle = settings.animationStyle
+        )
+        val isInteractive: Boolean
+        if (targetInteractive) {
+            interactiveReleaseJob?.cancel()
+            interactiveReleaseJob = null
+            isHoldingInteractiveForClose = false
+            wasDrawingInteractive = true
+            isInteractive = true
+        } else if (deferDrop || isHoldingInteractiveForClose) {
+            isInteractive = true
+            if (!isHoldingInteractiveForClose) {
+                isHoldingInteractiveForClose = true
+                val delayMs = resolveCloseRelayoutDelayMs(settings.animationStyle, settings.animationSpeed)
+                android.util.Log.d(
+                    "IslandCloseFlash",
+                    "deferring updateViewLayout interactive->false delayMs=$delayMs mode=${state.mode}"
+                )
+                interactiveReleaseJob?.cancel()
+                interactiveReleaseJob = scope.launch {
+                    delay(delayMs)
+                    isHoldingInteractiveForClose = false
+                    wasDrawingInteractive = false
+                    updateDrawingWindowAttributes(latestState, latestSettings, latestKeepAwake)
+                }
+            }
+        } else {
+            wasDrawingInteractive = false
+            isInteractive = false
+        }
+        val needsIme = targetInteractive && state.needsKeyboardFocus
 
         // S3 + Item #2: Single source of truth for cross-window blur (disabled for alerts & panels
         // so backgrounds stay crisp without unwanted MIUI blur wash or updateViewLayout flash).
@@ -815,6 +859,10 @@ class OverlayWindowHost(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 params.blurBehindRadius = effectiveBlurRadius
             }
+            android.util.Log.d(
+                "IslandCloseFlash",
+                "commit updateViewLayout interactive=$isInteractive mode=${state.mode}"
+            )
             runCatching { wm.updateViewLayout(view, params) }
         }
     }
@@ -1135,6 +1183,24 @@ class OverlayWindowHost(
     }
 
     companion object {
+        /**
+         * Follow-up #18 §2: Returns true when dropping interactive window flags should be deferred
+         * until after the close morph settles (never drop mid-morph when animations are enabled).
+         */
+        internal fun shouldDeferInteractiveRelayout(
+            wasInteractive: Boolean,
+            targetInteractive: Boolean,
+            animationStyle: com.example.system.AnimationStyle
+        ): Boolean = wasInteractive && !targetInteractive && animationStyle != com.example.system.AnimationStyle.NONE
+
+        /** Delay (ms) before committing the non-interactive updateViewLayout after close begins. */
+        internal fun resolveCloseRelayoutDelayMs(
+            animationStyle: com.example.system.AnimationStyle,
+            animationSpeed: Float
+        ): Long {
+            val settle = com.example.ui.theme.MotionTokens.closeSettleDurationMs(animationStyle, animationSpeed)
+            return if (settle <= 0) 0L else settle.toLong() + 32L
+        }
         const val BLUR_RELEASE_SETTLE_DELAY_MS = 620L
 
         /**

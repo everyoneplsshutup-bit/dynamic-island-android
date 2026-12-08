@@ -262,7 +262,7 @@ fun SettingsGroupDetailScreen(
                                                         accentColor = lookAccent,
                                                         isHighlighted = selected,
                                                         backdrop = if (style == PillStyle.APPLE_GLASS) previewStripBackdrop else null,
-                                                        liveBackdrop = if (style == PillStyle.LIQUID_GLASS) previewAgslSnapshot else null
+                                                        liveBackdrop = if (style == PillStyle.LIQUID_GLASS || style == PillStyle.BLACK) previewAgslSnapshot else null
                                                     )
                                                     .clickable { selectPillStyle(style) }
                                                     .padding(horizontal = 8.dp)
@@ -2121,12 +2121,16 @@ internal fun resolveLiveBendStatusText(
     fallbackReason: String?
 ): String = when {
     solidFallback -> "Solid fallback ON — real bend paused."
-    pillStyle == PillStyle.LIQUID_GLASS -> when {
-        isSessionActive && hasBitmap -> "Live AGSL rim bend active."
+    pillStyle == PillStyle.LIQUID_GLASS || pillStyle == PillStyle.BLACK -> when {
+        isSessionActive && hasBitmap -> if (pillStyle == PillStyle.BLACK) {
+            "Live AGSL rim bend active (Dark tint)."
+        } else {
+            "Live AGSL rim bend active."
+        }
         isSessionActive -> "Screen capture active — awaiting idle frame."
         !fallbackReason.isNullOrBlank() -> fallbackReason
         else -> "Ready — grant screen capture for live bend."
     }
-    else -> "Real optical bend needs Liquid Glass."
+    else -> "Real optical bend runs on Liquid Glass or Dark."
 }
 
