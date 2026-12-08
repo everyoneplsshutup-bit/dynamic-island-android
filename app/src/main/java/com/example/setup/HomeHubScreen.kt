@@ -545,19 +545,33 @@ fun HomeHubScreen(
                     }
                 }
 
-                if (settings.accessibilityWasEnabled && !isServiceRunning) {
+                if (!isServiceRunning && (settings.accessibilityWasEnabled || settings.islandEnabled)) {
                     ObsidianGlassCard(highlighted = true) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.Warning, contentDescription = null, tint = IslandColors.AccentOrange)
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Accessibility was switched off", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                                Text("MIUI stopped Accessibility. Re-enable for lock-screen & OCR.", color = IslandColors.TextSecondary, fontSize = 11.sp)
+                                Text("Re-enable Accessibility for interactive island taps & OCR.", color = IslandColors.TextSecondary, fontSize = 11.sp)
                             }
                             Button(
-                                onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } },
+                                onClick = {
+                                    val componentKey = "${context.packageName}/${com.example.island.IslandService::class.java.name}"
+                                    val bundle = android.os.Bundle().apply {
+                                        putString(":settings:fragment_args_key", componentKey)
+                                    }
+                                    val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                                        putExtra(":settings:fragment_args_key", componentKey)
+                                        putExtra(":settings:show_fragment_args", bundle)
+                                    }
+                                    runCatching { context.startActivity(intent) }
+                                        .onFailure {
+                                            runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                                        }
+                                },
                                 colors = ButtonDefaults.buttonColors(containerColor = accentColor),
-                                shape = CircleShape
+                                shape = CircleShape,
+                                modifier = Modifier.testTag("accessibility_recovery_button")
                             ) { Text("Enable", fontSize = 12.sp) }
                         }
                     }

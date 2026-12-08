@@ -656,6 +656,9 @@ class OverlayWindowHost(
         if (added) {
             attachedApp = app
             app.liveBackdropManager.registerOverlayHideHandler(liveCaptureHideHandler)
+            app.liveBackdropManager.registerOverlayDrawSignalProvider {
+                awaitNextDrawingViewDraw()
+            }
             registerBlurListener(wm)
             _isAttached.value = true
             composeView.requestApplyInsets()
@@ -688,8 +691,55 @@ class OverlayWindowHost(
 
     fun setOverlayVisualHiddenForCapture(hidden: Boolean) {
         isContentHiddenForCaptureState.value = hidden
-        if (drawingComposeView?.visibility != View.VISIBLE) {
-            drawingComposeView?.visibility = View.VISIBLE
+        val view = drawingComposeView
+        if (view != null) {
+            if (view.visibility != View.VISIBLE) {
+                view.visibility = View.VISIBLE
+            }
+            if (hidden) {
+                view.postInvalidate()
+            }
+        }
+    }
+
+    /**
+     * Follow-up #18.4 §1a-1: Suspends until [drawingComposeView] completes its next draw pass
+     * after the hide state write via [android.view.ViewTreeObserver.OnDrawListener].
+     */
+    private suspend fun awaitNextDrawingViewDraw(): Boolean {
+        val view = drawingComposeView ?: return true
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+            if (!view.isAttachedToWindow) return@withContext true
+            val vto = view.viewTreeObserver
+            if (!vto.isAlive) return@withContext true
+            kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+                val done = java.util.concurrent.atomic.AtomicBoolean(false)
+                val listener = object : android.view.ViewTreeObserver.OnDrawListener {
+                    override fun onDraw() {
+                        if (done.compareAndSet(false, true)) {
+                            view.post {
+                                val observer = view.viewTreeObserver
+                                if (observer.isAlive) {
+                                    runCatching { observer.removeOnDrawListener(this) }
+                                }
+                            }
+                            if (cont.isActive) cont.resumeWith(Result.success(true))
+                        }
+                    }
+                }
+                cont.invokeOnCancellation {
+                    if (done.compareAndSet(false, true)) {
+                        view.post {
+                            val observer = view.viewTreeObserver
+                            if (observer.isAlive) {
+                                runCatching { observer.removeOnDrawListener(listener) }
+                            }
+                        }
+                    }
+                }
+                vto.addOnDrawListener(listener)
+                view.invalidate()
+            }
         }
     }
 
@@ -707,6 +757,7 @@ class OverlayWindowHost(
 
     fun detach() {
         attachedApp?.liveBackdropManager?.unregisterOverlayHideHandler(liveCaptureHideHandler)
+        attachedApp?.liveBackdropManager?.registerOverlayDrawSignalProvider(null)
         attachedApp = null
         holdBloomJob?.cancel()
         snapBackJob?.cancel()

@@ -183,9 +183,10 @@ class Round7FollowUp17FeatureTest {
                     "${cfg.name} primary=$primaryW: maxAllowedRowWidthDp (${layout.maxAllowedRowWidthDp}) must be <= ${cfg.expectedMaxRowDp}",
                     layout.maxAllowedRowWidthDp <= cfg.expectedMaxRowDp + 0.02f
                 )
+                val guardedMaxRow = cfg.expectedMaxRowDp - com.example.island.SPLIT_PIXEL_ROUNDING_GUARD_DP
                 assertEquals(
-                    "${cfg.name} primary=$primaryW: expected maxRow ${cfg.expectedMaxRowDp}",
-                    cfg.expectedMaxRowDp,
+                    "${cfg.name} primary=$primaryW: expected guarded maxRow $guardedMaxRow",
+                    guardedMaxRow,
                     layout.maxAllowedRowWidthDp,
                     0.02f
                 )

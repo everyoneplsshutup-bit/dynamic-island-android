@@ -49,6 +49,7 @@ class TimerEngine(
     private val context: Context,
     private val islandController: IslandController,
     private val settingsRepository: SettingsRepository? = null,
+    private val stateStore: RuntimeStateStore? = null,
     private val onTimerCompletedSound: () -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -72,6 +73,43 @@ class TimerEngine(
         settingsRepository?.let { repo ->
             scope.launch {
                 repo.settingsFlow.collectLatest { latestSettings = it }
+            }
+        }
+        restorePersistedTimerIfAny()
+    }
+
+    private fun restorePersistedTimerIfAny() {
+        val saved = stateStore?.loadTimerState() ?: return
+        val now = System.currentTimeMillis()
+        if (saved.isRunning && saved.endWallMs > now) {
+            val remaining = (saved.endWallMs - now).coerceAtLeast(0L)
+            timerEndWallMs = saved.endWallMs
+            _state.update {
+                it.copy(
+                    label = saved.label,
+                    totalMs = saved.totalMs.coerceAtLeast(remaining),
+                    remainingMs = remaining,
+                    isRunning = true,
+                    isActive = true,
+                    isDone = false
+                )
+            }
+            pushTimerToIsland(label = saved.label, isInitialStart = false)
+            startTicker(label = saved.label)
+        } else if (saved.isRunning && saved.endWallMs > 0L) {
+            // Expired while process was dead: route once through existing deduped completion.
+            timerEndWallMs = saved.endWallMs
+            onTimerCompletedFromAlarm(fromTicker = false)
+        } else if (!saved.isRunning && saved.remainingMs > 0L) {
+            _state.update {
+                it.copy(
+                    label = saved.label,
+                    totalMs = saved.totalMs.coerceAtLeast(saved.remainingMs),
+                    remainingMs = saved.remainingMs,
+                    isRunning = false,
+                    isActive = true,
+                    isDone = false
+                )
             }
         }
     }
@@ -100,6 +138,7 @@ class TimerEngine(
             )
         }
         scheduleExactAlarm(timerEndWallMs)
+        stateStore?.saveTimerState(timerEndWallMs, "Sleep", durationMs, isRunning = true, remainingMs = durationMs)
         pushTimerToIsland(label = "Sleep", isInitialStart = true)
         startTicker(label = "Sleep")
     }
@@ -121,6 +160,7 @@ class TimerEngine(
             )
         }
         scheduleExactAlarm(timerEndWallMs)
+        stateStore?.saveTimerState(timerEndWallMs, "Timer", durationMs, isRunning = true, remainingMs = durationMs)
         pushTimerToIsland(label = "Timer", isInitialStart = true)
         startTicker("Timer")
     }
@@ -131,7 +171,9 @@ class TimerEngine(
         cancelExactAlarm()
         val left = (timerEndWallMs - System.currentTimeMillis()).coerceAtLeast(0L)
         _state.update { it.copy(remainingMs = left, isRunning = false) }
-        pushTimerToIsland(_state.value.label)
+        val cur = _state.value
+        stateStore?.saveTimerState(0L, cur.label, cur.totalMs, isRunning = false, remainingMs = left)
+        pushTimerToIsland(cur.label)
     }
 
     fun resumeTimer() {
@@ -139,8 +181,10 @@ class TimerEngine(
         if (left <= 0L || _state.value.isRunning) return
         timerEndWallMs = System.currentTimeMillis() + left
         _state.update { it.copy(isRunning = true, isDone = false) }
+        val cur = _state.value
         scheduleExactAlarm(timerEndWallMs)
-        startTicker(_state.value.label)
+        stateStore?.saveTimerState(timerEndWallMs, cur.label, cur.totalMs, isRunning = true, remainingMs = left)
+        startTicker(cur.label)
     }
 
     /**
@@ -166,6 +210,13 @@ class TimerEngine(
                 isDone = false
             )
         }
+        stateStore?.saveTimerState(
+            endWallMs = if (s.isRunning) timerEndWallMs else 0L,
+            label = s.label,
+            totalMs = newTotal,
+            isRunning = s.isRunning,
+            remainingMs = newRemaining
+        )
         pushTimerToIsland(s.label)
         return true
     }
@@ -191,6 +242,7 @@ class TimerEngine(
             )
         }
         scheduleExactAlarm(timerEndWallMs)
+        stateStore?.saveTimerState(timerEndWallMs, "Focus", workMs, isRunning = true, remainingMs = workMs)
         pushTimerToIsland(label = "Focus", isInitialStart = true)
         startTicker(label = "Focus")
     }
@@ -198,6 +250,7 @@ class TimerEngine(
     fun cancelTimer() {
         timerJob?.cancel()
         cancelExactAlarm()
+        stateStore?.clearTimerState()
         _state.update {
             it.copy(
                 totalMs = 0L,
@@ -255,6 +308,7 @@ class TimerEngine(
         if (cur.isDone) return
 
         val completedRunToken = timerEndWallMs
+        stateStore?.clearTimerState()
         _state.update {
             it.copy(
                 remainingMs = 0L,

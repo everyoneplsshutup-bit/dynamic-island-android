@@ -87,6 +87,9 @@ class IslandNotificationListener : NotificationListenerService() {
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
 
+        // Follow-up #18.4 §1d: Narrowly filter Android System's own "displaying over other apps" notice.
+        if (isSystemOverlayNotice(pkg, title, text)) return
+
         val app = applicationContext as? DynamicIslandApp ?: return
 
         // 1. Clock timer mirroring
@@ -551,6 +554,18 @@ class IslandNotificationListener : NotificationListenerService() {
             val m = groups[1].toLongOrNull() ?: 0L
             val s = groups[2].toLongOrNull() ?: 0L
             ((m * 60L) + s) * 1000L
+        }
+    }
+
+    companion object {
+        /**
+         * Follow-up #18.4 §1d: Narrowly matches Android System's own "displaying over other apps"
+         * overlay notice so it never pollutes the Dynamic Island alerts inbox.
+         */
+        internal fun isSystemOverlayNotice(pkg: String, title: String, text: String): Boolean {
+            if (pkg != "android" && pkg != "com.android.systemui") return false
+            return title.contains("displaying over other apps", ignoreCase = true) ||
+                text.contains("displaying over other apps", ignoreCase = true)
         }
     }
 }

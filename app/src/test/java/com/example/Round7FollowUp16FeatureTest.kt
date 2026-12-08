@@ -262,15 +262,16 @@ class Round7FollowUp16FeatureTest {
             anchorCenterXDp = 184f
         )
         // Follow-up #17 §1/§2: effective clearance is 74 + 2 = 76 dp -> 200 dp off-center (+4 dp),
-        // 208 dp centered on the synthetic 360 dp config.
+        // 208 dp centered on the synthetic 360 dp config, minus 0.5 dp rounding guard (#18.4 §1e).
+        val expectedOffCenterMax = 200f - com.example.island.SPLIT_PIXEL_ROUNDING_GUARD_DP
         assertTrue(
-            "Off-center (+4dp) maxAllowedRowWidthDp (${offCenter.maxAllowedRowWidthDp}) must be <= 200dp",
-            offCenter.maxAllowedRowWidthDp <= 200.01f
+            "Off-center (+4dp) maxAllowedRowWidthDp (${offCenter.maxAllowedRowWidthDp}) must be <= ${expectedOffCenterMax}dp",
+            offCenter.maxAllowedRowWidthDp <= expectedOffCenterMax + 0.01f
         )
-        assertEquals(200f, offCenter.maxAllowedRowWidthDp, 0.01f)
+        assertEquals(expectedOffCenterMax, offCenter.maxAllowedRowWidthDp, 0.01f)
         assertTrue(
-            "Off-center totalRowWidthDp (${offCenter.totalRowWidthDp}) must be <= 200dp",
-            offCenter.totalRowWidthDp <= 200.01f
+            "Off-center totalRowWidthDp (${offCenter.totalRowWidthDp}) must be <= ${expectedOffCenterMax}dp",
+            offCenter.totalRowWidthDp <= expectedOffCenterMax + 0.01f
         )
 
         val centered = computeConstrainedSplitLayout(
@@ -280,8 +281,9 @@ class Round7FollowUp16FeatureTest {
             companionCount = 1,
             anchorCenterXDp = 180f
         )
-        assertEquals(208f, centered.maxAllowedRowWidthDp, 0.01f)
-        assertTrue(centered.totalRowWidthDp <= 208.01f)
+        val expectedCenteredMax = 208f - com.example.island.SPLIT_PIXEL_ROUNDING_GUARD_DP
+        assertEquals(expectedCenteredMax, centered.maxAllowedRowWidthDp, 0.01f)
+        assertTrue(centered.totalRowWidthDp <= expectedCenteredMax + 0.01f)
 
         composeRule.setContent {
             SplitSecondaryBubble(

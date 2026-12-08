@@ -1292,6 +1292,7 @@ fun IslandOverlayRoot(
                                                     "base=${compactMetrics.totalWidthDp}dp clamped=${splitLayout.clampedPrimaryWidthDp}dp " +
                                                         "gap=${splitLayout.gapDp}dp bubble=${splitLayout.companionSizeDp}dp " +
                                                         "maxRow=${splitLayout.maxAllowedRowWidthDp}dp anchorX=${exclusionZone.cutoutRectDp.centerX}dp " +
+                                                        "floatRight=${String.format(Locale.US, "%.2f", b.right)}px " +
                                                         "drawn=[${rect.left},${rect.right}] (${rect.width()}px)"
                                                 )
                                             }
@@ -6063,6 +6064,9 @@ internal data class ConstrainedSplitLayout(
  *    read `SplitBounds` logcat in **dp**, and verify the alert auto-dismisses back to
  *    `IslandMode.COMPACT` after ~2 s.
  */
+/** Follow-up #18.4 §1e: Covers worst-case 0.5 px roundToInt() edge rounding at any density >= 2.0. */
+internal const val SPLIT_PIXEL_ROUNDING_GUARD_DP = 0.5f
+
 internal fun computeConstrainedSplitLayout(
     screenWidthDp: Float,
     primaryWidthDp: Float,
@@ -6075,7 +6079,7 @@ internal fun computeConstrainedSplitLayout(
         DeadZoneGeometry.STATUS_BAR_SIDE_CLEARANCE_DP + SPLIT_CLEARANCE_SAFETY_INSET_DP
     val leftClear = effectiveAnchorX - effectiveClearanceDp
     val rightClear = screenWidthDp - effectiveClearanceDp - effectiveAnchorX
-    val maxRow = (2f * minOf(leftClear, rightClear)).coerceAtLeast(180f)
+    val maxRow = (2f * minOf(leftClear, rightClear) - SPLIT_PIXEL_ROUNDING_GUARD_DP).coerceAtLeast(180f)
     if (!showCompanion) {
         return ConstrainedSplitLayout(
             maxAllowedRowWidthDp = maxRow,

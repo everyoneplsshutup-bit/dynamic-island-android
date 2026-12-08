@@ -315,7 +315,7 @@ class Round7FollowUp18Dot1FeatureTest {
         // (d) startLiveBackdropCapture -> onProjectionSessionStarted() + registerPreMorphCaptureHandler
         val fnIdx = captureSrc.indexOf("private fun startLiveBackdropCapture(")
         assertTrue(fnIdx > 0)
-        val fnBody = captureSrc.substring(fnIdx, (fnIdx + 3500).coerceAtMost(captureSrc.length))
+        val fnBody = captureSrc.substring(fnIdx, (fnIdx + 6000).coerceAtMost(captureSrc.length))
         assertTrue(fnBody.contains("onProjectionSessionStarted()"))
         assertTrue(fnBody.contains("registerPreMorphCaptureHandler"))
 

@@ -22,13 +22,29 @@ class IslandController(
     private val onSoundEvent: (IslandSoundEvent) -> Unit = {},
     private val onBeforeOpenFromIdle: () -> Unit = {},
     dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Main.immediate,
-    private val elapsedTimeProvider: () -> Long = { SystemClock.elapsedRealtime() }
+    private val elapsedTimeProvider: () -> Long = { SystemClock.elapsedRealtime() },
+    private val stateStore: com.example.system.RuntimeStateStore? = null
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
 
-    private val _state = MutableStateFlow(IslandState())
+    private val _state = MutableStateFlow(
+        if (stateStore != null) {
+            val (savedAlerts, savedNotifs) = stateStore.loadInboxHistory()
+            IslandState(
+                alertsHistory = savedAlerts,
+                notificationsHistory = savedNotifs
+            )
+        } else {
+            IslandState()
+        }
+    )
     val state: StateFlow<IslandState> = _state.asStateFlow()
+
+    private fun persistInboxHistory() {
+        val snap = _state.value
+        stateStore?.saveInboxHistory(snap.alertsHistory, snap.notificationsHistory)
+    }
 
     private data class PendingDwell(
         val activityId: String,
@@ -149,6 +165,9 @@ class IslandController(
         }
 
         if (!actuallyChanged) return
+        if (activity is IslandActivity.Alert || activity is IslandActivity.NotificationPreview) {
+            persistInboxHistory()
+        }
         val suppressSoundForLandscape = _state.value.isLandscapeHidden && !_state.value.isCalibrationPreview
         if (!suppressSoundForLandscape) {
             if (expandedNow) {

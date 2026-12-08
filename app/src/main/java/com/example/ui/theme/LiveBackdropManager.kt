@@ -5,7 +5,9 @@ import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class LiveBackdropSnapshot(
     val bitmap: Bitmap? = null,
@@ -79,6 +81,7 @@ class LiveBackdropManager(
         const val COMPACT_STALE_THRESHOLD_MS = 10_000L
         const val POST_CLOSE_CAPTURE_GRACE_MS = 1500L
         const val PRE_MORPH_FRESH_MS = 100L
+        const val HIDE_DRAW_TIMEOUT_MS = 2_000L
         const val DOWNSCALE_FACTOR = 1
         const val ADAPTIVE_FALLBACK_DOWNSCALE = 1.5f
         const val COPY_BUDGET_MS = 28L
@@ -107,6 +110,11 @@ class LiveBackdropManager(
     @Volatile
     private var preMorphCaptureHandler: (() -> Unit)? = null
 
+    private val preMorphInFlight = AtomicBoolean(false)
+
+    @Volatile
+    private var overlayDrawSignalProvider: (suspend (Long) -> Boolean)? = null
+
     @Volatile
     var lastFrameCopyDurationMs: Long = 0L
         private set
@@ -123,8 +131,36 @@ class LiveBackdropManager(
         overlayHideHandlers.remove(handler)
     }
 
+    /**
+     * Follow-up #18.4 §1a-1: Registers the drawing view's post-hide draw-signal provider.
+     * The provider suspends until a frame containing the hidden overlay state has been drawn.
+     */
+    fun registerOverlayDrawSignalProvider(provider: (suspend (Long) -> Boolean)?) {
+        overlayDrawSignalProvider = provider
+    }
+
+    /**
+     * Follow-up #18.4 §1a-1: Awaits confirmation that the overlay's hidden state has drawn.
+     * Returns true when the frame was drawn (or when no visual overlay provider is attached),
+     * false if the render thread timed out past [timeoutMs].
+     */
+    suspend fun awaitOverlayDrawnAfterHide(timeoutMs: Long = HIDE_DRAW_TIMEOUT_MS): Boolean {
+        val provider = overlayDrawSignalProvider ?: return true
+        return withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
+            provider(timeoutMs)
+        } ?: false
+    }
+
     fun registerPreMorphCaptureHandler(handler: (() -> Unit)?) {
         preMorphCaptureHandler = handler
+        if (handler == null) {
+            preMorphInFlight.set(false)
+        }
+    }
+
+    /** Clears the one-in-flight pre-morph capture guard after completion, timeout, or skip. */
+    fun notifyPreMorphCaptureFinished() {
+        preMorphInFlight.set(false)
     }
 
     fun recordFrameCopyDurationMs(durationMs: Long) {
@@ -133,7 +169,8 @@ class LiveBackdropManager(
 
     /**
      * Triggers a guarded single-frame capture before opening MEDIUM/EXPANDED if the current
-     * snapshot is older than [maxAgeMs] (default 100ms) and outside the post-close grace window.
+     * snapshot is older than [maxAgeMs] (default 100ms), outside the post-close grace window,
+     * and no other pre-morph capture is already in flight (#18.4 §1f).
      * Returns true if a pre-morph capture request was dispatched.
      */
     fun requestPreMorphCaptureIfNeeded(maxAgeMs: Long = PRE_MORPH_FRESH_MS): Boolean {
@@ -145,8 +182,14 @@ class LiveBackdropManager(
             return false
         }
         val handler = preMorphCaptureHandler ?: return false
-        handler.invoke()
-        return true
+        if (!preMorphInFlight.compareAndSet(false, true)) return false
+        return try {
+            handler.invoke()
+            true
+        } catch (t: Throwable) {
+            preMorphInFlight.set(false)
+            throw t
+        }
     }
 
     fun isLiveFrameUsableNow(): Boolean = _snapshot.value.isUsableAt(clockMs(), staleThresholdMs)
@@ -447,6 +490,7 @@ class LiveBackdropManager(
             fallbackReason = null
         )
         rotateRetiredBitmap(prev)
+        preMorphInFlight.set(false)
         return true
     }
 
@@ -495,6 +539,7 @@ class LiveBackdropManager(
         val prev = cur.bitmap
         lastHeartbeatMs = 0L
         lastPanelClosedAtMs = 0L
+        preMorphInFlight.set(false)
         _snapshot.value = LiveBackdropSnapshot(
             bitmap = null,
             frameTimestampMs = 0L,

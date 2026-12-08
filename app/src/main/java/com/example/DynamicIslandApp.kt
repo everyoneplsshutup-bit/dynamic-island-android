@@ -33,6 +33,7 @@ import kotlinx.coroutines.launch
 class DynamicIslandApp : Application() {
 
     companion object {
+        const val APP_LOG_TAG = "DynamicIslandApp"
         const val CHANNEL_KEEP_ALIVE = "island_keep_alive"
         const val CHANNEL_ALERTS = "island_alerts"
         const val CHANNEL_ACTIVE_RECORDING = "island_active_recording"
@@ -76,12 +77,35 @@ class DynamicIslandApp : Application() {
         private set
     lateinit var tiltRotateMonitor: com.example.system.TiltRotateMonitor
         private set
+    lateinit var runtimeStateStore: com.example.system.RuntimeStateStore
+        private set
     lateinit var liveBackdropManager: com.example.ui.theme.LiveBackdropManager
+        private set
+
+    @androidx.annotation.VisibleForTesting
+    internal var lastStartReport: com.example.system.UncleanStartReport? = null
         private set
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
+
+        runtimeStateStore = com.example.system.RuntimeStateStore(this)
+        val startReport = runtimeStateStore.recordAppStartAndCheckUnclean()
+        lastStartReport = startReport
+        if (startReport.wasUnclean) {
+            android.util.Log.w(
+                APP_LOG_TAG,
+                "app-start-unclean lastCrashType=${startReport.lastCrashType ?: "none"} " +
+                    "stackHash=${startReport.lastCrashStackHash ?: "none"} " +
+                    "crashAtMs=${startReport.lastCrashAtMs}"
+            )
+        }
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching { runtimeStateStore.recordUncaughtException(throwable) }
+            previousHandler?.uncaughtException(thread, throwable)
+        }
 
         settingsRepository = SettingsRepository(this)
         soundManager = IslandSoundManager(this, settingsRepository)
@@ -92,9 +116,16 @@ class DynamicIslandApp : Application() {
                 if (::liveBackdropManager.isInitialized) {
                     liveBackdropManager.requestPreMorphCaptureIfNeeded()
                 }
-            }
+            },
+            stateStore = runtimeStateStore
         )
-        timerEngine = TimerEngine(this, islandController, settingsRepository, onTimerCompletedSound = { soundManager.playTimerDone() })
+        timerEngine = TimerEngine(
+            context = this,
+            islandController = islandController,
+            settingsRepository = settingsRepository,
+            onTimerCompletedSound = { soundManager.playTimerDone() },
+            stateStore = runtimeStateStore
+        )
         batteryMonitor = BatteryMonitor(
             context = this,
             islandController = islandController,
@@ -228,6 +259,17 @@ class DynamicIslandApp : Application() {
         }
     }
 
+    fun markCleanShutdown() {
+        if (::runtimeStateStore.isInitialized) {
+            runtimeStateStore.markCleanShutdown()
+        }
+    }
+
+    override fun onTerminate() {
+        markCleanShutdown()
+        super.onTerminate()
+    }
+
     suspend fun deleteAllUserData() {
         database.notificationDao().clearAll()
         database.appRuleDao().clearAll()
@@ -239,6 +281,7 @@ class DynamicIslandApp : Application() {
         database.clipboardDao().clearAll()
         database.savedLinkDao().clearAll()
         vaultManager.clearAllVaultFiles()
+        runtimeStateStore.clearAll()
         settingsRepository.resetSettings()
     }
 }
