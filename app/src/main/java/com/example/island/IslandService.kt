@@ -432,9 +432,14 @@ class IslandService : AccessibilityService() {
                     )
                 ) {
                     liveBackdropConsentInFlight = true
+                    val isProcessDeathRegrant = curSettings.liveBackdropConsentAsked && curSettings.liveBackdropSessionWasActive
+                    if (curSettings.liveBackdropSessionWasActive) {
+                        app.settingsRepository.update { it.copy(liveBackdropSessionWasActive = false) }
+                    }
                     android.util.Log.d(
                         "LiveBackdropTrigger",
-                        "auto-launching live-backdrop consent prompt style=${curSettings.pillStyle}"
+                        "auto-launching live-backdrop consent prompt style=${curSettings.pillStyle} " +
+                            "reason=${if (isProcessDeathRegrant) "process-death-regrant" else "initial"}"
                     )
                     runCatching {
                         MediaProjectionPromptActivity.launchForLiveBackdrop(this@IslandService)

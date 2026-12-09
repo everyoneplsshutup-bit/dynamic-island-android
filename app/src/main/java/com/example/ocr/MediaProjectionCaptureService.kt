@@ -191,6 +191,25 @@ class MediaProjectionCaptureService : Service() {
         }
 
         /**
+         * Follow-up #18.8 §1b.1: Hidden, debug-only runtime seam that cancels the live backdrop
+         * loop job without relaunching it so the watchdog's own firing + recovery path can be
+         * proven on-device. Compiled to a no-op in release builds; no-ops with a log line if the
+         * watchdog is disarmed/exhausted or no live loop job is running.
+         */
+        fun triggerDebugWatchdogLoopKill(source: String = "diagnostics-row"): Boolean {
+            if (!com.example.BuildConfig.DEBUG) return false
+            val instance = activeInstance
+            if (instance == null) {
+                android.util.Log.i(
+                    LIVE_BACKDROP_LOOP_TAG,
+                    "live-loop-watchdog-test-kill-noop source=$source reason=no-service"
+                )
+                return false
+            }
+            return instance.triggerDebugWatchdogLoopKillInternal(source)
+        }
+
+        /**
          * Follow-up #18.6 §1b: If a healthy live backdrop session is active, routes the Shelf snap
          * straight to this service with [ACTION_SNAP_FROM_LIVE] (no consent prompt, zero new
          * `getMediaProjection()` calls) and returns true.
@@ -302,19 +321,21 @@ class MediaProjectionCaptureService : Service() {
         const val LIVE_BACKDROP_CONSENT_IDLE_DEBOUNCE_MS = 3_000L
 
         /**
-         * Follow-up #18.1 §1a: Pure auto-trigger gate for requesting live-backdrop MediaProjection
-         * consent ONCE. Reuses [isSafeIdleCaptureState] so the #9 self-capture rule is preserved
-         * by construction, never fires off-idle, never fires when already live, and never
-         * re-prompts after the first grant or decline.
+         * Follow-up #18.1 §1a + #18.8 §1g (SUPERSEDES #18.1 ONLY for the process-death case):
+         * Pure auto-trigger gate for requesting live-backdrop MediaProjection consent. Reuses
+         * [isSafeIdleCaptureState] so the #9 self-capture rule is preserved by construction, never
+         * fires off-idle, never fires when already live, NEVER re-prompts after a user decline,
+         * and re-prompts once after process death when [IslandSettings.liveBackdropSessionWasActive]
+         * was still true when the process died.
          */
         fun shouldRequestLiveBackdropConsent(
             state: IslandState,
             settings: IslandSettings,
             isSessionActive: Boolean
         ): Boolean = isSafeIdleCaptureState(state, settings) &&
-            !settings.liveBackdropConsentAsked &&
+            !isSessionActive &&
             !settings.liveBackdropDeclined &&
-            !isSessionActive
+            (!settings.liveBackdropConsentAsked || settings.liveBackdropSessionWasActive)
 
         fun formatScreenRecordingFilename(
             date: java.util.Date = java.util.Date(),
@@ -606,6 +627,24 @@ class MediaProjectionCaptureService : Service() {
     @VisibleForTesting
     internal fun cancelLiveLoopForTest(source: String) {
         cancelLiveBackdropJobWithLog(source)
+    }
+
+    internal fun triggerDebugWatchdogLoopKillInternal(source: String = "diagnostics-row"): Boolean {
+        if (!com.example.BuildConfig.DEBUG) return false
+        if (watchdogDisarmed.get() || watchdogExhausted.get() || liveVdDead.get()) {
+            logLiveLoop(
+                "live-loop-watchdog-test-kill-noop source=$source " +
+                    "disarmed=${watchdogDisarmed.get()} exhausted=${watchdogExhausted.get()} vdDead=${liveVdDead.get()}"
+            )
+            return false
+        }
+        if (activeMode != MediaProjectionPromptActivity.MODE_LIVE_BACKDROP || liveBackdropJob == null) {
+            logLiveLoop("live-loop-watchdog-test-kill-noop source=$source reason=no-active-loop")
+            return false
+        }
+        logLiveLoop("live-loop-watchdog-test-kill source=$source")
+        cancelLiveBackdropJobWithLog("debug-kill")
+        return true
     }
 
     @VisibleForTesting
@@ -1351,7 +1390,7 @@ class MediaProjectionCaptureService : Service() {
                             app.islandController.showTransientBanner("No text detected at selected point")
                         }
                     } else {
-                        app.vaultManager.saveBitmap(frame, sourceType = "CAPTURED", namePrefix = "island_shot")
+                        saveConsentPromptSnapBitmap(app, frame)
                         if (!frame.isRecycled) frame.recycle()
                     }
                 } else {
@@ -1361,6 +1400,22 @@ class MediaProjectionCaptureService : Service() {
                 finishSingleFrameCleanup()
             }
         }
+    }
+
+    /**
+     * Follow-up #18.8 §1d: Saves a consent-prompt (`vault_screenshot`) snap frame and emits the
+     * unified `snap-live-frame-saved ... source=consent-prompt` log line. Consent flow unchanged
+     * (one grant = one snap; projection released in [finishSingleFrameCleanup]).
+     */
+    internal suspend fun saveConsentPromptSnapBitmap(app: DynamicIslandApp, frame: Bitmap): Long? {
+        val savedW = frame.width
+        val savedH = frame.height
+        val savedItem = app.vaultManager.saveBitmap(frame, sourceType = "CAPTURED", namePrefix = "island_shot")
+        val vaultId = savedItem?.id ?: "none"
+        logLiveLoop(
+            "snap-live-frame-saved size=${savedW}x${savedH} source=consent-prompt vaultId=$vaultId"
+        )
+        return savedItem?.id
     }
 
     /**
@@ -1735,7 +1790,14 @@ class MediaProjectionCaptureService : Service() {
             val graceMs = postHideSettleGraceMs(hz)
             val baselineGen = liveFrameGeneration.get()
             val hideStartedAtMs = SystemClock.elapsedRealtime()
-            val frameBmp = app.liveBackdropManager.runGuardedCapturePassOrNull {
+            var sawPostCloseGrace = false
+            val frameBmp = app.liveBackdropManager.runGuardedCapturePassOrNull(
+                bypassPostCloseGrace = true,
+                onPostCloseGraceCheck = { remainingMs, bypassed ->
+                    sawPostCloseGrace = true
+                    logLiveLoop("snap-forced-post-close-grace graceRemainingMs=$remainingMs bypassed=$bypassed")
+                }
+            ) {
                 val drawStartMs = SystemClock.elapsedRealtime()
                 val drawn = app.liveBackdropManager.awaitOverlayDrawnAfterHide(LiveBackdropManager.HIDE_DRAW_TIMEOUT_MS)
                 val drawWaitMs = (SystemClock.elapsedRealtime() - drawStartMs).coerceAtLeast(0L)
@@ -1788,7 +1850,18 @@ class MediaProjectionCaptureService : Service() {
                     }
                 )
             }
-            if (frameBmp == null || frameBmp.isRecycled) {
+            if (frameBmp == null) {
+                logLiveLoop(
+                    "snap-forced-pass-null reason=acquire sawPostCloseGrace=$sawPostCloseGrace " +
+                        "site=acquireForcedLiveFrameForSnap"
+                )
+                return null
+            }
+            if (frameBmp.isRecycled) {
+                logLiveLoop(
+                    "snap-forced-pass-null reason=recycled sawPostCloseGrace=$sawPostCloseGrace " +
+                        "site=acquireForcedLiveFrameForSnap"
+                )
                 return null
             }
             val capturedAtMs = app.liveBackdropManager.currentClockMs()
@@ -1939,6 +2012,12 @@ class MediaProjectionCaptureService : Service() {
                         "maxAgeMs=$SNAP_MAX_FRAME_AGE_MS"
                 )
             }
+        } else {
+            val missingAgeMs = cachedAgeMs.takeIf { it < Long.MAX_VALUE } ?: -1L
+            logLiveLoop(
+                "snap-cached-missing ageMs=$missingAgeMs isStale=${cachedSnap.isStale} " +
+                    "recycled=${cachedBmp?.isRecycled == true}"
+            )
         }
         if (onRunLivePass != null) {
             logLiveLoop("snap-from-live source=snap-forced")
@@ -1970,7 +2049,20 @@ class MediaProjectionCaptureService : Service() {
                         passResult.bitmap.recycle()
                     }
                 }
+            } else {
+                val graceRemainingMs = manager.postCloseGraceRemainingMs()
+                val nullReason = when {
+                    passResult != null && passResult.bitmap.isRecycled -> "recycled"
+                    graceRemainingMs > 0L -> "grace"
+                    else -> "acquire"
+                }
+                if (nullReason == "grace") {
+                    logLiveLoop("snap-forced-post-close-grace graceRemainingMs=$graceRemainingMs bypassed=false")
+                }
+                logLiveLoop("snap-forced-pass-null reason=$nullReason")
             }
+        } else {
+            logLiveLoop("snap-forced-unavailable reason=no-live-reader")
         }
         val refuseAgeMs = cachedAgeMs.takeIf { it < Long.MAX_VALUE } ?: -1L
         val ageSec = if (refuseAgeMs >= 0L) (refuseAgeMs / 1000L).coerceAtLeast(1L) else 0L
@@ -2230,6 +2322,11 @@ class MediaProjectionCaptureService : Service() {
         }, bgHandler)
 
         app.liveBackdropManager.onProjectionSessionStarted()
+        scope.launch {
+            if (!app.settingsRepository.settingsState.value.liveBackdropSessionWasActive) {
+                app.settingsRepository.update { it.copy(liveBackdropSessionWasActive = true) }
+            }
+        }
         logLiveLoop("session-started size=${downW}x${downH} screen=${screenW}x${screenH} densityDpi=$densityDpi")
 
         app.liveBackdropManager.registerPreMorphCaptureHandler {
@@ -2538,7 +2635,16 @@ class MediaProjectionCaptureService : Service() {
         stalenessTickerJob?.cancel()
         stalenessTickerJob = null
         cancelLiveBackdropJobWithLog("stopLiveBackdropCapture")
-        (applicationContext as? DynamicIslandApp)?.liveBackdropManager?.onProjectionSessionStopped(reason)
+        (applicationContext as? DynamicIslandApp)?.let { app ->
+            app.liveBackdropManager.onProjectionSessionStopped(reason)
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                runCatching {
+                    if (app.settingsRepository.settingsState.value.liveBackdropSessionWasActive) {
+                        app.settingsRepository.update { it.copy(liveBackdropSessionWasActive = false) }
+                    }
+                }
+            }
+        }
         cleanupAndStop()
     }
 

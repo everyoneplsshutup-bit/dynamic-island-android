@@ -289,6 +289,10 @@ class TimerEngine(
             }
             onTimerCompletedSound()
             val focusCycleId = "alert_focus_cycle_${nextCycles}_${if (nextIsBreak) "break" else "focus"}"
+            android.util.Log.i(
+                "TimerEngine",
+                "focus-cycle-done-fired id=$focusCycleId fromTicker=$fromTicker nextIsBreak=$nextIsBreak cycle=$nextCycles"
+            )
             islandController.upsertActivity(
                 IslandActivity.Alert(
                     id = focusCycleId,
@@ -305,7 +309,13 @@ class TimerEngine(
             return
         }
         // §3.2a: Ticker already completed this run — skip duplicate alert and duplicate sound.
-        if (cur.isDone) return
+        if (cur.isDone) {
+            android.util.Log.i(
+                "TimerEngine",
+                "timer-done-duplicate-skipped id=alert_timer_done_${timerEndWallMs} fromTicker=$fromTicker reason=already-done"
+            )
+            return
+        }
 
         val completedRunToken = timerEndWallMs
         val deterministicAlertId = "alert_timer_done_${completedRunToken}"
@@ -320,7 +330,13 @@ class TimerEngine(
                 it.id == deterministicAlertId || it.id.startsWith("alert_timer_done_")
             }
         }
-        if (duplicateInHistory) return
+        if (duplicateInHistory) {
+            android.util.Log.i(
+                "TimerEngine",
+                "timer-done-duplicate-skipped id=$deterministicAlertId fromTicker=$fromTicker reason=history-match"
+            )
+            return
+        }
 
         stateStore?.clearTimerState()
         _state.update {
@@ -334,6 +350,10 @@ class TimerEngine(
         islandController.removeActivity("timer_primary")
 
         onTimerCompletedSound()
+        android.util.Log.i(
+            "TimerEngine",
+            "timer-done-fired id=$deterministicAlertId fromTicker=$fromTicker runToken=$completedRunToken"
+        )
         islandController.upsertActivity(
             IslandActivity.Alert(
                 id = deterministicAlertId,
@@ -378,6 +398,7 @@ class TimerEngine(
                 _state.update { it.copy(remainingMs = left) }
                 pushTimerToIsland(label)
                 if (left <= 0L) {
+                    android.util.Log.i("TimerEngine", "timer-ticker-expired runToken=$timerEndWallMs")
                     onTimerCompletedFromAlarm(fromTicker = true)
                     break
                 }

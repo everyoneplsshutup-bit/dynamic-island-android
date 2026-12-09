@@ -15,6 +15,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -292,14 +293,17 @@ fun SettingsGroupDetailScreen(
                                     }
                                 }
                                 Spacer(Modifier.height(8.dp))
-                                // §3-7 / S12: Honest live-bend status rendered for ALL THREE styles
+                                // §3-7 / S12 / #18.8 §1a: Honest live-bend status (loop-liveness-aware)
                                 val liveSnap by app.liveBackdropManager.snapshot.collectAsState()
+                                val islandState by app.islandController.state.collectAsState()
+                                val nowElapsedMs = android.os.SystemClock.elapsedRealtime()
                                 val isFrameFresh = app.liveBackdropManager.isLiveFrameUsableNow()
                                 val lastFrameAgeMs = if (liveSnap.frameTimestampMs > 0L) {
-                                    (android.os.SystemClock.elapsedRealtime() - liveSnap.frameTimestampMs).coerceAtLeast(0L)
+                                    (nowElapsedMs - liveSnap.frameTimestampMs).coerceAtLeast(0L)
                                 } else {
                                     0L
                                 }
+                                val heldStatusText = resolveHeldBackdropStatusText(islandState)
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -323,7 +327,10 @@ fun SettingsGroupDetailScreen(
                                             watchdogRecoveries = liveSnap.watchdogRecoveries,
                                             watchdogExhausted = liveSnap.watchdogExhausted,
                                             watchdogRestarting = liveSnap.watchdogRestarting,
-                                            watchdogRegranting = liveSnap.watchdogRegranting
+                                            watchdogRegranting = liveSnap.watchdogRegranting,
+                                            watchdogLastLoopPassMs = liveSnap.watchdogLastLoopPassMs,
+                                            nowElapsedMs = nowElapsedMs,
+                                            heldStatusText = heldStatusText
                                         ),
                                         color = Color.White.copy(alpha = 0.84f),
                                         fontSize = 11.sp,
@@ -338,7 +345,10 @@ fun SettingsGroupDetailScreen(
                                             isSessionActive = liveSnap.isProjectionSessionActive,
                                             hasBitmap = liveSnap.bitmap != null,
                                             isFrameFresh = isFrameFresh,
-                                            isStale = liveSnap.isStale || liveSnap.watchdogExhausted
+                                            isStale = liveSnap.isStale,
+                                            watchdogExhausted = liveSnap.watchdogExhausted,
+                                            watchdogLastLoopPassMs = liveSnap.watchdogLastLoopPassMs,
+                                            nowElapsedMs = nowElapsedMs
                                         )
                                     ) {
                                         Spacer(Modifier.width(8.dp))
@@ -353,9 +363,13 @@ fun SettingsGroupDetailScreen(
                                                 .clickable {
                                                     app.soundManager.playTap()
                                                     val currentState = app.islandController.state.value
-                                                    val isStalled = (liveSnap.isProjectionSessionActive &&
-                                                        (liveSnap.isStale || !isFrameFresh)) ||
-                                                        liveSnap.watchdogExhausted
+                                                    val tapNowMs = android.os.SystemClock.elapsedRealtime()
+                                                    val loopDeadNow = liveSnap.isProjectionSessionActive &&
+                                                        liveSnap.watchdogLastLoopPassMs > 0L &&
+                                                        (tapNowMs - liveSnap.watchdogLastLoopPassMs).coerceAtLeast(0L) >
+                                                        com.example.ocr.MediaProjectionCaptureService.LIVE_LOOP_WATCHDOG_THRESHOLD_MS
+                                                    val isStalled = loopDeadNow || liveSnap.watchdogExhausted ||
+                                                        (liveSnap.isProjectionSessionActive && (liveSnap.isStale || !isFrameFresh))
                                                     if (isStalled) {
                                                         scope.launch {
                                                             handleLiveBendGrantTap(
@@ -418,6 +432,22 @@ fun SettingsGroupDetailScreen(
                                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .then(
+                                                if (com.example.BuildConfig.DEBUG) {
+                                                    // Follow-up #18.8 §1b.1: Hidden debug-only long-press seam
+                                                    // (tap does nothing; no menu entry / no visible label).
+                                                    Modifier.pointerInput(Unit) {
+                                                        detectTapGestures(
+                                                            onLongPress = {
+                                                                com.example.ocr.MediaProjectionCaptureService
+                                                                    .triggerDebugWatchdogLoopKill("diagnostics-row")
+                                                            }
+                                                        )
+                                                    }
+                                                } else {
+                                                    Modifier
+                                                }
+                                            )
                                             .padding(horizontal = 10.dp, vertical = 2.dp)
                                             .testTag("look_watchdog_state")
                                     )
@@ -2280,8 +2310,28 @@ internal suspend fun handleLiveBendGrantTap(
 }
 
 /**
- * Follow-up #18.6 §1c + #18.7 §1a.4/§1b.5: Never report "Live AGSL rim bend active" when a session
- * is active with a stale/non-flowing frame. Appends ` • recovered n×` when `watchdogRecoveries > 0`.
+ * Follow-up #18.8 §1a.2: Resolves the held-backdrop status copy when the live loop is healthy
+ * (`loopAlive == true`) while capture is gated or the screen is static (`!isFrameFresh`).
+ */
+internal fun resolveHeldBackdropStatusText(state: com.example.island.IslandState?): String {
+    if (state == null) return "Live capture running — backdrop held."
+    return when (state.mode) {
+        com.example.island.IslandMode.SPLIT -> "Live — backdrop held for alert."
+        com.example.island.IslandMode.COMPACT -> when (state.primaryActivity) {
+            is com.example.island.IslandActivity.Timer -> "Live — backdrop held while timer runs."
+            is com.example.island.IslandActivity.Music -> "Live — backdrop held during playback."
+            else -> "Live capture running — backdrop held."
+        }
+        else -> "Live capture running — backdrop held."
+    }
+}
+
+/**
+ * Follow-up #18.6 §1c + #18.7 §1a.4/§1b.5 + #18.8 §1a (SUPERSEDES #18.7 frame-freshness-only
+ * stalled predicate): Distinguishes a genuinely dead loop (`watchdogLastLoopPassMs > 0` with no
+ * pass for > [LIVE_LOOP_WATCHDOG_THRESHOLD_MS]) from a healthy loop whose frame is stale while
+ * gated (COMPACT timer/music, SPLIT alert, or static screen). Appends ` • recovered n×` when
+ * `watchdogRecoveries > 0`.
  */
 internal fun resolveLiveBendStatusText(
     pillStyle: PillStyle,
@@ -2295,20 +2345,39 @@ internal fun resolveLiveBendStatusText(
     watchdogRecoveries: Int = 0,
     watchdogExhausted: Boolean = false,
     watchdogRestarting: Boolean = false,
-    watchdogRegranting: Boolean = false
+    watchdogRegranting: Boolean = false,
+    watchdogLastLoopPassMs: Long = -1L,
+    nowElapsedMs: Long = 0L,
+    heldStatusText: String? = null
 ): String {
     val recoveredSuffix = if (watchdogRecoveries > 0) " • recovered ${watchdogRecoveries}×" else ""
+    val hasLoopSignal = watchdogLastLoopPassMs >= 0L
+    val loopPassAgeMs = if (watchdogLastLoopPassMs > 0L) {
+        (nowElapsedMs - watchdogLastLoopPassMs).coerceAtLeast(0L)
+    } else {
+        0L
+    }
+    val loopAlive = hasLoopSignal && isSessionActive && watchdogLastLoopPassMs > 0L &&
+        loopPassAgeMs <= com.example.ocr.MediaProjectionCaptureService.LIVE_LOOP_WATCHDOG_THRESHOLD_MS
+    val loopDead = hasLoopSignal && isSessionActive && watchdogLastLoopPassMs > 0L &&
+        loopPassAgeMs > com.example.ocr.MediaProjectionCaptureService.LIVE_LOOP_WATCHDOG_THRESHOLD_MS
+    val legacyStalled = !hasLoopSignal && isSessionActive && (isStale || (hasBitmap && !isFrameFresh))
     return when {
         solidFallback -> "Solid fallback ON — real bend paused."
         pillStyle == PillStyle.LIQUID_GLASS || pillStyle == PillStyle.BLACK -> when {
+            !isSessionActive -> when {
+                watchdogExhausted -> "Live bend stalled — recoveries 3/3 — exhausted. Tap Grant to restart.$recoveredSuffix"
+                !fallbackReason.isNullOrBlank() -> fallbackReason
+                else -> "Ready — grant screen capture for live bend."
+            }
             watchdogRestarting -> "Restarting live capture…"
             watchdogRegranting -> "Re-granting screen capture…"
             watchdogExhausted -> "Live bend stalled — recoveries 3/3 — exhausted. Tap Grant to restart.$recoveredSuffix"
-            isSessionActive && (isStale || (hasBitmap && !isFrameFresh)) -> {
+            loopDead || legacyStalled -> {
                 val ageSec = (lastFrameAgeMs / 1000L).coerceAtLeast(1L)
                 "Live bend stalled — last frame ${ageSec}s ago. Tap Grant to restart.$recoveredSuffix"
             }
-            isSessionActive && hasBitmap -> {
+            hasLoopSignal && loopAlive && isFrameFresh && hasBitmap -> {
                 val base = if (pillStyle == PillStyle.BLACK) {
                     "Live AGSL rim bend active (Dark tint)."
                 } else {
@@ -2316,17 +2385,31 @@ internal fun resolveLiveBendStatusText(
                 }
                 base + recoveredSuffix
             }
-            isSessionActive -> "Screen capture active — awaiting idle frame.$recoveredSuffix"
-            !fallbackReason.isNullOrBlank() -> fallbackReason
-            else -> "Ready — grant screen capture for live bend."
+            hasLoopSignal && loopAlive && (!isFrameFresh || isStale || !hasBitmap) -> {
+                (heldStatusText ?: "Live capture running — backdrop held.") + recoveredSuffix
+            }
+            hasLoopSignal && watchdogLastLoopPassMs == 0L -> {
+                "Screen capture active — awaiting idle frame.$recoveredSuffix"
+            }
+            hasBitmap -> {
+                val base = if (pillStyle == PillStyle.BLACK) {
+                    "Live AGSL rim bend active (Dark tint)."
+                } else {
+                    "Live AGSL rim bend active."
+                }
+                base + recoveredSuffix
+            }
+            else -> "Screen capture active — awaiting idle frame.$recoveredSuffix"
         }
         else -> "Real optical bend runs on Liquid Glass or Dark."
     }
 }
 
 /**
- * Follow-up #18.6 §1c: Shows the manual "Grant capture" action on the Look screen when no
- * projection session is active OR when the active session's frame flow has stalled.
+ * Follow-up #18.6 §1c + #18.8 §1a.3 (SUPERSEDES #18.7): When loop liveness is supplied
+ * (`watchdogLastLoopPassMs >= 0L`), shows "Grant capture" ONLY when `!isSessionActive`,
+ * `loopDead` (no loop pass for > 15 s), or `watchdogExhausted` — never on mere frame staleness
+ * while the loop is healthy and gated.
  */
 internal fun shouldShowGrantLiveBendAction(
     pillStyle: PillStyle,
@@ -2334,10 +2417,22 @@ internal fun shouldShowGrantLiveBendAction(
     isSessionActive: Boolean,
     hasBitmap: Boolean,
     isFrameFresh: Boolean = true,
-    isStale: Boolean = false
-): Boolean = !solidFallback &&
-    (pillStyle == PillStyle.LIQUID_GLASS || pillStyle == PillStyle.BLACK) &&
-    (!isSessionActive || isStale || (hasBitmap && !isFrameFresh))
+    isStale: Boolean = false,
+    watchdogExhausted: Boolean = false,
+    watchdogLastLoopPassMs: Long = -1L,
+    nowElapsedMs: Long = 0L
+): Boolean {
+    if (solidFallback || (pillStyle != PillStyle.LIQUID_GLASS && pillStyle != PillStyle.BLACK)) {
+        return false
+    }
+    if (watchdogLastLoopPassMs >= 0L) {
+        val loopDead = isSessionActive && watchdogLastLoopPassMs > 0L &&
+            (nowElapsedMs - watchdogLastLoopPassMs).coerceAtLeast(0L) >
+            com.example.ocr.MediaProjectionCaptureService.LIVE_LOOP_WATCHDOG_THRESHOLD_MS
+        return !isSessionActive || loopDead || watchdogExhausted
+    }
+    return !isSessionActive || isStale || watchdogExhausted || (hasBitmap && !isFrameFresh)
+}
 
 
 

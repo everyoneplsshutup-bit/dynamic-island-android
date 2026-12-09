@@ -244,6 +244,7 @@ data class IslandSettings(
     val neverSuppressPackages: Set<String> = emptySet(),
     val liveBackdropConsentAsked: Boolean = false,
     val liveBackdropDeclined: Boolean = false,
+    val liveBackdropSessionWasActive: Boolean = false,
 
     // 4. Music & Lyrics
     val lyricsFromInternet: Boolean = true,
@@ -426,6 +427,7 @@ class SettingsRepository(private val context: Context) {
         val NEVER_SUPPRESS_PACKAGES = stringPreferencesKey("never_suppress_packages_json")
         val LIVE_BACKDROP_CONSENT_ASKED = booleanPreferencesKey("live_backdrop_consent_asked")
         val LIVE_BACKDROP_DECLINED = booleanPreferencesKey("live_backdrop_declined")
+        val LIVE_BACKDROP_SESSION_WAS_ACTIVE = booleanPreferencesKey("live_backdrop_session_was_active")
         val PER_EVENT_CONFIG = stringPreferencesKey("per_event_config_json")
 
         val LYRICS_FROM_INTERNET = booleanPreferencesKey("lyrics_from_internet")
@@ -557,6 +559,7 @@ class SettingsRepository(private val context: Context) {
             } ?: default.neverSuppressPackages,
             liveBackdropConsentAsked = prefs[Keys.LIVE_BACKDROP_CONSENT_ASKED] ?: default.liveBackdropConsentAsked,
             liveBackdropDeclined = prefs[Keys.LIVE_BACKDROP_DECLINED] ?: default.liveBackdropDeclined,
+            liveBackdropSessionWasActive = prefs[Keys.LIVE_BACKDROP_SESSION_WAS_ACTIVE] ?: default.liveBackdropSessionWasActive,
 
             lyricsFromInternet = prefs[Keys.LYRICS_FROM_INTERNET] ?: default.lyricsFromInternet,
             lyricsOffsetMs = (prefs[Keys.LYRICS_OFFSET_MS] ?: default.lyricsOffsetMs).coerceIn(-5000, 5000),
@@ -700,6 +703,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.NEVER_SUPPRESS_PACKAGES] = json.encodeToString(s.neverSuppressPackages)
             prefs[Keys.LIVE_BACKDROP_CONSENT_ASKED] = s.liveBackdropConsentAsked
             prefs[Keys.LIVE_BACKDROP_DECLINED] = s.liveBackdropDeclined
+            prefs[Keys.LIVE_BACKDROP_SESSION_WAS_ACTIVE] = s.liveBackdropSessionWasActive
             prefs[Keys.PER_EVENT_CONFIG] = json.encodeToString(s.perEventConfig)
 
             prefs[Keys.LYRICS_FROM_INTERNET] = s.lyricsFromInternet

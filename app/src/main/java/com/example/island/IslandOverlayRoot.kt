@@ -214,7 +214,42 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private class DeadZoneGuardState(var violated: Boolean = false)
+internal class DeadZoneGuardState(
+    var violated: Boolean = false,
+    var episodeFrames: Int = 0
+)
+
+private val deadZoneGuardStates = java.util.concurrent.ConcurrentHashMap<String, DeadZoneGuardState>()
+
+/**
+ * Follow-up #18.8 §1f.2: Pure once-per-episode rate-limiter for [debugCameraDeadZoneGuard].
+ * Logs ERROR once on episode entry, counts consecutive intersecting frames silently, and logs a
+ * single cleared line with the episode frame count when the intersection ends.
+ */
+internal fun evaluateDeadZoneGuardEpisode(
+    guardState: DeadZoneGuardState,
+    label: String,
+    hit: Boolean,
+    boundsText: String,
+    cutoutText: String,
+    onViolation: (() -> Unit)? = null,
+    logError: (String) -> Unit = { msg -> Log.e("DeadZoneGuard", msg) },
+    logCleared: (String) -> Unit = { msg -> Log.i("DeadZoneGuard", msg) }
+) {
+    if (hit) {
+        guardState.episodeFrames += 1
+        if (!guardState.violated) {
+            guardState.violated = true
+            onViolation?.invoke()
+            logError("Overlap detected for $label: bounds=$boundsText vs cutout=$cutoutText")
+        }
+    } else if (guardState.violated) {
+        val frames = guardState.episodeFrames
+        guardState.violated = false
+        guardState.episodeFrames = 0
+        logCleared("Overlap cleared for $label frames=$frames")
+    }
+}
 
 private class MorphCapsuleShape(
     private val widthDpState: State<Float>,
@@ -442,7 +477,7 @@ internal fun Modifier.debugCameraDeadZoneGuard(
     onViolation: (() -> Unit)? = null
 ): Modifier {
     if (!BuildConfig.DEBUG) return this
-    val guardState = DeadZoneGuardState()
+    val guardState = deadZoneGuardStates.getOrPut(label) { DeadZoneGuardState() }
     return this.onGloballyPositioned { coords ->
         val bounds = coords.boundsInWindow()
         val hit = DeadZoneGeometry.rectsIntersect(
@@ -455,15 +490,14 @@ internal fun Modifier.debugCameraDeadZoneGuard(
             bRight = exclusionZone.exclusionRectPx.right.toFloat(),
             bBottom = exclusionZone.exclusionRectPx.bottom.toFloat()
         )
-        if (hit) {
-            if (!guardState.violated) {
-                guardState.violated = true
-                onViolation?.invoke()
-            }
-            Log.e("DeadZoneGuard", "Overlap detected for $label: bounds=$bounds vs cutout=${exclusionZone.exclusionRectPx}")
-        } else {
-            guardState.violated = false
-        }
+        evaluateDeadZoneGuardEpisode(
+            guardState = guardState,
+            label = label,
+            hit = hit,
+            boundsText = bounds.toString(),
+            cutoutText = exclusionZone.exclusionRectPx.toString(),
+            onViolation = onViolation
+        )
     }
 }
 
@@ -1201,14 +1235,16 @@ fun IslandOverlayRoot(
                                     exclusionZone.cutoutRectDp.centerX,
                                     compactMetrics.totalWidthDp,
                                     showCompanion,
-                                    state.companionCount
+                                    state.companionCount,
+                                    settings.companionPosition
                                 ) {
                                     computeConstrainedSplitLayout(
                                         screenWidthDp = exclusionZone.screenWidthPx / exclusionZone.density.coerceAtLeast(1f),
                                         primaryWidthDp = compactMetrics.totalWidthDp,
                                         showCompanion = showCompanion,
                                         companionCount = state.companionCount,
-                                        anchorCenterXDp = exclusionZone.cutoutRectDp.centerX
+                                        anchorCenterXDp = exclusionZone.cutoutRectDp.centerX,
+                                        companionOnLeft = settings.companionPosition == CompanionPosition.LEFT
                                     )
                                 }
                                 // §2 Single unified entrance Animatable shared by BOTH the metaball shell layer
@@ -1277,7 +1313,12 @@ fun IslandOverlayRoot(
                                     modifier = Modifier
                                         .widthIn(max = splitLayout.maxAllowedRowWidthDp.dp)
                                         .clipToBounds()
-                                        .offset { IntOffset(0, (morphPosYDpState.value * densityPx).roundToInt()) }
+                                        .offset {
+                                            IntOffset(
+                                                (splitLayout.rowOffsetXDp * densityPx).roundToInt(),
+                                                (morphPosYDpState.value * densityPx).roundToInt()
+                                            )
+                                        }
                                         .onGloballyPositioned { coords ->
                                             val b = coords.boundsInWindow()
                                             val rect = android.graphics.Rect(
@@ -1291,6 +1332,7 @@ fun IslandOverlayRoot(
                                                     "SplitBounds",
                                                     "base=${compactMetrics.totalWidthDp}dp clamped=${splitLayout.clampedPrimaryWidthDp}dp " +
                                                         "gap=${splitLayout.gapDp}dp bubble=${splitLayout.companionSizeDp}dp " +
+                                                        "rowOffsetX=${splitLayout.rowOffsetXDp}dp " +
                                                         "maxRow=${splitLayout.maxAllowedRowWidthDp}dp anchorX=${exclusionZone.cutoutRectDp.centerX}dp " +
                                                         "floatRight=${String.format(Locale.US, "%.2f", b.right)}px " +
                                                         "drawn=[${rect.left},${rect.right}] (${rect.width()}px)"
@@ -6026,7 +6068,13 @@ internal data class ConstrainedSplitLayout(
     val clampedPrimaryWidthDp: Float,
     val companionSizeDp: Float,
     val gapDp: Float,
-    val badgeOverhangDp: Float = 0f
+    val badgeOverhangDp: Float = 0f,
+    /**
+     * Follow-up #18.8 §1f.1: Horizontal shift applied to the centered SPLIT row so the **primary**
+     * pill's center stays anchored on the cutout `anchorCenterXDp` (companion extends outward
+     * without shifting `compact_right` into the camera cutout exclusion rect).
+     */
+    val rowOffsetXDp: Float = 0f
 ) {
     val totalRowWidthDp: Float
         get() = clampedPrimaryWidthDp + gapDp + companionSizeDp
@@ -6072,7 +6120,8 @@ internal fun computeConstrainedSplitLayout(
     primaryWidthDp: Float,
     showCompanion: Boolean,
     companionCount: Int = 0,
-    anchorCenterXDp: Float? = null
+    anchorCenterXDp: Float? = null,
+    companionOnLeft: Boolean = false
 ): ConstrainedSplitLayout {
     val effectiveAnchorX = anchorCenterXDp ?: (screenWidthDp / 2f)
     val effectiveClearanceDp =
@@ -6086,20 +6135,29 @@ internal fun computeConstrainedSplitLayout(
             clampedPrimaryWidthDp = primaryWidthDp.coerceAtMost(maxRow),
             companionSizeDp = 37f,
             gapDp = 8f,
-            badgeOverhangDp = 0f
+            badgeOverhangDp = 0f,
+            rowOffsetXDp = 0f
         )
     }
-    val gap = if (primaryWidthDp + 8f + 37f > maxRow) 5f else 8f
-    val bubble = if (primaryWidthDp + gap + 37f > maxRow) 33f else 37f
+    // Follow-up #18.8 §1f.1: Anchor the PRIMARY pill's center on effectiveAnchorX (cutout centerX),
+    // not the whole row center, so compact_right never shifts leftward into the camera exclusion rect.
+    val companionSideClear = (if (companionOnLeft) leftClear else rightClear) - SPLIT_PIXEL_ROUNDING_GUARD_DP
+    val otherSideClear = (if (companionOnLeft) rightClear else leftClear) - SPLIT_PIXEL_ROUNDING_GUARD_DP
+    val gap = if (primaryWidthDp / 2f + 8f + 37f > companionSideClear) 5f else 8f
+    val bubble = if (primaryWidthDp / 2f + gap + 37f > companionSideClear) 33f else 37f
+    val maxPrimaryForCompanionSide = 2f * (companionSideClear - gap - bubble)
+    val maxPrimaryForOtherSide = 2f * otherSideClear
     val clampedPrimary = primaryWidthDp.coerceAtMost(
-        (maxRow - bubble - gap).coerceAtLeast(112f)
+        minOf(maxPrimaryForCompanionSide, maxPrimaryForOtherSide, maxRow - bubble - gap).coerceAtLeast(112f)
     )
+    val rowOffsetX = ((gap + bubble) / 2f) * if (companionOnLeft) -1f else 1f
     return ConstrainedSplitLayout(
         maxAllowedRowWidthDp = maxRow,
         clampedPrimaryWidthDp = clampedPrimary,
         companionSizeDp = bubble,
         gapDp = gap,
-        badgeOverhangDp = 0f
+        badgeOverhangDp = 0f,
+        rowOffsetXDp = rowOffsetX
     )
 }
 

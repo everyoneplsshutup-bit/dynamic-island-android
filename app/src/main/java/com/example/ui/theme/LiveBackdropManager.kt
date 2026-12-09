@@ -347,10 +347,14 @@ class LiveBackdropManager(
      * Returns true during the post-close morph settling grace window so live-backdrop capture
      * never hides the pill immediately after a close.
      */
-    fun isWithinPostCloseGrace(nowMs: Long = clockMs()): Boolean {
+    fun postCloseGraceRemainingMs(nowMs: Long = clockMs()): Long {
         val closedAt = lastPanelClosedAtMs
-        return closedAt > 0L && (nowMs - closedAt) < POST_CLOSE_CAPTURE_GRACE_MS
+        if (closedAt <= 0L) return 0L
+        return (POST_CLOSE_CAPTURE_GRACE_MS - (nowMs - closedAt)).coerceAtLeast(0L)
     }
+
+    fun isWithinPostCloseGrace(nowMs: Long = clockMs()): Boolean =
+        postCloseGraceRemainingMs(nowMs) > 0L
 
     fun onProjectionSessionStopped(
         reason: String = "Blur-only fallback active (capture session stopped)",
@@ -403,16 +407,23 @@ class LiveBackdropManager(
     }
 
     /**
-     * Runs [runGuardedCapturePass] only when outside the post-close grace window; returns null
-     * without hiding overlay content if a close just completed.
+     * Runs [runGuardedCapturePass] only when outside the post-close grace window unless
+     * [bypassPostCloseGrace] is true (follow-up #18.8 §1c.2: snap forced pass is exempt because
+     * the snap's hide is user-initiated; loop idle capture MUST keep `bypassPostCloseGrace = false`).
      */
     suspend fun <T> runGuardedCapturePassOrNull(
         setOverlayHidden: suspend (Boolean) -> Unit = { hidden ->
             overlayHideHandlers.forEach { handler -> handler(hidden) }
         },
+        bypassPostCloseGrace: Boolean = false,
+        onPostCloseGraceCheck: ((remainingMs: Long, bypassed: Boolean) -> Unit)? = null,
         captureBlock: suspend () -> T?
     ): T? {
-        if (isWithinPostCloseGrace()) return null
+        val remainingMs = postCloseGraceRemainingMs()
+        if (remainingMs > 0L) {
+            onPostCloseGraceCheck?.invoke(remainingMs, bypassPostCloseGrace)
+            if (!bypassPostCloseGrace) return null
+        }
         return runGuardedCapturePass(setOverlayHidden = setOverlayHidden, captureBlock = captureBlock)
     }
 
